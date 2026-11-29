@@ -1,0 +1,1787 @@
+import express from 'express';
+import type { Request, Response } from 'express';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import {
+  extractDriveConfirmDownloadUrl,
+  extractDriveFileId,
+  extractDriveFolderInfo,
+  guessAudioMimeType,
+  parsePublicDriveFolderHtml,
+} from './src/utils/driveParser.ts';
+import {
+  sanitizeAudioFilename,
+  validateMediaUrl,
+} from './src/utils/ytdlpParser.ts';
+import {
+  checkFfmpegAvailable,
+  downloadAudioStreamToFile,
+  getEngineState,
+  inspectMediaSource,
+  pickTempInputExtension,
+  refreshYouTubeEngineSignatures,
+  resolveTrackPlayableSource,
+  transcodeWithFfmpeg,
+} from './src/server/youtubeEngine.ts';
+import type {
+  YtDlpBitrate,
+  YtDlpBatchJob,
+  YtDlpFormat,
+} from './src/types/skytunes.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const DEMO_DIR = path.join(os.tmpdir(), 'skytunes-demo-audio');
+const JOBS_ROOT = path.join(os.tmpdir(), 'skytunes-ytdlp-jobs');
+
+interface DemoTrackSpec {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationSec: number;
+  fileName: string;
+  freqExpr: string;
+}
+
+const DEMO_TRACK_SPECS: DemoTrackSpec[] = [
+  {
+    id: 'orbiter-horizon',
+    title: 'Orbiter Horizon',
+    artist: 'Vega Propulsion',
+    album: 'Deep Space Relay I',
+    durationSec: 28,
+    fileName: 'Vega Propulsion - Orbiter Horizon.mp3',
+    freqExpr:
+      '0.22*sin(2*PI*110*t)+0.16*sin(2*PI*164.81*t)+0.14*sin(2*PI*220*t)+0.10*sin(2*PI*329.63*t)*(0.5+0.5*sin(2*PI*0.25*t))',
+  },
+  {
+    id: 'ion-drift',
+    title: 'Ion Drift Telemetry',
+    artist: 'Kepler Synth Core',
+    album: 'Deep Space Relay I',
+    durationSec: 26,
+    fileName: 'Kepler Synth Core - Ion Drift Telemetry.mp3',
+    freqExpr:
+      '0.20*sin(2*PI*98*t)+0.15*sin(2*PI*146.83*t)+0.14*sin(2*PI*246.94*t)*(0.6+0.4*cos(2*PI*0.35*t))+0.08*sin(2*PI*392*t)',
+  },
+  {
+    id: 'nebula-resonance',
+    title: 'Nebula Resonance',
+    artist: 'Aetheris Array',
+    album: 'Orbital Chamber',
+    durationSec: 30,
+    fileName: 'Aetheris Array - Nebula Resonance.mp3',
+    freqExpr:
+      '0.22*sin(2*PI*130.81*t)+0.16*sin(2*PI*196*t)+0.12*sin(2*PI*261.63*t)+0.10*sin(2*PI*392*t)*(0.5+0.5*sin(2*PI*0.2*t))',
+  },
+  {
+    id: 'warp-harmonics',
+    title: 'Warp Harmonics',
+    artist: 'Solstice Hull',
+    album: 'Hyperdrive Vault',
+    durationSec: 24,
+    fileName: 'Solstice Hull - Warp Harmonics.mp3',
+    freqExpr:
+      '0.22*sin(2*PI*146.83*t)+0.15*sin(2*PI*220*t)+0.14*sin(2*PI*293.66*t)+0.11*sin(2*PI*440*t)*(0.5+0.5*cos(2*PI*0.5*t))',
+  },
+];
+
+async function ensureDemoAudioFile(spec: DemoTrackSpec): Promise<string> {
+  await fsp.mkdir(DEMO_DIR, { recursive: true });
+  const target = path.resolve(DEMO_DIR, `${spec.id}.mp3`);
+  if (!target.startsWith(DEMO_DIR + path.sep)) {
+    throw new Error('Invalid demo track path');
+  }
+  if (fs.existsSync(target)) {
+    return target;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const args = [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      `aevalsrc=${spec.freqExpr}:s=44100:d=${spec.durationSec}`,
+      '-af',
+      `afade=t=in:st=0:d=1.5,afade=t=out:st=${spec.durationSec - 2}:d=2`,
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '192k',
+      target,
+    ];
+    const proc = spawn('ffmpeg', args, { shell: false });
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code === 0 && fs.existsSync(target)) {
+        resolve();
+      } else {
+        reject(new Error(`ffmpeg exited with code ${code}`));
+      }
+    });
+  });
+
+  return target;
+}
+
+// Custom Skytunes YouTube & Media Conversion Engine imported from src/server/youtubeEngine.ts
+
+interface InternalJobRecord {
+  job: YtDlpBatchJob;
+  workDir: string;
+  process?: ChildProcess;
+  clients: Set<Response>;
+  filesByIndex: Map<number, { filePath: string; fileName: string; mimeType: string }>;
+  cancelled: boolean;
+}
+
+const activeJobs = new Map<string, InternalJobRecord>();
+
+function broadcastJobUpdate(record: InternalJobRecord): void {
+  const payload = `data: ${JSON.stringify(record.job)}\n\n`;
+  for (const res of record.clients) {
+    try {
+      res.write(payload);
+    } catch {
+      record.clients.delete(res);
+    }
+  }
+}
+
+function scheduleJobCleanup(jobId: string): void {
+  setTimeout(async () => {
+    const rec = activeJobs.get(jobId);
+    if (!rec) return;
+    activeJobs.delete(jobId);
+    try {
+      await fsp.rm(rec.workDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }, 30 * 60 * 1000);
+}
+
+async function findOrCreateWritableDriveFolder(
+  accessToken: string,
+  folderName: string
+): Promise<string | undefined> {
+  const safeName = folderName.replace(/['\\]/g, '').trim() || 'Skytunes Downloads';
+  try {
+    const q = encodeURIComponent(
+      `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name = '${safeName}'`
+    );
+    const listRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=5`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (listRes.ok) {
+      const data = (await listRes.json()) as { files?: Array<{ id: string }> };
+      if (data.files && data.files.length > 0) {
+        // Note: Only folders created by this app are writable under drive.file, so we still allow create fallback if needed.
+        return data.files[0].id;
+      }
+    }
+  } catch {
+    // ignore search failure and try creating
+  }
+  try {
+    const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: safeName,
+        mimeType: 'application/vnd.google-apps.folder',
+      }),
+    });
+    if (createRes.ok) {
+      const created = (await createRes.json()) as { id?: string };
+      return created.id;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+async function performDriveMultipartUpload(
+  fileBuffer: Buffer,
+  fileName: string,
+  mimeType: string,
+  accessToken: string,
+  parentFolderId?: string
+): Promise<globalThis.Response> {
+  const metadata: { name: string; parents?: string[] } = { name: fileName };
+  if (parentFolderId && /^[a-zA-Z0-9_-]{5,128}$/.test(parentFolderId)) {
+    metadata.parents = [parentFolderId];
+  }
+
+  const boundary = `skytunes_boundary_${randomUUID().replace(/-/g, '')}`;
+  const metaPart = Buffer.from(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
+      metadata
+    )}\r\n`
+  );
+  const mediaHeader = Buffer.from(
+    `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`
+  );
+  const closing = Buffer.from(`\r\n--${boundary}--`);
+  const body = Buffer.concat([metaPart, mediaHeader, fileBuffer, closing]);
+
+  return fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
+}
+
+async function uploadFileToGoogleDrive(
+  filePath: string,
+  fileName: string,
+  mimeType: string,
+  accessToken: string,
+  targetFolderId?: string,
+  targetFolderName?: string
+): Promise<{ id: string; name: string; webViewLink: string }> {
+  const fileBuffer = await fsp.readFile(filePath);
+  let uploadRes = await performDriveMultipartUpload(
+    fileBuffer,
+    fileName,
+    mimeType,
+    accessToken,
+    targetFolderId
+  );
+
+  // Under drive.file scope, folders created outside Skytunes (and not chosen via Google Picker) return 403/404.
+  // Automatically fall back to creating/using a Skytunes-owned folder or My Drive root so upload never fails.
+  if (!uploadRes.ok && targetFolderId && (uploadRes.status === 403 || uploadRes.status === 404)) {
+    const fallbackFolderId = await findOrCreateWritableDriveFolder(
+      accessToken,
+      targetFolderName || 'Skytunes Downloads'
+    );
+    if (fallbackFolderId && fallbackFolderId !== targetFolderId) {
+      uploadRes = await performDriveMultipartUpload(
+        fileBuffer,
+        fileName,
+        mimeType,
+        accessToken,
+        fallbackFolderId
+      );
+    }
+    if (!uploadRes.ok && (uploadRes.status === 403 || uploadRes.status === 404)) {
+      uploadRes = await performDriveMultipartUpload(
+        fileBuffer,
+        fileName,
+        mimeType,
+        accessToken,
+        undefined
+      );
+    }
+  }
+
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`Drive upload failed (${uploadRes.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const parsed = (await uploadRes.json()) as { id: string; name: string; webViewLink?: string };
+  return {
+    id: parsed.id,
+    name: parsed.name || fileName,
+    webViewLink: parsed.webViewLink || `https://drive.google.com/file/d/${parsed.id}/view`,
+  };
+}
+
+function getValidatedFormats(format: unknown, bitrate: unknown): {
+  fmt: YtDlpFormat;
+  kbps: YtDlpBitrate;
+} {
+  const allowedFormats: YtDlpFormat[] = ['mp3', 'm4a', 'flac', 'opus', 'wav'];
+  const allowedBitrates: YtDlpBitrate[] = ['320', '256', '192', '128'];
+  const fmt = allowedFormats.includes(format as YtDlpFormat) ? (format as YtDlpFormat) : 'mp3';
+  const kbps = allowedBitrates.includes(bitrate as YtDlpBitrate)
+    ? (bitrate as YtDlpBitrate)
+    : '320';
+  return { fmt, kbps };
+}
+
+async function runConversionJob(
+  record: InternalJobRecord,
+  options: {
+    embedMetadata: boolean;
+    normalizeAudio: boolean;
+    accessToken?: string;
+    cookies?: string;
+  }
+): Promise<void> {
+  const { job, workDir } = record;
+  await fsp.mkdir(workDir, { recursive: true });
+
+  // Step 1: Resolve track(s) using YTMate & public playlist engine
+  job.status = 'resolving';
+  job.stageLabel = 'Resolving public media link with YTMate Engine...';
+  broadcastJobUpdate(record);
+
+  try {
+    const inspected = await inspectMediaSource(job.sourceUrl, options.cookies);
+    if (record.cancelled) return;
+
+    if (inspected.entries.length === 0) {
+      throw new Error('No playable tracks found at that URL.');
+    }
+
+    job.items = inspected.entries;
+    job.status = 'running';
+    job.stageLabel = `Converting ${inspected.entries.length} track(s) to ${job.format.toUpperCase()} ${job.bitrate}kbps`;
+    broadcastJobUpdate(record);
+
+    const hasFfmpeg = await checkFfmpegAvailable();
+
+    // Step 2: Stream + Convert + Upload/Save each track sequentially with live progress
+    for (let i = 0; i < job.items.length; i++) {
+      if (record.cancelled) break;
+      const item = job.items[i];
+      item.status = 'downloading';
+      item.percent = 0;
+      item.speed = 'Connecting...';
+      item.eta = '--:--';
+      job.stageLabel = `Resolving stream ${i + 1}/${job.items.length}: ${item.title}`;
+      broadcastJobUpdate(record);
+
+      const safePrefix = `${String(item.index).padStart(3, '0')}_`;
+
+      try {
+        const resolved = await resolveTrackPlayableSource(
+          item.url,
+          item.title,
+          options.cookies
+        );
+        if (record.cancelled) break;
+
+        if (resolved.title && (!item.title || item.title.startsWith('Track '))) {
+          item.title = resolved.title;
+        }
+        if (resolved.durationSec && !item.durationSec) {
+          item.durationSec = resolved.durationSec;
+        }
+
+        const rawExt = pickTempInputExtension(resolved.mimeType);
+        const rawInputPath = path.join(workDir, `${safePrefix}raw.${rawExt}`);
+
+        job.stageLabel = `Streaming ${i + 1}/${job.items.length}: ${item.title}`;
+        broadcastJobUpdate(record);
+
+        await downloadAudioStreamToFile({
+          streamUrl: resolved.streamUrl,
+          destPath: rawInputPath,
+          userAgent: resolved.userAgent,
+          referer: resolved.referer,
+          isCancelled: () => record.cancelled,
+          onProgress: (dlPercent, speed, eta) => {
+            item.status = 'downloading';
+            item.percent = Math.min(75, Math.round(dlPercent * 0.75));
+            item.speed = speed;
+            item.eta = eta;
+            job.currentSpeed = speed;
+            const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
+            job.overallPercent = Math.round(sum / job.items.length);
+            broadcastJobUpdate(record);
+          },
+        });
+
+        if (record.cancelled) break;
+
+        let finalFormat = job.format;
+        let finalFilePath = rawInputPath;
+
+        if (hasFfmpeg) {
+          finalFilePath = path.join(workDir, `${safePrefix}converted.${job.format}`);
+          item.status = 'converting';
+          item.percent = 78;
+          item.speed = 'Converting';
+          item.eta = '00:02';
+          job.stageLabel = `Converting ${item.title} (${job.format.toUpperCase()} ${job.bitrate}kbps)...`;
+          broadcastJobUpdate(record);
+
+          await transcodeWithFfmpeg({
+            inputPath: rawInputPath,
+            outputPath: finalFilePath,
+            format: job.format,
+            bitrate: job.bitrate,
+            title: item.title,
+            artist: resolved.author,
+            durationSec: item.durationSec,
+            embedMetadata: options.embedMetadata,
+            normalizeAudio: options.normalizeAudio,
+            isCancelled: () => record.cancelled,
+            onChildProcess: (proc) => {
+              record.process = proc;
+            },
+            onConvertProgress: (convPct) => {
+              item.percent = Math.min(96, 76 + Math.round(convPct * 0.2));
+              const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
+              job.overallPercent = Math.round(sum / job.items.length);
+              broadcastJobUpdate(record);
+            },
+          });
+          if (rawInputPath !== finalFilePath) {
+            await fsp.rm(rawInputPath, { force: true }).catch(() => {});
+          }
+        } else if (rawExt !== job.format) {
+          finalFormat = rawExt as YtDlpFormat;
+          item.actualFormat = rawExt;
+        }
+
+        const cleanName = sanitizeAudioFilename(item.title, finalFormat);
+        const mimeType = guessAudioMimeType(cleanName);
+        record.filesByIndex.set(item.index, {
+          filePath: finalFilePath,
+          fileName: cleanName,
+          mimeType,
+        });
+        item.fileName = cleanName;
+        item.actualFormat = finalFormat;
+        item.downloadReadyUrl = `/api/converter/jobs/${job.jobId}/file/${item.index}`;
+
+        if (job.destination === 'google-drive' && options.accessToken) {
+          item.status = 'uploading';
+          item.percent = 95;
+          job.stageLabel = `Uploading ${cleanName} to Google Drive...`;
+          broadcastJobUpdate(record);
+
+          const uploaded = await uploadFileToGoogleDrive(
+            finalFilePath,
+            cleanName,
+            mimeType,
+            options.accessToken,
+            job.targetFolderId,
+            job.targetFolderName
+          );
+          item.driveFileId = uploaded.id;
+          item.driveWebLink = uploaded.webViewLink;
+          item.status = 'completed';
+          item.percent = 100;
+          await fsp.rm(finalFilePath, { force: true }).catch(() => {});
+          record.filesByIndex.delete(item.index);
+        } else {
+          item.status = 'completed';
+          item.percent = 100;
+        }
+      } catch (err: unknown) {
+        if (!record.cancelled) {
+          item.status = 'error';
+          item.error = err instanceof Error ? err.message : 'Conversion failed';
+        }
+      }
+
+      const completedSum = job.items.reduce((acc, it) => acc + it.percent, 0);
+      job.overallPercent = Math.round(completedSum / job.items.length);
+      broadcastJobUpdate(record);
+    }
+
+    if (!record.cancelled) {
+      const anySuccess = job.items.some((it) => it.status === 'completed');
+      job.status = anySuccess ? 'completed' : 'error';
+      job.overallPercent = 100;
+      job.currentSpeed = '0 B/s';
+      job.stageLabel = anySuccess
+        ? `Conversion complete: ${job.items.filter((it) => it.status === 'completed').length}/${job.items.length} ready`
+        : 'Batch finished with errors';
+      broadcastJobUpdate(record);
+    }
+  } catch (err: unknown) {
+    if (!record.cancelled) {
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Failed to inspect source URL';
+      job.stageLabel = job.error;
+      broadcastJobUpdate(record);
+    }
+  } finally {
+    record.process = undefined;
+    scheduleJobCleanup(job.jobId);
+  }
+}
+
+async function createApp() {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const ffmpegAvailable = await checkFfmpegAvailable();
+    res.json({
+      ok: true,
+      converterEngine: 'skytunes-engine',
+      ffmpegAvailable,
+    });
+  });
+
+  const readApkMeta = async () => {
+    const apkPath = path.resolve(__dirname, 'android-dist', 'skytunes.apk');
+    const manifestPath = path.resolve(__dirname, 'android-app', 'AndroidManifest.xml');
+    let versionName = '1.4.2';
+    let versionCode = 16;
+    try {
+      const manifestXml = await fsp.readFile(manifestPath, 'utf8');
+      const vcMatch = manifestXml.match(/android:versionCode="(\d+)"/);
+      const vnMatch = manifestXml.match(/android:versionName="([^"]+)"/);
+      if (vcMatch) versionCode = Number(vcMatch[1]);
+      if (vnMatch) versionName = vnMatch[1].trim();
+    } catch {
+      // fallback to defaults
+    }
+    try {
+      const stat = await fsp.stat(apkPath);
+      if (!stat.isFile() || stat.size === 0) {
+        return { available: false, apkPath, versionName, versionCode, sizeBytes: 0, updatedAt: '' };
+      }
+      return {
+        available: true,
+        apkPath,
+        versionName,
+        versionCode,
+        sizeBytes: stat.size,
+        mtimeMs: Math.floor(stat.mtimeMs),
+        updatedAt: stat.mtime.toISOString(),
+      };
+    } catch {
+      return { available: false, apkPath, versionName, versionCode, sizeBytes: 0, updatedAt: '' };
+    }
+  };
+
+  app.get('/api/mobile/apk-info', async (req: Request, res: Response) => {
+    const meta = await readApkMeta();
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+    const origin =
+      process.env.APP_URL && !process.env.APP_URL.includes('MY_APP_URL')
+        ? process.env.APP_URL.replace(/\/$/, '')
+        : host
+          ? `${proto}://${host}`
+          : '';
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const versionSuffix = `v=${meta.versionCode}&t=${meta.mtimeMs || Date.now()}`;
+    res.json({
+      available: meta.available,
+      versionName: meta.versionName,
+      versionCode: meta.versionCode,
+      sizeBytes: meta.sizeBytes,
+      updatedAt: meta.updatedAt,
+      fileName: `Skytunes-v${meta.versionName}.apk`,
+      downloadUrl: `/api/mobile/skytunes.apk?${versionSuffix}`,
+      absoluteDownloadUrl: origin ? `${origin}/api/mobile/skytunes.apk?${versionSuffix}` : undefined,
+      directReachable: true,
+    });
+  });
+
+  // Download compiled, signed standalone Android application (.apk)
+  const serveAndroidApk = async (req: Request, res: Response) => {
+    const meta = await readApkMeta();
+    if (!meta.available) {
+      res.status(404).json({ error: 'Compiled Android APK is not available yet.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="Skytunes-v${meta.versionName}.apk"`);
+    res.setHeader('Content-Length', String(meta.sizeBytes));
+    res.setHeader('ETag', `"skytunes-${meta.versionCode}-${meta.mtimeMs}"`);
+    res.setHeader('Last-Modified', new Date(meta.mtimeMs || Date.now()).toUTCString());
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    fs.createReadStream(meta.apkPath).pipe(res);
+  };
+
+  app.get('/api/mobile/skytunes.apk', serveAndroidApk);
+  app.head('/api/mobile/skytunes.apk', serveAndroidApk);
+
+  // Download pre-configured Android APK Build Kit (.zip) for Bubblewrap TWA / Capacitor
+  app.get('/api/mobile/android-kit.zip', async (req: Request, res: Response) => {
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+    const appOrigin = (process.env.APP_URL && !process.env.APP_URL.includes('MY_APP_URL'))
+      ? process.env.APP_URL.replace(/\/$/, '')
+      : `${proto}://${host}`;
+    const parsedHost = new URL(appOrigin).hostname;
+
+    const kitId = randomUUID();
+    const kitDir = path.resolve(os.tmpdir(), `skytunes-android-kit-${kitId}`);
+    const zipPath = path.resolve(os.tmpdir(), `skytunes-android-apk-kit-${kitId}.zip`);
+
+    try {
+      await fsp.mkdir(path.join(kitDir, 'android/app/src/main'), { recursive: true });
+      await fsp.mkdir(path.join(kitDir, 'icons'), { recursive: true });
+
+      const twaManifest = {
+        packageId: 'app.skytunes.player',
+        host: parsedHost,
+        name: 'Skytunes',
+        launcherName: 'Skytunes',
+        display: 'standalone',
+        themeColor: '#080B12',
+        navigationColor: '#070A10',
+        backgroundColor: '#070A10',
+        enableNotifications: true,
+        startUrl: '/',
+        iconUrl: `${appOrigin}/pwa-512x512.png`,
+        maskableIconUrl: `${appOrigin}/pwa-maskable-512x512.png`,
+        webManifestUrl: `${appOrigin}/manifest.webmanifest`,
+      };
+
+      const capacitorConfig = {
+        appId: 'app.skytunes.player',
+        appName: 'Skytunes',
+        webDir: 'dist',
+        server: {
+          url: appOrigin,
+          cleartext: appOrigin.startsWith('http://'),
+        },
+        android: {
+          backgroundColor: '#070A10',
+        },
+      };
+
+      const androidManifestXml = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.skytunes.player">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Skytunes"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    </application>
+</manifest>
+`;
+
+      const buildScript = `#!/usr/bin/env bash
+set -euo pipefail
+echo "=== Skytunes Android APK Builder ==="
+echo "App Origin: ${appOrigin}"
+if ! command -v npx >/dev/null 2>&1; then
+  echo "Install Node.js 20+ and Java JDK 17 + Android SDK first."
+  exit 1
+fi
+npx --yes @bubblewrap/cli init --manifest="${appOrigin}/manifest.webmanifest"
+npx --yes @bubblewrap/cli build
+echo "APK generated: app-release-signed.apk"
+`;
+
+      const readme = `# Skytunes Android APK Build Kit
+
+This bundle contains pre-configured Android packaging manifests and icons for **Skytunes** pointing to:
+\`${appOrigin}\`
+
+## Option 1: Instant Android Install (No Build Tools Needed)
+1. Open \`${appOrigin}\` in Chrome on your Android device.
+2. Tap **Install App** in Settings (or Chrome Menu -> **Install app**).
+3. Android Chrome generates and installs the native WebAPK automatically with lock-screen Media Session background audio.
+
+## Option 2: Compile a Standalone \`.apk\` File (Bubblewrap TWA)
+Requirements: Node.js 20+, JDK 17, and Android Command-Line Tools.
+\`\`\`bash
+chmod +x build-apk.sh
+./build-apk.sh
+\`\`\`
+
+## Option 3: Compile via Capacitor + Android Studio
+\`\`\`bash
+npm install @capacitor/core @capacitor/cli @capacitor/android
+npx cap add android
+npx cap open android
+# Build -> Build Bundle(s) / APK(s) -> Build APK(s)
+\`\`\`
+`;
+
+      await fsp.writeFile(
+        path.join(kitDir, 'twa-manifest.json'),
+        JSON.stringify(twaManifest, null, 2)
+      );
+      await fsp.writeFile(
+        path.join(kitDir, 'capacitor.config.json'),
+        JSON.stringify(capacitorConfig, null, 2)
+      );
+      await fsp.writeFile(
+        path.join(kitDir, 'android/app/src/main/AndroidManifest.xml'),
+        androidManifestXml
+      );
+      await fsp.writeFile(path.join(kitDir, 'build-apk.sh'), buildScript, { mode: 0o755 });
+      await fsp.writeFile(path.join(kitDir, 'README.md'), readme);
+
+      for (const iconName of ['pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'icon.svg']) {
+        const srcIcon = path.resolve(__dirname, 'public', iconName);
+        if (fs.existsSync(srcIcon)) {
+          await fsp.copyFile(srcIcon, path.join(kitDir, 'icons', iconName));
+        }
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const pyScript = `
+import os, sys, zipfile
+root = sys.argv[1]
+out_zip = sys.argv[2]
+with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root)
+            zf.write(full, os.path.join('skytunes-android-apk-kit', rel))
+`;
+        const proc = spawn('python3', ['-c', pyScript, kitDir, zipPath], { shell: false });
+        proc.on('error', reject);
+        proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`zip exited ${code}`))));
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="skytunes-android-apk-kit.zip"');
+      const stream = fs.createReadStream(zipPath);
+      stream.on('close', () => {
+        void fsp.rm(kitDir, { recursive: true, force: true }).catch(() => {});
+        void fsp.rm(zipPath, { force: true }).catch(() => {});
+      });
+      stream.pipe(res);
+    } catch (err: unknown) {
+      await fsp.rm(kitDir, { recursive: true, force: true }).catch(() => {});
+      await fsp.rm(zipPath, { force: true }).catch(() => {});
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to package Android APK kit',
+      });
+    }
+  });
+
+  // Built-in Orbital Station public relay stream (real ffmpeg-generated MP3 audio)
+  app.all('/api/demo-audio/:trackId', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type'
+    );
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ error: 'Method not allowed' });
+      return;
+    }
+
+    const spec = DEMO_TRACK_SPECS.find((t) => t.id === req.params.trackId);
+    if (!spec) {
+      res.status(404).json({ error: 'Demo track not found' });
+      return;
+    }
+
+    try {
+      const filePath = await ensureDemoAudioFile(spec);
+      const stat = await fsp.stat(filePath);
+      const fileSize = stat.size;
+      const isDownload = req.query.download === '1';
+
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Accept-Ranges', 'bytes');
+      if (isDownload) {
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${sanitizeAudioFilename(spec.fileName.replace(/\.mp3$/i, ''), 'mp3')}"`
+        );
+      } else {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+
+      const range = req.headers.range;
+      if (range) {
+        const match = range.match(/bytes=(\d+)-(\d*)/);
+        if (match) {
+          const start = Number(match[1]);
+          const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+          if (start >= fileSize || end < start) {
+            res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+            return;
+          }
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          fs.createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+      }
+
+      res.setHeader('Content-Length', String(fileSize));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      fs.createReadStream(filePath).pipe(res);
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Audio synthesis error' });
+    }
+  });
+
+  const applyStreamCorsHeaders = (res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type'
+    );
+  };
+
+  interface DriveTicketEntry {
+    token: string;
+    expiresAt: number;
+  }
+  const driveStreamTickets = new Map<string, DriveTicketEntry>();
+
+  const pruneDriveTickets = () => {
+    const now = Date.now();
+    for (const [k, v] of driveStreamTickets.entries()) {
+      if (v.expiresAt <= now) {
+        driveStreamTickets.delete(k);
+      }
+    }
+    while (driveStreamTickets.size >= 200) {
+      const oldestKey = driveStreamTickets.keys().next().value;
+      if (!oldestKey) break;
+      driveStreamTickets.delete(oldestKey);
+    }
+  };
+
+  const fetchDriveWithRedirects = async (
+    initialUrl: string,
+    extraHeaders: Record<string, string>,
+    method: 'GET' | 'HEAD' = 'GET'
+  ): Promise<{ response: globalThis.Response; cookieHeader: string }> => {
+    const cookieJar = new Map<string, string>();
+    let currentUrl = initialUrl;
+
+    const extractCookies = (headersObj: Headers) => {
+      const getSetCookie = (headersObj as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+      const setCookies: string[] =
+        typeof getSetCookie === 'function'
+          ? getSetCookie.call(headersObj)
+          : headersObj.get('set-cookie')
+            ? [headersObj.get('set-cookie')!]
+            : [];
+      for (const raw of setCookies) {
+        const firstPart = raw.split(';')[0]?.trim();
+        if (!firstPart) continue;
+        const eqIdx = firstPart.indexOf('=');
+        if (eqIdx > 0) {
+          cookieJar.set(firstPart.slice(0, eqIdx).trim(), firstPart.slice(eqIdx + 1).trim());
+        }
+      }
+    };
+
+    const buildCookieHeader = (): string =>
+      Array.from(cookieJar.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; ');
+
+    for (let hop = 0; hop < 7; hop++) {
+      const hdrs: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        ...extraHeaders,
+      };
+      const cookieStr = buildCookieHeader();
+      if (cookieStr) {
+        hdrs.Cookie = cookieStr;
+      }
+
+      const resp = await fetch(currentUrl, {
+        method,
+        headers: hdrs,
+        redirect: 'manual',
+      });
+      extractCookies(resp.headers);
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        await resp.body?.cancel().catch(() => {});
+        if (!loc) {
+          return { response: resp, cookieHeader: buildCookieHeader() };
+        }
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+
+      return { response: resp, cookieHeader: buildCookieHeader() };
+    }
+
+    throw new Error('Too many redirects from Google Drive');
+  };
+
+  interface DriveUpstreamCacheEntry {
+    directUrl: string;
+    cookieHeader: string;
+    expiresAt: number;
+  }
+  const driveUpstreamCache = new Map<string, DriveUpstreamCacheEntry>();
+
+  const resolvePublicDriveUpstream = async (
+    fileId: string,
+    resourceKey: string | undefined,
+    rangeHeader: string | undefined,
+    method: 'GET' | 'HEAD'
+  ): Promise<globalThis.Response | null> => {
+    const baseHeaders: Record<string, string> = {};
+    if (rangeHeader) {
+      baseHeaders.Range = rangeHeader;
+    }
+
+    const rkSuffix = resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : '';
+    const cacheKey = `${fileId}:${resourceKey || ''}`;
+
+    // Fast-path: Check cached direct stream URL (avoids Google Drive redirect quota throttling on replays)
+    const cached = driveUpstreamCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      try {
+        const cachedHeaders = { ...baseHeaders };
+        if (cached.cookieHeader) cachedHeaders.Cookie = cached.cookieHeader;
+        const { response: cachedResp } = await fetchDriveWithRedirects(
+          cached.directUrl,
+          cachedHeaders,
+          method
+        );
+        const cType = (cachedResp.headers.get('content-type') || '').toLowerCase();
+        if ((cachedResp.ok || cachedResp.status === 206 || cachedResp.status === 416) && !cType.includes('text/html')) {
+          return cachedResp;
+        }
+        await cachedResp.body?.cancel().catch(() => {});
+        driveUpstreamCache.delete(cacheKey);
+      } catch {
+        driveUpstreamCache.delete(cacheKey);
+      }
+    }
+
+    const candidateUrls = [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t${rkSuffix}`,
+      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}${rkSuffix}`,
+      `https://docs.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}${rkSuffix}`,
+      `https://drive.google.com/u/0/uc?id=${encodeURIComponent(fileId)}&export=download&confirm=t${rkSuffix}`,
+      `https://docs.google.com/uc?id=${encodeURIComponent(fileId)}&export=download${rkSuffix}`,
+    ];
+
+    for (const candidate of candidateUrls) {
+      // If browser/MediaPlayer issued HEAD, still probe confirm form with GET if HTML returned
+      const { response: firstResp, cookieHeader } = await fetchDriveWithRedirects(
+        candidate,
+        baseHeaders,
+        method
+      );
+      const firstType = (firstResp.headers.get('content-type') || '').toLowerCase();
+
+      if (firstResp.ok && !firstType.includes('text/html')) {
+        driveUpstreamCache.set(cacheKey, {
+          directUrl: firstResp.url || candidate,
+          cookieHeader,
+          expiresAt: Date.now() + 25 * 60 * 1000,
+        });
+        return firstResp;
+      }
+
+      if (firstType.includes('text/html')) {
+        const html = method === 'HEAD'
+          ? await (await fetchDriveWithRedirects(candidate, {}, 'GET')).response.text()
+          : await firstResp.text();
+        if (method === 'HEAD') {
+          await firstResp.body?.cancel().catch(() => {});
+        }
+        const confirmUrl = extractDriveConfirmDownloadUrl(html, fileId);
+        if (confirmUrl) {
+          const confirmHeaders = { ...baseHeaders };
+          if (cookieHeader) confirmHeaders.Cookie = cookieHeader;
+          const { response: confirmed, cookieHeader: confirmedCookies } = await fetchDriveWithRedirects(
+            confirmUrl,
+            confirmHeaders,
+            method
+          );
+          const confirmedType = (confirmed.headers.get('content-type') || '').toLowerCase();
+          if ((confirmed.ok || confirmed.status === 206 || confirmed.status === 416) && !confirmedType.includes('text/html')) {
+            driveUpstreamCache.set(cacheKey, {
+              directUrl: confirmed.url || confirmUrl,
+              cookieHeader: confirmedCookies || cookieHeader,
+              expiresAt: Date.now() + 25 * 60 * 1000,
+            });
+            return confirmed;
+          }
+          await confirmed.body?.cancel().catch(() => {});
+        }
+      } else {
+        if (firstResp.status === 416) {
+          return firstResp;
+        }
+        await firstResp.body?.cancel().catch(() => {});
+      }
+    }
+
+    return null;
+  };
+
+  const pipeUpstreamAudio = async (
+    upstream: globalThis.Response,
+    req: Request,
+    res: Response,
+    fileName: string,
+    isDownload: boolean
+  ) => {
+    applyStreamCorsHeaders(res);
+
+    const rawType = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const resolvedType =
+      rawType.startsWith('audio/') && !rawType.includes('octet-stream')
+        ? rawType
+        : guessAudioMimeType(fileName);
+
+    res.status(upstream.status);
+    res.setHeader('Content-Type', resolvedType);
+
+    const contentEncoding = upstream.headers.get('content-encoding');
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength && !contentEncoding) {
+      res.setHeader('Content-Length', contentLength);
+    }
+
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) {
+      res.setHeader('Content-Range', contentRange);
+    }
+    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+
+    if (isDownload) {
+      const extMatch = fileName.match(/\.([a-z0-9]+)$/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'mp3';
+      const safeName = sanitizeAudioFilename(fileName.replace(/\.[^.]+$/, ''), ext);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
+    if (req.method === 'HEAD' || !upstream.body) {
+      await upstream.body?.cancel().catch(() => {});
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(
+      upstream.body as unknown as import('node:stream/web').ReadableStream
+    );
+
+    const cleanup = () => {
+      nodeStream.destroy();
+    };
+    req.on('close', cleanup);
+
+    nodeStream.on('error', () => {
+      req.off('close', cleanup);
+      if (!res.headersSent) res.status(502).end();
+      else res.destroy();
+    });
+    nodeStream.on('end', () => {
+      req.off('close', cleanup);
+    });
+    nodeStream.pipe(res);
+  };
+
+  // Issue short-lived in-memory ticket for streaming Google Picker OAuth files via Range requests
+  app.post('/api/drive/stream-ticket', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    const token =
+      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'Missing Drive Bearer token' });
+      return;
+    }
+    pruneDriveTickets();
+    const ticket = randomUUID();
+    driveStreamTickets.set(ticket, {
+      token,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ticket });
+  });
+
+  // Parse public Google Drive folder without requiring account sign-in
+  app.post('/api/drive/public-folder', async (req: Request, res: Response) => {
+    const folderUrlOrId = typeof req.body?.folderUrlOrId === 'string' ? req.body.folderUrlOrId : '';
+    const customName = typeof req.body?.customName === 'string' ? req.body.customName.trim() : '';
+    const folderInfo = extractDriveFolderInfo(folderUrlOrId);
+    if (!folderInfo) {
+      res.status(400).json({
+        error: 'Enter a valid public Google Drive folder URL or Folder ID.',
+      });
+      return;
+    }
+
+    const { folderId, resourceKey } = folderInfo;
+    const rkParam = resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : '';
+
+    try {
+      const embeddedUrl = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}${rkParam}#list`;
+      const headers = {
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      };
+
+      const { response: resp } = await fetchDriveWithRedirects(embeddedUrl, headers, 'GET');
+      const html = await resp.text();
+      let files = parsePublicDriveFolderHtml(html);
+
+      let folderName = customName;
+      if (!folderName) {
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+        if (titleMatch && titleMatch[1]) {
+          folderName = titleMatch[1].replace(/\s*-\s*Google Drive\s*$/i, '').trim();
+        }
+      }
+
+      if (files.length === 0) {
+        const fallbackUrl = resourceKey
+          ? `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}?usp=sharing&resourcekey=${encodeURIComponent(resourceKey)}`
+          : `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}?usp=sharing`;
+        const { response: fallbackResp } = await fetchDriveWithRedirects(fallbackUrl, headers, 'GET');
+        const fallbackHtml = await fallbackResp.text();
+        files = parsePublicDriveFolderHtml(fallbackHtml);
+        if (!folderName) {
+          const tMatch = fallbackHtml.match(/<title>([^<]+)<\/title>/i);
+          if (tMatch && tMatch[1]) {
+            folderName = tMatch[1].replace(/\s*-\s*Google Drive\s*$/i, '').trim();
+          }
+        }
+        if (
+          files.length === 0 &&
+          (fallbackResp.status === 401 ||
+            fallbackResp.status === 403 ||
+            fallbackHtml.includes('accounts.google.com/ServiceLogin'))
+        ) {
+          res.status(403).json({
+            error:
+              'This Google Drive folder is private. Set sharing to "Anyone with the link" to stream without signing in.',
+          });
+          return;
+        }
+      }
+
+      if (
+        files.length === 0 &&
+        (resp.status === 401 || resp.status === 403 || html.includes('accounts.google.com/ServiceLogin'))
+      ) {
+        res.status(403).json({
+          error:
+            'This Google Drive folder is private. Set sharing to "Anyone with the link" to stream without signing in.',
+        });
+        return;
+      }
+
+      res.json({
+        folderId,
+        folderName: folderName || `Drive Folder ${folderId.slice(0, 6)}`,
+        tracks: files.map((file) => {
+          const nameParam = `name=${encodeURIComponent(file.fileName)}`;
+          return {
+            id: `drive-${folderId}-${file.fileId}`,
+            title: file.title,
+            artist: file.artist,
+            album: folderName || 'Public Drive Folder',
+            durationSec: 0,
+            fileName: file.fileName,
+            sizeLabel: file.sizeLabel,
+            mimeType: file.mimeType,
+            folderId,
+            folderName: folderName || `Drive Folder ${folderId.slice(0, 6)}`,
+            streamUrl: `/api/drive/stream/${encodeURIComponent(file.fileId)}?${nameParam}${rkParam}`,
+            downloadUrl: `/api/drive/stream/${encodeURIComponent(file.fileId)}?download=1&${nameParam}${rkParam}`,
+            sourceType: 'drive-public',
+          };
+        }),
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to reach public Google Drive folder.',
+      });
+    }
+  });
+
+  // Stream or explicitly download a public Google Drive audio file with Range forwarding & zero local disk save
+  app.all('/api/drive/stream/:fileId', async (req: Request, res: Response) => {
+    if (req.method === 'OPTIONS') {
+      applyStreamCorsHeaders(res);
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ error: 'Method not allowed' });
+      return;
+    }
+
+    const fileId = extractDriveFileId(req.params.fileId || '');
+    if (!fileId) {
+      res.status(400).json({ error: 'Invalid Google Drive file ID' });
+      return;
+    }
+
+    const fileName =
+      typeof req.query.name === 'string' && req.query.name.trim()
+        ? req.query.name.trim()
+        : `${fileId}.mp3`;
+    const resourceKey =
+      typeof req.query.resourcekey === 'string' && req.query.resourcekey.trim()
+        ? req.query.resourcekey.trim()
+        : undefined;
+    const isDownload = req.query.download === '1';
+
+    try {
+      const upstream = await resolvePublicDriveUpstream(
+        fileId,
+        resourceKey,
+        req.headers.range,
+        req.method as 'GET' | 'HEAD'
+      );
+      if (!upstream) {
+        applyStreamCorsHeaders(res);
+        res.status(404).json({
+          error: 'Audio file is unavailable or not publicly shared on Google Drive.',
+        });
+        return;
+      }
+      await pipeUpstreamAudio(upstream, req, res, fileName, isDownload);
+    } catch (err: unknown) {
+      applyStreamCorsHeaders(res);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Drive streaming proxy error',
+      });
+    }
+  });
+
+  // Stream an authenticated Google Picker file via HTTP Range ticket (with automatic public fallback)
+  app.all('/api/drive/auth-stream/:fileId', async (req: Request, res: Response) => {
+    if (req.method === 'OPTIONS') {
+      applyStreamCorsHeaders(res);
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ error: 'Method not allowed' });
+      return;
+    }
+
+    const fileId = extractDriveFileId(req.params.fileId || '');
+    if (!fileId) {
+      res.status(400).json({ error: 'Invalid Google Drive file ID' });
+      return;
+    }
+
+    const fileName =
+      typeof req.query.name === 'string' && req.query.name.trim()
+        ? req.query.name.trim()
+        : `${fileId}.mp3`;
+    const isDownload = req.query.download === '1';
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+    const ticketEntry = ticket ? driveStreamTickets.get(ticket) : undefined;
+    const token =
+      ticketEntry && ticketEntry.expiresAt > Date.now()
+        ? ticketEntry.token
+        : undefined;
+
+    try {
+      if (token) {
+        const hdrs: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+        };
+        if (req.headers.range) {
+          hdrs.Range = req.headers.range;
+        }
+        const upstream = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+          {
+            method: req.method,
+            headers: hdrs,
+            redirect: 'follow',
+          }
+        );
+        if (upstream.ok || upstream.status === 206 || upstream.status === 416) {
+          await pipeUpstreamAudio(upstream, req, res, fileName, isDownload);
+          return;
+        }
+        await upstream.body?.cancel().catch(() => {});
+      }
+
+      // Automatic fallback for files inside a picked folder when drive.file doesn't cover children directly
+      const fallbackUpstream = await resolvePublicDriveUpstream(
+        fileId,
+        undefined,
+        req.headers.range,
+        req.method as 'GET' | 'HEAD'
+      );
+      if (fallbackUpstream) {
+        await pipeUpstreamAudio(fallbackUpstream, req, res, fileName, isDownload);
+        return;
+      }
+
+      applyStreamCorsHeaders(res);
+      res.status(token ? 403 : 401).json({
+        error: token
+          ? 'Drive denied access to this file. Pick the audio file directly or share the folder publicly.'
+          : 'Drive session ticket expired. Sign in again to continue streaming.',
+      });
+    } catch (err: unknown) {
+      applyStreamCorsHeaders(res);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Authenticated Drive stream error',
+      });
+    }
+  });
+
+  const converterRouter = express.Router();
+  converterRouter.use((req: Request, res: Response, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  converterRouter.get('/version', async (_req: Request, res: Response) => {
+    const [ffmpegAvailable, state] = await Promise.all([
+      checkFfmpegAvailable(),
+      Promise.resolve(getEngineState()),
+    ]);
+    res.json({
+      ok: true,
+      version: state.version,
+      latestVersion: state.version,
+      updateAvailable: false,
+      mode: 'skytunes-engine',
+      ffmpegAvailable,
+      canAutoUpdate: true,
+      supportedFormats: ffmpegAvailable
+        ? ['mp3', 'm4a', 'flac', 'opus', 'wav']
+        : ['m4a', 'opus', 'wav'],
+      updatedAt: state.signatureUpdatedAt,
+      note: 'YTMate YouTube-to-MP3 & Public Playlist Conversion Engine (Zero yt-dlp)',
+    });
+  });
+
+  converterRouter.post('/update', async (_req: Request, res: Response) => {
+    const result = await refreshYouTubeEngineSignatures();
+    res.status(result.ok ? 200 : 502).json({
+      ...result,
+      mode: 'skytunes-engine',
+    });
+  });
+
+  converterRouter.post('/inspect', async (req: Request, res: Response) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies : undefined;
+    const check = validateMediaUrl(url);
+    if (!check.valid || !check.normalizedUrl) {
+      res.status(400).json({ error: check.reason || 'Invalid URL' });
+      return;
+    }
+
+    try {
+      const info = await inspectMediaSource(check.normalizedUrl, cookies);
+      res.json(info);
+    } catch (err: unknown) {
+      res.status(422).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect media URL.',
+      });
+    }
+  });
+
+  converterRouter.post('/jobs', (req: Request, res: Response) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies : undefined;
+    const check = validateMediaUrl(url);
+    if (!check.valid || !check.normalizedUrl) {
+      res.status(400).json({ error: check.reason || 'Invalid URL' });
+      return;
+    }
+
+    const { fmt, kbps } = getValidatedFormats(req.body?.format, req.body?.bitrate);
+    const destination =
+      req.body?.destination === 'google-drive' ? 'google-drive' : 'direct-download';
+    const targetFolderId =
+      typeof req.body?.targetFolderId === 'string' ? req.body.targetFolderId.trim() : undefined;
+    const targetFolderName =
+      typeof req.body?.targetFolderName === 'string' ? req.body.targetFolderName.trim() : undefined;
+    const embedMetadata = req.body?.embedMetadata !== false;
+    const normalizeAudio = Boolean(req.body?.normalizeAudio);
+
+    const authHeader = req.headers.authorization;
+    const accessToken =
+      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+
+    if (destination === 'google-drive' && !accessToken) {
+      res.status(401).json({
+        error: 'Sign in with Google Drive first to save converted files directly into your Drive folder.',
+      });
+      return;
+    }
+
+    const jobId = randomUUID();
+    const workDir = path.resolve(JOBS_ROOT, jobId);
+    const job: YtDlpBatchJob = {
+      jobId,
+      sourceUrl: check.normalizedUrl,
+      format: fmt,
+      bitrate: kbps,
+      destination,
+      targetFolderId,
+      targetFolderName,
+      status: 'resolving',
+      overallPercent: 0,
+      currentSpeed: '0 B/s',
+      stageLabel: 'Initializing YTMate conversion engine...',
+      items: [],
+    };
+
+    const record: InternalJobRecord = {
+      job,
+      workDir,
+      clients: new Set<Response>(),
+      filesByIndex: new Map(),
+      cancelled: false,
+    };
+    activeJobs.set(jobId, record);
+
+    void runConversionJob(record, { embedMetadata, normalizeAudio, accessToken, cookies });
+
+    res.status(202).json(job);
+  });
+
+  converterRouter.post(
+    '/upload',
+    express.raw({ type: '*/*', limit: '250mb' }),
+    async (req: Request, res: Response) => {
+      const fileBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (fileBuf.length < 128) {
+        res.status(400).json({ error: 'Uploaded video or audio file is empty.' });
+        return;
+      }
+
+      const rawName = decodeURIComponent(
+        String(req.headers['x-skytunes-filename'] || req.query.filename || 'uploaded-video.mp4')
+      );
+      const { fmt, kbps } = getValidatedFormats(
+        req.headers['x-skytunes-format'] || req.query.format,
+        req.headers['x-skytunes-bitrate'] || req.query.bitrate
+      );
+      const destination =
+        (req.headers['x-skytunes-destination'] || req.query.destination) === 'google-drive'
+          ? 'google-drive'
+          : 'direct-download';
+      const targetFolderId = decodeURIComponent(
+        String(req.headers['x-skytunes-folder-id'] || req.query.targetFolderId || '')
+      ).trim() || undefined;
+      const targetFolderName = decodeURIComponent(
+        String(req.headers['x-skytunes-folder-name'] || req.query.targetFolderName || '')
+      ).trim() || undefined;
+      const embedMetadata = String(req.headers['x-skytunes-metadata'] ?? 'true') !== 'false';
+      const normalizeAudio = String(req.headers['x-skytunes-normalize'] ?? 'false') === 'true';
+
+      const authHeader = req.headers.authorization;
+      const accessToken =
+        authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+
+      if (destination === 'google-drive' && !accessToken) {
+        res.status(401).json({
+          error: 'Sign in with Google Drive first or switch destination to Direct Browser Save.',
+        });
+        return;
+      }
+
+      const extMatch = rawName.toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+      const rawExt = extMatch ? extMatch[1] : 'mp4';
+      const baseTitle = rawName.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_]+/g, ' ').trim() || 'Uploaded Media';
+
+      const jobId = randomUUID();
+      const workDir = path.resolve(JOBS_ROOT, jobId);
+      await fsp.mkdir(workDir, { recursive: true });
+      const rawInputPath = path.join(workDir, `001_upload.${rawExt}`);
+      await fsp.writeFile(rawInputPath, fileBuf);
+
+      const job: YtDlpBatchJob = {
+        jobId,
+        sourceUrl: `local://${rawName}`,
+        format: fmt,
+        bitrate: kbps,
+        destination,
+        targetFolderId,
+        targetFolderName,
+        status: 'running',
+        overallPercent: 25,
+        currentSpeed: 'Local File',
+        stageLabel: `Converting ${baseTitle} to ${fmt.toUpperCase()} ${kbps}kbps...`,
+        items: [
+          {
+            index: 1,
+            title: baseTitle,
+            url: `local://${rawName}`,
+            status: 'converting',
+            percent: 25,
+            speed: 'Local File',
+            eta: '00:02',
+          },
+        ],
+      };
+
+      const record: InternalJobRecord = {
+        job,
+        workDir,
+        clients: new Set<Response>(),
+        filesByIndex: new Map(),
+        cancelled: false,
+      };
+      activeJobs.set(jobId, record);
+
+      void (async () => {
+        try {
+          const item = job.items[0];
+          const hasFfmpeg = await checkFfmpegAvailable();
+          let finalFormat = job.format;
+          let finalFilePath = rawInputPath;
+
+          if (hasFfmpeg) {
+            finalFilePath = path.join(workDir, `001_converted.${job.format}`);
+            await transcodeWithFfmpeg({
+              inputPath: rawInputPath,
+              outputPath: finalFilePath,
+              format: job.format,
+              bitrate: job.bitrate,
+              title: baseTitle,
+              embedMetadata,
+              normalizeAudio,
+              isCancelled: () => record.cancelled,
+              onChildProcess: (proc) => {
+                record.process = proc;
+              },
+              onConvertProgress: (convPct) => {
+                item.percent = Math.min(95, 25 + Math.round(convPct * 0.7));
+                job.overallPercent = Math.round(item.percent);
+                broadcastJobUpdate(record);
+              },
+            });
+          } else if (rawExt !== job.format) {
+            finalFormat = rawExt as YtDlpFormat;
+            item.actualFormat = rawExt;
+          }
+
+          const cleanName = sanitizeAudioFilename(baseTitle, finalFormat);
+          const mimeType = guessAudioMimeType(cleanName);
+          record.filesByIndex.set(1, {
+            filePath: finalFilePath,
+            fileName: cleanName,
+            mimeType,
+          });
+          item.fileName = cleanName;
+          item.actualFormat = finalFormat;
+          item.downloadReadyUrl = `/api/converter/jobs/${jobId}/file/1`;
+
+          if (job.destination === 'google-drive' && accessToken) {
+            item.status = 'uploading';
+            item.percent = 95;
+            job.stageLabel = `Uploading ${cleanName} to Google Drive...`;
+            broadcastJobUpdate(record);
+            const uploaded = await uploadFileToGoogleDrive(
+              finalFilePath,
+              cleanName,
+              mimeType,
+              accessToken,
+              job.targetFolderId,
+              job.targetFolderName
+            );
+            item.driveFileId = uploaded.id;
+            item.driveWebLink = uploaded.webViewLink;
+            await fsp.rm(finalFilePath, { force: true }).catch(() => {});
+            record.filesByIndex.delete(1);
+          }
+
+          item.status = 'completed';
+          item.percent = 100;
+          job.status = 'completed';
+          job.overallPercent = 100;
+          job.currentSpeed = '0 B/s';
+          job.stageLabel = `Conversion complete: ${cleanName} ready`;
+          broadcastJobUpdate(record);
+        } catch (err: unknown) {
+          if (!record.cancelled) {
+            const msg = err instanceof Error ? err.message : 'Local file conversion failed';
+            job.items[0].status = 'error';
+            job.items[0].error = msg;
+            job.status = 'error';
+            job.error = msg;
+            job.stageLabel = msg;
+            broadcastJobUpdate(record);
+          }
+        } finally {
+          record.process = undefined;
+          scheduleJobCleanup(jobId);
+        }
+      })();
+
+      res.status(202).json(job);
+    }
+  );
+
+  converterRouter.get('/jobs/:jobId', (req: Request, res: Response) => {
+    const rec = activeJobs.get(req.params.jobId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Conversion job not found' });
+      return;
+    }
+    res.json(rec.job);
+  });
+
+  converterRouter.get('/jobs/:jobId/events', (req: Request, res: Response) => {
+    const rec = activeJobs.get(req.params.jobId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Conversion job not found' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    rec.clients.add(res);
+    res.write(`data: ${JSON.stringify(rec.job)}\n\n`);
+
+    req.on('close', () => {
+      rec.clients.delete(res);
+    });
+  });
+
+  converterRouter.get('/jobs/:jobId/file/:index', async (req: Request, res: Response) => {
+    const rec = activeJobs.get(req.params.jobId || '');
+    const index = Number(req.params.index);
+    if (!rec || !Number.isFinite(index)) {
+      res.status(404).json({ error: 'Converted file not found' });
+      return;
+    }
+
+    const entry = rec.filesByIndex.get(index);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'File expired or already uploaded' });
+      return;
+    }
+
+    res.setHeader('Content-Type', entry.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${entry.fileName}"`);
+    fs.createReadStream(entry.filePath).pipe(res);
+  });
+
+  converterRouter.post('/jobs/:jobId/cancel', async (req: Request, res: Response) => {
+    const rec = activeJobs.get(req.params.jobId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Job not found' });
+      return;
+    }
+
+    rec.cancelled = true;
+    rec.job.status = 'cancelled';
+    rec.job.stageLabel = 'Conversion cancelled';
+    if (rec.process) {
+      rec.process.kill('SIGTERM');
+    }
+    broadcastJobUpdate(rec);
+    await fsp.rm(rec.workDir, { recursive: true, force: true }).catch(() => {});
+    res.json({ ok: true });
+  });
+
+  app.use('/api/converter', converterRouter);
+  app.use('/api/ytdlp', converterRouter);
+
+  const httpServer = http.createServer(app);
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const shutdown = () => {
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.warn(`[Skytunes] Port ${PORT} already bound by an existing instance; exiting cleanly for supervisor.`);
+      process.exit(0);
+    } else {
+      console.error('[Skytunes] Server error:', err);
+      process.exit(1);
+    }
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Skytunes server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+createApp().catch((err) => {
+  console.error('Failed to start Skytunes server:', err);
+  process.exit(1);
+});

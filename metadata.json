@@ -1,0 +1,6 @@
+{
+  "name": "Skytunes",
+  "description": "Alien spaceship sound system for streaming MP3 tracks from public Google Drive folders with zero device caching, 10-band equalizer, crossfade, and yt-dlp batch extraction.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

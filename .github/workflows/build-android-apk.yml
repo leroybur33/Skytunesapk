@@ -1,0 +1,86 @@
+name: Build Native Android APK
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build & Sign Skytunes Native APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Android SDK packaging tools & FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aapt apksigner dalvik-exchange libandroid-23-java zipalign ffmpeg
+          sudo mkdir -p /usr/lib/android-sdk/platforms/android-23
+          sudo ln -sf /usr/share/java/com.android.android-23.jar /usr/lib/android-sdk/platforms/android-23/android.jar
+
+      - name: Install Node dependencies
+        run: npm ci || npm install
+
+      - name: TypeScript lint & unit tests
+        run: |
+          npm run lint
+          npx --yes tsx --test src/utils/skytunes.test.ts
+
+      - name: Build & sign native Android APK
+        run: bash scripts/build-android-apk.sh
+
+      - name: Inspect APK badging & version
+        id: apk_meta
+        run: |
+          VERSION_NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android-app/AndroidManifest.xml | head -n 1)
+          VERSION_CODE=$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' android-app/AndroidManifest.xml | head -n 1)
+          echo "version_name=${VERSION_NAME:-1.4.2}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE:-16}" >> "$GITHUB_OUTPUT"
+          aapt dump badging android-dist/skytunes.apk | head -n 25
+          cp android-dist/skytunes.apk "android-dist/Skytunes-v${VERSION_NAME:-1.4.2}.apk"
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skytunes-Android-APK-v${{ steps.apk_meta.outputs.version_name }}
+          path: |
+            android-dist/skytunes.apk
+            android-dist/Skytunes-v${{ steps.apk_meta.outputs.version_name }}.apk
+          retention-days: 90
+
+      - name: Publish latest APK to GitHub Releases
+        if: github.event_name == 'push'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: "Skytunes Native Android APK (v${{ steps.apk_meta.outputs.version_name }})"
+          body: |
+            Automated native Android APK build from commit `${{ github.sha }}`.
+            - Version: `v${{ steps.apk_meta.outputs.version_name }}` (code `${{ steps.apk_meta.outputs.version_code }}`)
+            - Package: `app.skytunes.android`
+            - Signed with release keystore and verified via `apksigner`.
+          files: |
+            android-dist/skytunes.apk
+            android-dist/Skytunes-v${{ steps.apk_meta.outputs.version_name }}.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

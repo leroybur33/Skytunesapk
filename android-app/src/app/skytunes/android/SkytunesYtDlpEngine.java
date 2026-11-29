@@ -1,0 +1,2874 @@
+package app.skytunes.android;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class SkytunesYtDlpEngine {
+    private static final String CONFIG_FILE = "skytunes_converter_config.json";
+    private static final String DEFAULT_ENGINE_VERSION = "3.0.0";
+    private static final String DEFAULT_WEB_VERSION = "2.20261020.01.00";
+    private static final int MAX_PLAYLIST_ENTRIES = 350;
+    private static final String WEB_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+    private static final Pattern VIDEO_ID_RE = Pattern.compile("^[a-zA-Z0-9_-]{11}$");
+    private static final Pattern PLAYLIST_ID_RE = Pattern.compile("^[a-zA-Z0-9_-]{8,128}$");
+
+    private static final class ClientProfile {
+        final String clientName;
+        final String clientId;
+        final String clientVersion;
+        final String userAgent;
+        final String deviceMake;
+        final String deviceModel;
+        final String osName;
+        final String osVersion;
+        final int androidSdkVersion;
+        final boolean isThirdPartyEmbed;
+
+        ClientProfile(
+                String clientName,
+                String clientId,
+                String clientVersion,
+                String userAgent,
+                String deviceMake,
+                String deviceModel,
+                String osName,
+                String osVersion,
+                int androidSdkVersion,
+                boolean isThirdPartyEmbed) {
+            this.clientName = clientName;
+            this.clientId = clientId;
+            this.clientVersion = clientVersion;
+            this.userAgent = userAgent;
+            this.deviceMake = deviceMake;
+            this.deviceModel = deviceModel;
+            this.osName = osName;
+            this.osVersion = osVersion;
+            this.androidSdkVersion = androidSdkVersion;
+            this.isThirdPartyEmbed = isThirdPartyEmbed;
+        }
+    }
+
+    private static final class AudioStreamCandidate {
+        final String url;
+        final String mimeType;
+        final String userAgent;
+        final String referer;
+        final int bitrate;
+        final boolean isMp3Audio;
+        final boolean isMp4Audio;
+        final boolean isWebmOpus;
+
+        AudioStreamCandidate(String url, String mimeType, String userAgent, String referer, int bitrate) {
+            this.url = url;
+            this.mimeType = mimeType == null ? "audio/mp4" : mimeType;
+            this.userAgent = userAgent;
+            this.referer = referer;
+            this.bitrate = bitrate;
+            String lower = this.mimeType.toLowerCase(Locale.US);
+            this.isMp3Audio = lower.contains("audio/mpeg") || lower.contains("mp3");
+            this.isMp4Audio = lower.contains("audio/mp4") || lower.contains("mp4a");
+            this.isWebmOpus = lower.contains("opus") || lower.contains("webm");
+        }
+    }
+
+    private static final class TrackEntry {
+        int index;
+        String title;
+        String url;
+        String videoId;
+        double durationSec;
+        String status = "queued";
+        double percent = 0;
+        String speed = "0 B/s";
+        String eta = "--:--";
+        String downloadReadyUrl;
+        String driveFileId;
+        String driveWebLink;
+        String fileName;
+        String actualFormat;
+        boolean autoSaved = false;
+        String error;
+
+        JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("index", index);
+            o.put("title", title);
+            o.put("url", url);
+            if (durationSec > 0) o.put("durationSec", durationSec);
+            o.put("status", status);
+            o.put("percent", percent);
+            o.put("speed", speed);
+            o.put("eta", eta);
+            if (downloadReadyUrl != null) o.put("downloadReadyUrl", downloadReadyUrl);
+            if (driveFileId != null) o.put("driveFileId", driveFileId);
+            if (driveWebLink != null) o.put("driveWebLink", driveWebLink);
+            if (fileName != null) o.put("fileName", fileName);
+            if (actualFormat != null) o.put("actualFormat", actualFormat);
+            if (autoSaved) o.put("autoSaved", true);
+            if (error != null) o.put("error", error);
+            return o;
+        }
+    }
+
+    private static final class ReadyFile {
+        final File file;
+        final String fileName;
+        final String mimeType;
+
+        ReadyFile(File file, String fileName, String mimeType) {
+            this.file = file;
+            this.fileName = fileName;
+            this.mimeType = mimeType;
+        }
+    }
+
+    private static final class BatchJob {
+        final String jobId;
+        final String sourceUrl;
+        final String format;
+        final String bitrate;
+        final String destination;
+        final String targetFolderId;
+        final String targetFolderName;
+        final boolean embedMetadata;
+        final boolean normalizeAudio;
+        final String accessToken;
+        final String cookies;
+        final File workDir;
+
+        volatile String status = "resolving";
+        volatile int overallPercent = 0;
+        volatile String currentSpeed = "0 B/s";
+        volatile String stageLabel = "Initializing extractor...";
+        volatile String error = null;
+        volatile boolean cancelled = false;
+
+        final List<TrackEntry> items = new ArrayList<TrackEntry>();
+        final ConcurrentHashMap<Integer, ReadyFile> filesByIndex = new ConcurrentHashMap<Integer, ReadyFile>();
+        final CopyOnWriteArrayList<OutputStream> sseClients = new CopyOnWriteArrayList<OutputStream>();
+
+        BatchJob(
+                String jobId,
+                String sourceUrl,
+                String format,
+                String bitrate,
+                String destination,
+                String targetFolderId,
+                String targetFolderName,
+                boolean embedMetadata,
+                boolean normalizeAudio,
+                String accessToken,
+                String cookies,
+                File workDir) {
+            this.jobId = jobId;
+            this.sourceUrl = sourceUrl;
+            this.format = format;
+            this.bitrate = bitrate;
+            this.destination = destination;
+            this.targetFolderId = targetFolderId;
+            this.targetFolderName = targetFolderName;
+            this.embedMetadata = embedMetadata;
+            this.normalizeAudio = normalizeAudio;
+            this.accessToken = accessToken;
+            this.cookies = cookies;
+            this.workDir = workDir;
+        }
+
+        synchronized String toJsonString() {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("jobId", jobId);
+                o.put("sourceUrl", sourceUrl);
+                o.put("format", format);
+                o.put("bitrate", bitrate);
+                o.put("destination", destination);
+                if (targetFolderId != null && !targetFolderId.isEmpty()) o.put("targetFolderId", targetFolderId);
+                if (targetFolderName != null && !targetFolderName.isEmpty()) o.put("targetFolderName", targetFolderName);
+                o.put("status", status);
+                o.put("overallPercent", overallPercent);
+                o.put("currentSpeed", currentSpeed);
+                o.put("stageLabel", stageLabel);
+                if (error != null) o.put("error", error);
+                JSONArray arr = new JSONArray();
+                for (TrackEntry t : items) {
+                    arr.put(t.toJson());
+                }
+                o.put("items", arr);
+                return o.toString();
+            } catch (Throwable err) {
+                return "{\"jobId\":\"" + jobId + "\",\"status\":\"error\",\"items\":[]}";
+            }
+        }
+    }
+
+    private final Context context;
+    private final ExecutorService workerPool = Executors.newCachedThreadPool();
+    private final ConcurrentHashMap<String, BatchJob> activeJobs = new ConcurrentHashMap<String, BatchJob>();
+    private final Object configLock = new Object();
+
+    public SkytunesYtDlpEngine(Context context) {
+        this.context = context != null ? context.getApplicationContext() : null;
+    }
+
+    public boolean isCustomRelayReachable() {
+        String relay = getConfiguredRelayUrl();
+        if (relay.isEmpty()) return false;
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(relay + "/api/converter/version").openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(2500);
+            int code = conn.getResponseCode();
+            String ct = conn.getContentType();
+            conn.disconnect();
+            return code == 200 && ct != null && ct.toLowerCase(Locale.US).contains("application/json");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public String getConfiguredRelayUrl() {
+        JSONObject cfg = readConfig();
+        return cfg.optString("relayUrl", "").trim().replaceAll("/+$", "");
+    }
+
+    private static String stripConverterPrefix(String path) {
+        if (path == null) return "";
+        if (path.startsWith("/api/converter/")) {
+            return path.substring("/api/converter".length());
+        }
+        if (path.startsWith("/api/ytdlp/")) {
+            return path.substring("/api/ytdlp".length());
+        }
+        return path;
+    }
+
+    public boolean handleRequest(
+            OutputStream out,
+            String method,
+            String path,
+            String fullPath,
+            Map<String, String> headers,
+            byte[] body) throws IOException {
+
+        String subPath = stripConverterPrefix(path);
+
+        // Optional user-configured external server relay (only used when explicitly configured & reachable)
+        if ("/relay".equals(subPath) && "POST".equals(method)) {
+            handleSetRelay(out, body);
+            return true;
+        }
+
+        String relay = getConfiguredRelayUrl();
+        if (!relay.isEmpty() && !"/version".equals(subPath) && !"/update".equals(subPath)) {
+            if (tryProxyRelay(out, relay, method, fullPath, headers, body)) {
+                return true;
+            }
+        }
+
+        if ("/version".equals(subPath) && "GET".equals(method)) {
+            handleVersion(out);
+            return true;
+        }
+        if ("/update".equals(subPath) && "POST".equals(method)) {
+            handleUpdate(out);
+            return true;
+        }
+        if ("/inspect".equals(subPath) && "POST".equals(method)) {
+            handleInspect(out, body);
+            return true;
+        }
+        if ("/jobs".equals(subPath) && "POST".equals(method)) {
+            handleCreateJob(out, headers, body);
+            return true;
+        }
+        if ("/upload".equals(subPath) && "POST".equals(method)) {
+            handleUploadLocalFile(out, headers, body);
+            return true;
+        }
+        if (subPath.startsWith("/jobs/")) {
+            String rest = subPath.substring("/jobs/".length());
+            if (rest.endsWith("/events") && "GET".equals(method)) {
+                String jobId = rest.substring(0, rest.length() - "/events".length());
+                handleJobEvents(out, jobId);
+                return true;
+            }
+            if (rest.endsWith("/cancel") && "POST".equals(method)) {
+                String jobId = rest.substring(0, rest.length() - "/cancel".length());
+                handleCancelJob(out, jobId);
+                return true;
+            }
+            int fileSegIdx = rest.indexOf("/file/");
+            if (fileSegIdx > 0 && ("GET".equals(method) || "HEAD".equals(method))) {
+                String jobId = rest.substring(0, fileSegIdx);
+                String idxStr = rest.substring(fileSegIdx + "/file/".length());
+                handleServeJobFile(out, jobId, idxStr, "HEAD".equals(method));
+                return true;
+            }
+            if (!rest.contains("/") && "GET".equals(method)) {
+                handleGetJob(out, rest);
+                return true;
+            }
+        }
+
+        sendJson(out, 404, "{\"error\":\"Unknown converter endpoint\"}");
+        return true;
+    }
+
+    private void handleSetRelay(OutputStream out, byte[] body) throws IOException {
+        try {
+            JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+            String nextRelay = req.optString("relayUrl", "").trim().replaceAll("/+$", "");
+            if (!nextRelay.isEmpty()) {
+                URL u = new URL(nextRelay);
+                if (!"http".equalsIgnoreCase(u.getProtocol()) && !"https".equalsIgnoreCase(u.getProtocol())) {
+                    sendJson(out, 400, "{\"error\":\"Relay URL must start with http:// or https://\"}");
+                    return;
+                }
+            }
+            JSONObject cfg = readConfig();
+            cfg.put("relayUrl", nextRelay);
+            saveConfig(cfg);
+
+            boolean reachable = !nextRelay.isEmpty() && isCustomRelayReachable();
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("relayUrl", nextRelay);
+            resp.put("reachable", reachable);
+            sendJson(out, 200, resp.toString());
+        } catch (Throwable err) {
+            sendJson(out, 400, "{\"error\":\"Invalid relay configuration\"}");
+        }
+    }
+
+    private void handleVersion(OutputStream out) throws IOException {
+        String relay = getConfiguredRelayUrl();
+        if (!relay.isEmpty() && tryProxyRelay(out, relay, "GET", "/api/converter/version", new HashMap<String, String>(), new byte[0])) {
+            return;
+        }
+        try {
+            JSONObject cfg = readConfig();
+            String currentVer = cfg.optString("version", DEFAULT_ENGINE_VERSION);
+            String latestVer = cfg.optString("latestVersion", "");
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("version", currentVer);
+            if (!latestVer.isEmpty()) resp.put("latestVersion", latestVer);
+            resp.put("updateAvailable", !latestVer.isEmpty() && !latestVer.equals(currentVer));
+            resp.put("mode", "android-native");
+            resp.put("ffmpegAvailable", false);
+            resp.put("canAutoUpdate", true);
+            JSONArray fmts = new JSONArray();
+            fmts.put("mp3");
+            fmts.put("m4a");
+            fmts.put("wav");
+            fmts.put("opus");
+            resp.put("supportedFormats", fmts);
+            resp.put("relayUrl", relay);
+            resp.put("updatedAt", cfg.optString("updatedAt", ""));
+            resp.put("note", "YTMate Android Engine · Native MP3 via YTMate + M4A/WAV/OPUS");
+            sendJson(out, 200, resp.toString());
+        } catch (Throwable err) {
+            sendJson(out, 500, "{\"ok\":false,\"error\":\"Failed to read Skytunes engine version\"}");
+        }
+    }
+
+    private void handleUpdate(OutputStream out) throws IOException {
+        String relay = getConfiguredRelayUrl();
+        JSONObject cfg = readConfig();
+        String previousVersion = cfg.optString("version", DEFAULT_ENGINE_VERSION);
+
+        String remoteMsg = "";
+        if (!relay.isEmpty()) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(relay + "/api/converter/update").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(30000);
+                conn.setDoOutput(true);
+                int code = conn.getResponseCode();
+                String respTxt = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                conn.disconnect();
+                if (code == 200 && respTxt.trim().startsWith("{")) {
+                    JSONObject remoteJson = new JSONObject(respTxt);
+                    remoteMsg = remoteJson.optString("message", "");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        try {
+            String[] ytmateMeta = discoverYtmateMirrorConfig();
+            String[] ytWebMeta = fetchLiveYouTubeClientMeta();
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy.MM.dd", Locale.US);
+            sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+            String stamp = sdf.format(new Date());
+            String nextVersion = DEFAULT_ENGINE_VERSION + "+" + stamp;
+            boolean changed = !nextVersion.equals(previousVersion);
+
+            cfg.put("version", nextVersion);
+            cfg.put("latestVersion", nextVersion);
+            if (ytmateMeta != null) {
+                cfg.put("ytmateOrigin", ytmateMeta[0]);
+                cfg.put("ytmateApiKey", ytmateMeta[1]);
+                cfg.put("ytmateEndpoint", ytmateMeta[2]);
+                cfg.put("ytmateAuthOrigin", ytmateMeta[3]);
+                cfg.put("ytmateWorkerUrl", ytmateMeta[4]);
+            }
+            if (ytWebMeta[0] != null && !ytWebMeta[0].isEmpty()) {
+                cfg.put("webClientVersion", ytWebMeta[0]);
+            }
+            if (ytWebMeta[1] != null && !ytWebMeta[1].isEmpty()) {
+                cfg.put("visitorData", ytWebMeta[1]);
+            }
+            cfg.put("updatedAt", String.valueOf(System.currentTimeMillis()));
+            saveConfig(cfg);
+
+            String epTag = ytmateMeta != null && !ytmateMeta[2].isEmpty() ? (" (" + ytmateMeta[2] + ")") : "";
+            String message;
+            if (!remoteMsg.isEmpty()) {
+                message = remoteMsg;
+            } else {
+                message = "YTMate Android Engine v" + nextVersion + " active" + epTag + ".";
+            }
+
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("updated", changed || ytmateMeta != null);
+            resp.put("previousVersion", previousVersion);
+            resp.put("currentVersion", nextVersion);
+            resp.put("mode", !relay.isEmpty() && isCustomRelayReachable() ? "remote-relay" : "android-native");
+            resp.put("message", message);
+            sendJson(out, 200, resp.toString());
+        } catch (Throwable err) {
+            JSONObject resp = new JSONObject();
+            try {
+                resp.put("ok", false);
+                resp.put("updated", false);
+                resp.put("previousVersion", previousVersion);
+                resp.put("currentVersion", previousVersion);
+                resp.put("mode", "android-native");
+                resp.put("error", "Could not refresh YouTube engine signatures: " + err.getMessage());
+                resp.put("message", "Engine refresh failed. Check your internet connection.");
+            } catch (Throwable ignored) {
+            }
+            sendJson(out, 502, resp.toString());
+        }
+    }
+
+    private void handleInspect(OutputStream out, byte[] body) throws IOException {
+        try {
+            JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+            String rawUrl = req.optString("url", "").trim();
+            String normalizedUrl = normalizeInputUrl(rawUrl);
+            if (normalizedUrl == null) {
+                sendJson(out, 400, "{\"error\":\"Enter a valid YouTube song or public playlist URL.\"}");
+                return;
+            }
+
+            String[] ids = extractYouTubeIds(normalizedUrl);
+            String videoId = ids[0];
+            String playlistId = ids[1];
+
+            if (playlistId != null && shouldTreatAsPlaylist(normalizedUrl, playlistId)) {
+                JSONObject plInfo = inspectPublicPlaylist(playlistId);
+                if (plInfo != null && plInfo.optJSONArray("entries") != null && plInfo.optJSONArray("entries").length() > 0) {
+                    sendJson(out, 200, plInfo.toString());
+                    return;
+                }
+            }
+
+            if (videoId != null) {
+                JSONObject singleInfo = inspectSingleVideo(videoId, normalizedUrl);
+                sendJson(out, 200, singleInfo.toString());
+                return;
+            }
+
+            if (playlistId != null) {
+                JSONObject plInfo = inspectPublicPlaylist(playlistId);
+                if (plInfo != null && plInfo.optJSONArray("entries") != null && plInfo.optJSONArray("entries").length() > 0) {
+                    sendJson(out, 200, plInfo.toString());
+                    return;
+                }
+            }
+
+            sendJson(out, 422, "{\"error\":\"Could not resolve tracks from that URL. Verify it is a public YouTube song or public playlist link.\"}");
+        } catch (Throwable err) {
+            sendJson(out, 422, "{\"error\":" + JSONObject.quote("Inspection failed: " + err.getMessage()) + "}");
+        }
+    }
+
+    private void handleCreateJob(OutputStream out, Map<String, String> headers, byte[] body) throws IOException {
+        try {
+            JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+            String rawUrl = req.optString("url", "").trim();
+            String normalizedUrl = normalizeInputUrl(rawUrl);
+            if (normalizedUrl == null) {
+                sendJson(out, 400, "{\"error\":\"Enter a valid YouTube song or playlist URL.\"}");
+                return;
+            }
+
+            String format = validateFormat(req.optString("format", "m4a"));
+            String bitrate = validateBitrate(req.optString("bitrate", "320"));
+            String destination = "google-drive".equals(req.optString("destination")) ? "google-drive" : "direct-download";
+            String targetFolderId = req.optString("targetFolderId", "").trim();
+            String targetFolderName = req.optString("targetFolderName", "").trim();
+            boolean embedMetadata = req.optBoolean("embedMetadata", true);
+            boolean normalizeAudio = req.optBoolean("normalizeAudio", false);
+            String cookies = parseCookieInputJava(req.optString("cookies", ""));
+
+            String authHeader = headers.get("authorization");
+            String accessToken = null;
+            if (authHeader != null && authHeader.startsWith("Bearer ")) {
+                accessToken = authHeader.substring(7).trim();
+            }
+
+            if ("google-drive".equals(destination) && (accessToken == null || accessToken.isEmpty())) {
+                sendJson(out, 401, "{\"error\":\"Sign in with Google Drive first or switch destination to Direct Browser Save.\"}");
+                return;
+            }
+
+            String jobId = UUID.randomUUID().toString();
+            File cacheRoot = context != null ? context.getCacheDir() : new File("/data/local/tmp");
+            File workDir = new File(new File(cacheRoot, "skytunes-converter"), jobId);
+            workDir.mkdirs();
+
+            final BatchJob job = new BatchJob(
+                    jobId, normalizedUrl, format, bitrate, destination,
+                    targetFolderId, targetFolderName, embedMetadata, normalizeAudio,
+                    accessToken, cookies, workDir);
+            activeJobs.put(jobId, job);
+
+            workerPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    runBatchJob(job);
+                }
+            });
+
+            sendJsonStatus(out, 202, "Accepted", job.toJsonString());
+        } catch (Throwable err) {
+            sendJson(out, 500, "{\"error\":" + JSONObject.quote("Failed to start extraction: " + err.getMessage()) + "}");
+        }
+    }
+
+    private void handleUploadLocalFile(OutputStream out, Map<String, String> headers, final byte[] body) throws IOException {
+        try {
+            if (body == null || body.length < 128) {
+                sendJson(out, 400, "{\"error\":\"Uploaded video or audio file is empty.\"}");
+                return;
+            }
+            String rawName = java.net.URLDecoder.decode(
+                    headers.containsKey("x-skytunes-filename") ? headers.get("x-skytunes-filename") : "uploaded-video.mp4",
+                    "UTF-8");
+            final String format = validateFormat(headers.get("x-skytunes-format"));
+            String bitrate = validateBitrate(headers.get("x-skytunes-bitrate"));
+            String destination = "google-drive".equals(headers.get("x-skytunes-destination")) ? "google-drive" : "direct-download";
+            String targetFolderId = headers.containsKey("x-skytunes-folder-id")
+                    ? java.net.URLDecoder.decode(headers.get("x-skytunes-folder-id"), "UTF-8").trim()
+                    : "";
+            String targetFolderName = headers.containsKey("x-skytunes-folder-name")
+                    ? java.net.URLDecoder.decode(headers.get("x-skytunes-folder-name"), "UTF-8").trim()
+                    : "";
+            String authHeader = headers.get("authorization");
+            String accessToken = (authHeader != null && authHeader.startsWith("Bearer ")) ? authHeader.substring(7).trim() : null;
+            if ("google-drive".equals(destination) && (accessToken == null || accessToken.isEmpty())) {
+                sendJson(out, 401, "{\"error\":\"Sign in with Google Drive first or switch destination to Direct Browser Save.\"}");
+                return;
+            }
+
+            String lower = rawName.toLowerCase(Locale.US);
+            int dot = lower.lastIndexOf('.');
+            final String rawExt = (dot >= 0 && dot + 1 < lower.length()) ? lower.substring(dot + 1) : "mp4";
+            final String baseTitle = (dot > 0 ? rawName.substring(0, dot) : rawName).replace('_', ' ').trim();
+
+            String jobId = UUID.randomUUID().toString();
+            File cacheRoot = context != null ? context.getCacheDir() : new File("/data/local/tmp");
+            File workDir = new File(new File(cacheRoot, "skytunes-converter"), jobId);
+            workDir.mkdirs();
+
+            final File rawFile = new File(workDir, "001_upload." + rawExt);
+            FileOutputStream fos = new FileOutputStream(rawFile);
+            try {
+                fos.write(body);
+                fos.flush();
+            } finally {
+                fos.close();
+            }
+
+            final BatchJob job = new BatchJob(
+                    jobId, "local://" + rawName, format, bitrate, destination,
+                    targetFolderId, targetFolderName, true, false,
+                    accessToken, "", workDir);
+
+            final TrackEntry item = new TrackEntry();
+            item.index = 1;
+            item.title = baseTitle.isEmpty() ? "Uploaded Media" : baseTitle;
+            item.url = "local://" + rawName;
+            item.status = "converting";
+            item.percent = 30;
+            item.speed = "Local File";
+            item.eta = "00:02";
+            job.items.add(item);
+            job.status = "running";
+            job.overallPercent = 30;
+            job.currentSpeed = "Local File";
+            job.stageLabel = "Converting " + item.title + " on Android device...";
+            activeJobs.put(jobId, job);
+
+            workerPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        File finalFile;
+                        String targetExt;
+                        String mimeType;
+                        if ("wav".equals(format)) {
+                            File wavFile = new File(job.workDir, "001_out.wav");
+                            if (decodeToWav(rawFile, wavFile)) {
+                                rawFile.delete();
+                                finalFile = wavFile;
+                                targetExt = "wav";
+                                mimeType = "audio/wav";
+                            } else {
+                                finalFile = rawFile;
+                                targetExt = rawExt;
+                                mimeType = "audio/mp4";
+                            }
+                        } else {
+                            File m4aFile = new File(job.workDir, "001_out.m4a");
+                            if (remuxToM4a(rawFile, m4aFile)) {
+                                rawFile.delete();
+                                finalFile = m4aFile;
+                                targetExt = "m4a";
+                                mimeType = "audio/mp4";
+                            } else {
+                                finalFile = rawFile;
+                                targetExt = rawExt;
+                                mimeType = "audio/mp4";
+                            }
+                        }
+                        String cleanName = sanitizeFilename(item.title, targetExt);
+                        item.fileName = cleanName;
+                        item.actualFormat = targetExt;
+                        job.filesByIndex.put(1, new ReadyFile(finalFile, cleanName, mimeType));
+                        item.downloadReadyUrl = "/api/converter/jobs/" + job.jobId + "/file/1";
+
+                        if ("google-drive".equals(job.destination) && job.accessToken != null && !job.accessToken.isEmpty()) {
+                            item.status = "uploading";
+                            item.percent = 90;
+                            job.stageLabel = "Uploading " + cleanName + " to Google Drive...";
+                            broadcastJob(job);
+                            String[] driveRes = uploadFileToGoogleDrive(
+                                    finalFile, cleanName, mimeType, job.accessToken, job.targetFolderId, job.targetFolderName);
+                            item.driveFileId = driveRes[0];
+                            item.driveWebLink = driveRes[1];
+                        } else {
+                            item.autoSaved = saveFileToDownloadsSkytunes(finalFile, cleanName, mimeType);
+                        }
+                        item.status = "completed";
+                        item.percent = 100;
+                        job.status = "completed";
+                        job.overallPercent = 100;
+                        job.currentSpeed = "0 B/s";
+                        job.stageLabel = item.autoSaved
+                                ? ("Saved " + cleanName + " to Downloads/Skytunes")
+                                : ("Conversion complete: " + cleanName + " ready");
+                        broadcastJob(job);
+                    } catch (Throwable err) {
+                        item.status = "error";
+                        item.error = err.getMessage() != null ? err.getMessage() : "Local conversion failed";
+                        job.status = "error";
+                        job.error = item.error;
+                        job.stageLabel = item.error;
+                        broadcastJob(job);
+                    } finally {
+                        scheduleCleanup(job.jobId);
+                    }
+                }
+            });
+
+            sendJsonStatus(out, 202, "Accepted", job.toJsonString());
+        } catch (Throwable err) {
+            sendJson(out, 500, "{\"error\":" + JSONObject.quote("Failed to process uploaded file: " + err.getMessage()) + "}");
+        }
+    }
+
+    private void handleGetJob(OutputStream out, String jobId) throws IOException {
+        BatchJob job = activeJobs.get(jobId);
+        if (job == null) {
+            sendJson(out, 404, "{\"error\":\"Extraction job not found\"}");
+            return;
+        }
+        sendJson(out, 200, job.toJsonString());
+    }
+
+    private void handleJobEvents(OutputStream out, String jobId) throws IOException {
+        BatchJob job = activeJobs.get(jobId);
+        if (job == null) {
+            sendJson(out, 404, "{\"error\":\"Extraction job not found\"}");
+            return;
+        }
+
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("HTTP/1.1 200 OK\r\n");
+        hdr.append("Content-Type: text/event-stream; charset=utf-8\r\n");
+        hdr.append("Cache-Control: no-cache, no-store\r\n");
+        hdr.append("Access-Control-Allow-Origin: *\r\n");
+        hdr.append("Connection: keep-alive\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        job.sseClients.add(out);
+        try {
+            writeSsePayload(out, job.toJsonString());
+            while (!isTerminalStatus(job.status)) {
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException ignored) {
+                    break;
+                }
+                // Heartbeat keeps socket alive in WebView
+                out.write(": ping\n\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            writeSsePayload(out, job.toJsonString());
+        } catch (IOException ignored) {
+            // client closed SSE stream
+        } finally {
+            job.sseClients.remove(out);
+        }
+    }
+
+    private void handleCancelJob(OutputStream out, String jobId) throws IOException {
+        BatchJob job = activeJobs.get(jobId);
+        if (job == null) {
+            sendJson(out, 404, "{\"error\":\"Job not found\"}");
+            return;
+        }
+        job.cancelled = true;
+        job.status = "cancelled";
+        job.stageLabel = "Extraction cancelled";
+        broadcastJob(job);
+        deleteDirRecursive(job.workDir);
+        sendJson(out, 200, "{\"ok\":true}");
+    }
+
+    private void handleServeJobFile(OutputStream out, String jobId, String idxStr, boolean isHead) throws IOException {
+        BatchJob job = activeJobs.get(jobId);
+        if (job == null) {
+            sendJson(out, 404, "{\"error\":\"Extracted file not found\"}");
+            return;
+        }
+        int idx;
+        try {
+            idx = Integer.parseInt(idxStr);
+        } catch (NumberFormatException err) {
+            sendJson(out, 400, "{\"error\":\"Invalid track index\"}");
+            return;
+        }
+        ReadyFile rf = job.filesByIndex.get(idx);
+        if (rf == null || !rf.file.exists()) {
+            sendJson(out, 404, "{\"error\":\"File expired or not ready\"}");
+            return;
+        }
+
+        long len = rf.file.length();
+        String safeName = rf.fileName.replaceAll("[\"\\\\/]", "_");
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("HTTP/1.1 200 OK\r\n");
+        hdr.append("Content-Type: ").append(rf.mimeType).append("\r\n");
+        hdr.append("Content-Length: ").append(len).append("\r\n");
+        hdr.append("Accept-Ranges: bytes\r\n");
+        hdr.append("Content-Disposition: attachment; filename=\"").append(safeName).append("\"\r\n");
+        hdr.append("Access-Control-Allow-Origin: *\r\n");
+        hdr.append("Cache-Control: no-store\r\n");
+        hdr.append("Connection: close\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+
+        if (!isHead) {
+            FileInputStream fis = new FileInputStream(rf.file);
+            try {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+            } finally {
+                try {
+                    fis.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        out.flush();
+    }
+
+    private void runBatchJob(final BatchJob job) {
+        try {
+            job.status = "resolving";
+            job.stageLabel = "Resolving source tracks on device...";
+            broadcastJob(job);
+
+            String[] ids = extractYouTubeIds(job.sourceUrl);
+            String videoId = ids[0];
+            String playlistId = ids[1];
+
+            List<TrackEntry> resolved = new ArrayList<TrackEntry>();
+            if (playlistId != null && shouldTreatAsPlaylist(job.sourceUrl, playlistId)) {
+                JSONObject plInfo = inspectPublicPlaylist(playlistId);
+                if (plInfo != null) {
+                    JSONArray entries = plInfo.optJSONArray("entries");
+                    if (entries != null) {
+                        for (int i = 0; i < entries.length(); i++) {
+                            JSONObject e = entries.optJSONObject(i);
+                            if (e == null) continue;
+                            TrackEntry te = new TrackEntry();
+                            te.index = i + 1;
+                            te.title = e.optString("title", "Track " + (i + 1));
+                            te.url = e.optString("url", "");
+                            te.durationSec = e.optDouble("durationSec", 0);
+                            String[] eIds = extractYouTubeIds(te.url);
+                            te.videoId = eIds[0];
+                            resolved.add(te);
+                        }
+                    }
+                }
+            }
+
+            if (resolved.isEmpty() && videoId != null) {
+                JSONObject singleInfo = inspectSingleVideo(videoId, job.sourceUrl);
+                JSONArray entries = singleInfo.optJSONArray("entries");
+                if (entries != null && entries.length() > 0) {
+                    JSONObject e = entries.optJSONObject(0);
+                    TrackEntry te = new TrackEntry();
+                    te.index = 1;
+                    te.title = e.optString("title", "Extracted Track");
+                    te.url = e.optString("url", job.sourceUrl);
+                    te.videoId = videoId;
+                    te.durationSec = e.optDouble("durationSec", 0);
+                    resolved.add(te);
+                }
+            }
+
+            if (resolved.isEmpty()) {
+                job.status = "error";
+                job.error = "Could not find playable audio tracks at that URL. Verify it is a public YouTube song or public playlist.";
+                job.stageLabel = job.error;
+                broadcastJob(job);
+                return;
+            }
+
+            if (job.cancelled) return;
+
+            synchronized (job) {
+                job.items.clear();
+                job.items.addAll(resolved);
+            }
+            job.status = "running";
+            String effectiveLabel = "flac".equals(job.format)
+                    ? "M4A (Native Android AAC)"
+                    : job.format.toUpperCase(Locale.US);
+            job.stageLabel = "Converting " + resolved.size() + " track(s) as " + effectiveLabel + " via YTMate Engine";
+            broadcastJob(job);
+
+            for (int i = 0; i < job.items.size(); i++) {
+                if (job.cancelled) break;
+                TrackEntry item = job.items.get(i);
+                processTrackItem(job, item, i, job.items.size());
+                evictOldAutoSavedCache(job, item.index);
+                updateJobOverallPercent(job);
+                broadcastJob(job);
+            }
+
+            if (!job.cancelled) {
+                boolean anySuccess = false;
+                int okCount = 0;
+                for (TrackEntry t : job.items) {
+                    if ("completed".equals(t.status)) {
+                        anySuccess = true;
+                        okCount++;
+                    }
+                }
+                job.status = anySuccess ? "completed" : "error";
+                job.overallPercent = 100;
+                job.currentSpeed = "0 B/s";
+                job.stageLabel = anySuccess
+                        ? "Batch complete: " + okCount + "/" + job.items.size() + " ready"
+                        : "Batch finished with errors";
+                if (!anySuccess && job.items.size() > 0 && job.items.get(0).error != null) {
+                    job.error = job.items.get(0).error;
+                }
+                broadcastJob(job);
+            }
+        } catch (Throwable err) {
+            if (!job.cancelled) {
+                job.status = "error";
+                job.error = err.getMessage() != null ? err.getMessage() : "Extraction failed";
+                job.stageLabel = job.error;
+                broadcastJob(job);
+            }
+        } finally {
+            scheduleCleanup(job.jobId);
+        }
+    }
+
+    private void processTrackItem(BatchJob job, TrackEntry item, int pos, int total) {
+        try {
+            item.status = "downloading";
+            item.percent = 0;
+            item.speed = "Resolving...";
+            item.eta = "--:--";
+            job.stageLabel = "Resolving " + (pos + 1) + "/" + total + ": " + item.title;
+            broadcastJob(job);
+
+            boolean wantOpus = "opus".equals(job.format);
+            AudioStreamCandidate stream = resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies);
+            if (stream == null) {
+                item.status = "error";
+                item.error = "Unable to extract playable audio stream via YTMate or YouTube mirrors. Try updating the engine or converting a local video file directly.";
+                return;
+            }
+
+            String rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
+            File rawFile = new File(job.workDir, String.format(Locale.US, "%03d_raw.%s", item.index, rawExt));
+            downloadStreamWithProgress(job, item, stream, rawFile);
+            if (job.cancelled) return;
+
+            item.status = "converting";
+            item.percent = 100;
+            item.speed = "0 B/s";
+            item.eta = "00:00";
+
+            String targetExt;
+            String mimeType;
+            File finalFile;
+
+            if ("wav".equals(job.format)) {
+                job.stageLabel = "Converting " + item.title + " to WAV...";
+                broadcastJob(job);
+                File wavFile = new File(job.workDir, String.format(Locale.US, "%03d_out.wav", item.index));
+                if (decodeToWav(rawFile, wavFile)) {
+                    rawFile.delete();
+                    finalFile = wavFile;
+                    targetExt = "wav";
+                    mimeType = "audio/wav";
+                } else {
+                    finalFile = rawFile;
+                    targetExt = rawExt;
+                    mimeType = stream.isMp3Audio ? "audio/mpeg" : (stream.isWebmOpus ? "audio/webm" : "audio/mp4");
+                }
+            } else if ("mp3".equals(job.format) && stream.isMp3Audio) {
+                targetExt = "mp3";
+                mimeType = "audio/mpeg";
+                finalFile = rawFile;
+            } else if ("opus".equals(job.format) && stream.isWebmOpus) {
+                targetExt = "opus";
+                mimeType = "audio/webm";
+                finalFile = rawFile;
+            } else {
+                job.stageLabel = "Packaging " + item.title + " (" + rawExt.toUpperCase(Locale.US) + ")...";
+                broadcastJob(job);
+                File m4aFile = new File(job.workDir, String.format(Locale.US, "%03d_out.m4a", item.index));
+                if (stream.isMp4Audio && remuxToM4a(rawFile, m4aFile)) {
+                    rawFile.delete();
+                    finalFile = m4aFile;
+                } else {
+                    finalFile = rawFile;
+                }
+                targetExt = stream.isMp3Audio ? "mp3" : (stream.isMp4Audio ? "m4a" : rawExt);
+                mimeType = stream.isMp3Audio ? "audio/mpeg" : (stream.isMp4Audio ? "audio/mp4" : "audio/webm");
+            }
+
+            String cleanName = sanitizeFilename(item.title, targetExt);
+            item.fileName = cleanName;
+            item.actualFormat = targetExt;
+            job.filesByIndex.put(item.index, new ReadyFile(finalFile, cleanName, mimeType));
+            item.downloadReadyUrl = "/api/converter/jobs/" + job.jobId + "/file/" + item.index;
+
+            if ("google-drive".equals(job.destination) && job.accessToken != null && !job.accessToken.isEmpty()) {
+                item.status = "uploading";
+                job.stageLabel = "Uploading " + cleanName + " to Google Drive...";
+                broadcastJob(job);
+                try {
+                    String[] driveRes = uploadFileToGoogleDrive(
+                            finalFile, cleanName, mimeType, job.accessToken, job.targetFolderId, job.targetFolderName);
+                    item.driveFileId = driveRes[0];
+                    item.driveWebLink = driveRes[1];
+                    item.status = "completed";
+                    item.percent = 100;
+                } catch (Throwable upErr) {
+                    item.status = "error";
+                    item.error = upErr.getMessage() != null ? upErr.getMessage() : "Google Drive upload failed";
+                }
+            } else {
+                item.autoSaved = saveFileToDownloadsSkytunes(finalFile, cleanName, mimeType);
+                item.status = "completed";
+                item.percent = 100;
+                job.stageLabel = item.autoSaved
+                        ? ("Saved " + cleanName + " to Downloads/Skytunes")
+                        : ("Converted " + cleanName);
+            }
+        } catch (Throwable err) {
+            item.status = "error";
+            item.error = err.getMessage() != null ? err.getMessage() : "Extraction failed";
+        }
+    }
+
+    private void evictOldAutoSavedCache(BatchJob job, int currentIndex) {
+        int evictUpTo = currentIndex - 5;
+        if (evictUpTo < 1) return;
+        for (int idx = 1; idx <= evictUpTo; idx++) {
+            int pos = idx - 1;
+            if (pos >= 0 && pos < job.items.size() && job.items.get(pos).autoSaved) {
+                ReadyFile oldRf = job.filesByIndex.remove(idx);
+                if (oldRf != null && oldRf.file != null && oldRf.file.exists()) {
+                    try {
+                        oldRf.file.delete();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean saveFileToDownloadsSkytunes(File srcFile, String fileName, String mimeType) {
+        if (context == null || srcFile == null || !srcFile.exists()) return false;
+        String safeName = sanitizeFilename(
+                fileName != null && fileName.contains(".") ? fileName.substring(0, fileName.lastIndexOf('.')) : fileName,
+                fileName != null && fileName.contains(".") ? fileName.substring(fileName.lastIndexOf('.') + 1) : "mp3");
+        String effMime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "audio/mpeg";
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            if (writeFileViaMediaStoreDownloads(srcFile, safeName, effMime)) {
+                return true;
+            }
+        }
+
+        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File targetDir = new File(dir, "Skytunes");
+        if (!targetDir.exists()) targetDir.mkdirs();
+        File outFile = new File(targetDir, safeName);
+        if (!targetDir.canWrite()) {
+            File appDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (appDir != null) {
+                File subDir = new File(appDir, "Skytunes");
+                if (!subDir.exists()) subDir.mkdirs();
+                outFile = new File(subDir, safeName);
+            }
+        }
+        FileInputStream fis = null;
+        FileOutputStream fos = null;
+        try {
+            fis = new FileInputStream(srcFile);
+            fos = new FileOutputStream(outFile, false);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                fos.write(buf, 0, n);
+            }
+            fos.flush();
+            MediaScannerConnection.scanFile(
+                    context,
+                    new String[]{outFile.getAbsolutePath()},
+                    new String[]{effMime},
+                    null);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean writeFileViaMediaStoreDownloads(File srcFile, String fileName, String mimeType) {
+        FileInputStream fis = null;
+        try {
+            Class<?> downloadsClass = Class.forName("android.provider.MediaStore$Downloads");
+            Field uriField = downloadsClass.getField("EXTERNAL_CONTENT_URI");
+            Uri collection = (Uri) uriField.get(null);
+
+            ContentValues values = new ContentValues();
+            values.put("_display_name", fileName);
+            values.put("mime_type", mimeType);
+            values.put("relative_path", Environment.DIRECTORY_DOWNLOADS + "/Skytunes");
+            values.put("is_pending", 1);
+
+            ContentResolver resolver = context.getContentResolver();
+            Uri itemUri = resolver.insert(collection, values);
+            if (itemUri == null) return false;
+
+            OutputStream os = resolver.openOutputStream(itemUri);
+            if (os == null) return false;
+            fis = new FileInputStream(srcFile);
+            try {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    os.write(buf, 0, n);
+                }
+                os.flush();
+            } finally {
+                os.close();
+            }
+
+            ContentValues finishValues = new ContentValues();
+            finishValues.put("is_pending", 0);
+            resolver.update(itemUri, finishValues, null, null);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void downloadStreamWithProgress(
+            BatchJob job, TrackEntry item, AudioStreamCandidate stream, File destFile) throws IOException {
+        final long chunkSize = 512L * 1024L;
+        FileOutputStream fos = new FileOutputStream(destFile);
+        long startNs = System.nanoTime();
+        long lastEmitMs = 0L;
+        long bytesReadTotal = 0L;
+        long totalBytes = -1L;
+        boolean useRanged = true;
+        byte[] buf = new byte[32768];
+
+        try {
+            while (true) {
+                if (job.cancelled) {
+                    throw new IOException("Cancelled by user");
+                }
+                long rangeEnd = totalBytes > 0
+                        ? Math.min(totalBytes - 1L, bytesReadTotal + chunkSize - 1L)
+                        : bytesReadTotal + chunkSize - 1L;
+
+                HttpURLConnection conn = (HttpURLConnection) new URL(stream.url).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("User-Agent", stream.userAgent);
+                conn.setRequestProperty("Accept", "*/*");
+                if (stream.referer != null && !stream.referer.isEmpty()) {
+                    conn.setRequestProperty("Referer", stream.referer);
+                }
+                if (useRanged) {
+                    conn.setRequestProperty("Range", "bytes=" + bytesReadTotal + "-" + rangeEnd);
+                }
+
+                int code = conn.getResponseCode();
+                if (code == 416 && bytesReadTotal > 0L) {
+                    conn.disconnect();
+                    break;
+                }
+                if (code < 200 || code >= 300) {
+                    conn.disconnect();
+                    throw new IOException("Audio CDN returned HTTP " + code);
+                }
+
+                if (code == 206) {
+                    String cr = conn.getHeaderField("Content-Range");
+                    if (cr != null) {
+                        int slash = cr.lastIndexOf('/');
+                        if (slash >= 0 && slash + 1 < cr.length()) {
+                            try {
+                                totalBytes = Long.parseLong(cr.substring(slash + 1).trim());
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+                } else {
+                    useRanged = false;
+                    String clHeader = conn.getHeaderField("Content-Length");
+                    if (clHeader != null && !clHeader.isEmpty()) {
+                        try {
+                            totalBytes = Long.parseLong(clHeader.trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                    if (totalBytes <= 0) {
+                        totalBytes = conn.getContentLength();
+                    }
+                }
+
+                InputStream in = new BufferedInputStream(conn.getInputStream());
+                long chunkBytes = 0L;
+                try {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (job.cancelled) {
+                            throw new IOException("Cancelled by user");
+                        }
+                        fos.write(buf, 0, n);
+                        bytesReadTotal += n;
+                        chunkBytes += n;
+
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs - lastEmitMs >= 180L) {
+                            lastEmitMs = nowMs;
+                            double elapsedSec = Math.max(0.08, (System.nanoTime() - startNs) / 1_000_000_000.0);
+                            double bps = bytesReadTotal / elapsedSec;
+                            item.speed = formatBytesPerSec(bps);
+                            job.currentSpeed = item.speed;
+                            if (totalBytes > 0) {
+                                item.percent = Math.min(99.0, (bytesReadTotal * 100.0) / totalBytes);
+                                long remBytes = Math.max(0L, totalBytes - bytesReadTotal);
+                                long etaSec = bps > 10 ? (long) (remBytes / bps) : 0L;
+                                item.eta = String.format(Locale.US, "%02d:%02d", etaSec / 60, etaSec % 60);
+                            } else {
+                                item.percent = Math.min(90.0, item.percent + 2.0);
+                            }
+                            updateJobOverallPercent(job);
+                            broadcastJob(job);
+                        }
+                    }
+                } finally {
+                    try {
+                        in.close();
+                    } catch (IOException ignored) {
+                    }
+                    conn.disconnect();
+                }
+
+                if (!useRanged || chunkBytes == 0L) break;
+                if (totalBytes > 0L && bytesReadTotal >= totalBytes) break;
+            }
+            fos.flush();
+            item.percent = 100;
+        } finally {
+            try {
+                fos.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private boolean remuxToM4a(File rawFile, File outFile) {
+        MediaExtractor extractor = null;
+        MediaMuxer muxer = null;
+        try {
+            extractor = new MediaExtractor();
+            extractor.setDataSource(rawFile.getAbsolutePath());
+            int audioTrackIdx = -1;
+            MediaFormat audioFormat = null;
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat fmt = extractor.getTrackFormat(i);
+                String mime = fmt.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioTrackIdx = i;
+                    audioFormat = fmt;
+                    break;
+                }
+            }
+            if (audioTrackIdx < 0 || audioFormat == null) return false;
+            extractor.selectTrack(audioTrackIdx);
+
+            muxer = new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int muxTrack = muxer.addTrack(audioFormat);
+            muxer.start();
+
+            ByteBuffer buffer = ByteBuffer.allocate(256 * 1024);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            while (true) {
+                int sampleSize = extractor.readSampleData(buffer, 0);
+                if (sampleSize < 0) break;
+                info.offset = 0;
+                info.size = sampleSize;
+                info.presentationTimeUs = Math.max(0L, extractor.getSampleTime());
+                info.flags = extractor.getSampleFlags();
+                muxer.writeSampleData(muxTrack, buffer, info);
+                extractor.advance();
+            }
+            muxer.stop();
+            return outFile.exists() && outFile.length() > 1024;
+        } catch (Throwable ignored) {
+            if (outFile.exists()) outFile.delete();
+            return false;
+        } finally {
+            if (muxer != null) {
+                try {
+                    muxer.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (extractor != null) {
+                try {
+                    extractor.release();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean decodeToWav(File rawFile, File wavFile) {
+        MediaExtractor extractor = null;
+        MediaCodec codec = null;
+        FileOutputStream fos = null;
+        try {
+            extractor = new MediaExtractor();
+            extractor.setDataSource(rawFile.getAbsolutePath());
+            int audioTrackIdx = -1;
+            MediaFormat format = null;
+            String mime = null;
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat f = extractor.getTrackFormat(i);
+                String m = f.getString(MediaFormat.KEY_MIME);
+                if (m != null && m.startsWith("audio/")) {
+                    audioTrackIdx = i;
+                    format = f;
+                    mime = m;
+                    break;
+                }
+            }
+            if (audioTrackIdx < 0 || format == null || mime == null) return false;
+            extractor.selectTrack(audioTrackIdx);
+
+            int sampleRate = format.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                    ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    : 44100;
+            int channels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                    ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    : 2;
+
+            codec = MediaCodec.createDecoderByType(mime);
+            codec.configure(format, null, null, 0);
+            codec.start();
+
+            fos = new FileOutputStream(wavFile);
+            byte[] header = buildWavHeader(sampleRate, channels, 0);
+            fos.write(header);
+
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean sawInputEOS = false;
+            boolean sawOutputEOS = false;
+            int totalPcmBytes = 0;
+
+            while (!sawOutputEOS) {
+                if (!sawInputEOS) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                        int sampleSize = inBuf != null ? extractor.readSampleData(inBuf, 0) : -1;
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            sawInputEOS = true;
+                        } else {
+                            long pts = extractor.getSampleTime();
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0);
+                            extractor.advance();
+                        }
+                    }
+                }
+
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat outFmt = codec.getOutputFormat();
+                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    }
+                } else if (outIdx >= 0) {
+                    ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset);
+                        outBuf.limit(info.offset + info.size);
+                        byte[] pcm = new byte[info.size];
+                        outBuf.get(pcm);
+                        fos.write(pcm);
+                        totalPcmBytes += pcm.length;
+                    }
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        sawOutputEOS = true;
+                    }
+                }
+            }
+            fos.flush();
+            fos.close();
+            fos = null;
+
+            // Patch RIFF WAV sizes cleanly
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(wavFile, "rw");
+            try {
+                raf.seek(0);
+                raf.write(buildWavHeader(sampleRate, channels, totalPcmBytes));
+            } finally {
+                raf.close();
+            }
+            return totalPcmBytes > 1024;
+        } catch (Throwable ignored) {
+            if (wavFile.exists()) wavFile.delete();
+            return false;
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (codec != null) {
+                try {
+                    codec.stop();
+                    codec.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (extractor != null) {
+                try {
+                    extractor.release();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static byte[] buildWavHeader(int sampleRate, int channels, int pcmDataLen) {
+        byte[] h = new byte[44];
+        int byteRate = sampleRate * channels * 2;
+        int totalDataLen = pcmDataLen + 36;
+        h[0] = 'R'; h[1] = 'I'; h[2] = 'F'; h[3] = 'F';
+        h[4] = (byte) (totalDataLen & 0xff);
+        h[5] = (byte) ((totalDataLen >> 8) & 0xff);
+        h[6] = (byte) ((totalDataLen >> 16) & 0xff);
+        h[7] = (byte) ((totalDataLen >> 24) & 0xff);
+        h[8] = 'W'; h[9] = 'A'; h[10] = 'V'; h[11] = 'E';
+        h[12] = 'f'; h[13] = 'm'; h[14] = 't'; h[15] = ' ';
+        h[16] = 16; h[17] = 0; h[18] = 0; h[19] = 0;
+        h[20] = 1; h[21] = 0;
+        h[22] = (byte) channels; h[23] = 0;
+        h[24] = (byte) (sampleRate & 0xff);
+        h[25] = (byte) ((sampleRate >> 8) & 0xff);
+        h[26] = (byte) ((sampleRate >> 16) & 0xff);
+        h[27] = (byte) ((sampleRate >> 24) & 0xff);
+        h[28] = (byte) (byteRate & 0xff);
+        h[29] = (byte) ((byteRate >> 8) & 0xff);
+        h[30] = (byte) ((byteRate >> 16) & 0xff);
+        h[31] = (byte) ((byteRate >> 24) & 0xff);
+        h[32] = (byte) (channels * 2); h[33] = 0;
+        h[34] = 16; h[35] = 0;
+        h[36] = 'd'; h[37] = 'a'; h[38] = 't'; h[39] = 'a';
+        h[40] = (byte) (pcmDataLen & 0xff);
+        h[41] = (byte) ((pcmDataLen >> 8) & 0xff);
+        h[42] = (byte) ((pcmDataLen >> 16) & 0xff);
+        h[43] = (byte) ((pcmDataLen >> 24) & 0xff);
+        return h;
+    }
+
+    private String[] discoverYtmateMirrorConfig() {
+        String[] entryUrls = new String[]{"https://y2mate.nu/", "https://ytmp3.as/"};
+        for (String entryUrl : entryUrls) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(entryUrl).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(9000);
+                conn.setReadTimeout(12000);
+                conn.setRequestProperty("User-Agent", WEB_UA);
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+                int code = conn.getResponseCode();
+                URL finalUrl = conn.getURL();
+                String html = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                conn.disconnect();
+                if (code < 200 || code >= 300 || html.isEmpty()) continue;
+
+                String origin = finalUrl.getProtocol() + "://" + finalUrl.getHost()
+                        + (finalUrl.getPort() > 0 ? ":" + finalUrl.getPort() : "");
+                Matcher keyM = Pattern.compile("decodeKey\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)").matcher(html);
+                if (!keyM.find()) continue;
+                String revB64 = new StringBuilder(keyM.group(1)).reverse().toString();
+                String apiKey = new String(Base64.decode(revB64, Base64.DEFAULT), StandardCharsets.UTF_8).trim();
+                if (apiKey.isEmpty()) continue;
+
+                Matcher jsM = Pattern.compile("<script[^>]+src=['\"]([^'\"]+\\.js(?:\\?[^'\"]*)?)['\"]", Pattern.CASE_INSENSITIVE).matcher(html);
+                while (jsM.find()) {
+                    String src = jsM.group(1);
+                    if (src == null || src.contains("googletagmanager")) continue;
+                    URL jsUrl = new URL(new URL(origin + "/"), src);
+                    HttpURLConnection jsConn = (HttpURLConnection) jsUrl.openConnection();
+                    jsConn.setConnectTimeout(9000);
+                    jsConn.setReadTimeout(12000);
+                    jsConn.setRequestProperty("User-Agent", WEB_UA);
+                    jsConn.setRequestProperty("Referer", origin + "/");
+                    int jsCode = jsConn.getResponseCode();
+                    String jsTxt = new String(readStreamSafe(jsConn), StandardCharsets.UTF_8);
+                    jsConn.disconnect();
+                    if (jsCode < 200 || jsCode >= 300 || jsTxt.isEmpty()) continue;
+
+                    Matcher epM = Pattern.compile("endpoint\\s*=\\s*atob\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)").matcher(jsTxt);
+                    if (!epM.find()) continue;
+                    String endpoint = new String(Base64.decode(epM.group(1), Base64.DEFAULT), StandardCharsets.UTF_8).trim();
+                    if (endpoint.isEmpty()) continue;
+
+                    Matcher prefM = Pattern.compile("['\"]https://([a-z0-9-]+)\\.\\s*['\"]\\s*\\+\\s*endpoint\\s*\\+\\s*['\"]/api/v1/auth").matcher(jsTxt);
+                    String prefix = prefM.find() ? prefM.group(1) : "eta";
+                    String authOrigin = "https://" + prefix + "." + endpoint;
+
+                    String workerUrl = "";
+                    Matcher wkM = Pattern.compile("atob\\(\\s*['\"]([A-Za-z0-9+/=]{16,})['\"]\\s*\\)").matcher(jsTxt);
+                    while (wkM.find()) {
+                        try {
+                            String decoded = new String(Base64.decode(wkM.group(1), Base64.DEFAULT), StandardCharsets.UTF_8).trim();
+                            if (decoded.startsWith("https://") && decoded.contains("?")) {
+                                workerUrl = decoded;
+                                break;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    return new String[]{origin, apiKey, endpoint, authOrigin, workerUrl};
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private AudioStreamCandidate resolveAudioViaYtmate(String videoId) {
+        if (videoId == null || videoId.isEmpty()) return null;
+        JSONObject cfg = readConfig();
+        List<String[]> mirrors = new ArrayList<String[]>();
+        String cachedOrigin = cfg.optString("ytmateOrigin", "");
+        String cachedKey = cfg.optString("ytmateApiKey", "");
+        String cachedEndpoint = cfg.optString("ytmateEndpoint", "");
+        String cachedAuth = cfg.optString("ytmateAuthOrigin", "");
+        String cachedWorker = cfg.optString("ytmateWorkerUrl", "");
+        if (!cachedOrigin.isEmpty() && !cachedKey.isEmpty() && !cachedAuth.isEmpty()) {
+            mirrors.add(new String[]{cachedOrigin, cachedKey, cachedEndpoint, cachedAuth, cachedWorker});
+        }
+
+        String[] live = discoverYtmateMirrorConfig();
+        if (live != null) {
+            mirrors.add(0, live);
+            try {
+                cfg.put("ytmateOrigin", live[0]);
+                cfg.put("ytmateApiKey", live[1]);
+                cfg.put("ytmateEndpoint", live[2]);
+                cfg.put("ytmateAuthOrigin", live[3]);
+                cfg.put("ytmateWorkerUrl", live[4]);
+                saveConfig(cfg);
+            } catch (Throwable ignored) {
+            }
+        }
+        mirrors.add(new String[]{
+                "https://y2mate.gs",
+                "y2mate_3bf573e166560094af6dd7eae06709db866e5b28dfb0189b8a9f254ff8119aee",
+                "etacloud.org",
+                "https://eta.etacloud.org",
+                "https://fancy-sea-5d3d.holy-breeze-fec5.workers.dev/?m=i"
+        });
+
+        for (String[] m : mirrors) {
+            String siteOrigin = m[0];
+            String apiKey = m[1];
+            String authOrigin = m[3];
+            String workerUrl = m[4];
+            String referer = siteOrigin + "/";
+            String progressUrl = "";
+            String downloadUrl = "";
+
+            try {
+                HttpURLConnection authConn = (HttpURLConnection) new URL(
+                        authOrigin + "/api/v1/auth?api_key=" + URLEncoder.encode(apiKey, "UTF-8") + "&_=" + System.currentTimeMillis()
+                ).openConnection();
+                authConn.setConnectTimeout(10000);
+                authConn.setReadTimeout(12000);
+                authConn.setRequestProperty("User-Agent", WEB_UA);
+                authConn.setRequestProperty("Referer", referer);
+                authConn.setRequestProperty("Origin", siteOrigin);
+                int authCode = authConn.getResponseCode();
+                String authTxt = new String(readStreamSafe(authConn), StandardCharsets.UTF_8);
+                authConn.disconnect();
+                if (authCode == 200 && authTxt.trim().startsWith("{")) {
+                    JSONObject authJson = new JSONObject(authTxt);
+                    String token = authJson.optString("key", "");
+                    if (!token.isEmpty() && authJson.optInt("err", 0) == 0 && authJson.optInt("error", 0) == 0) {
+                        HttpURLConnection initConn = (HttpURLConnection) new URL(
+                                authOrigin + "/api/v1/init?_=" + System.currentTimeMillis()
+                        ).openConnection();
+                        initConn.setConnectTimeout(10000);
+                        initConn.setReadTimeout(12000);
+                        initConn.setRequestProperty("User-Agent", WEB_UA);
+                        initConn.setRequestProperty("Referer", referer);
+                        initConn.setRequestProperty("Origin", siteOrigin);
+                        initConn.setRequestProperty("Authorization", "Bearer " + token);
+                        int initCode = initConn.getResponseCode();
+                        String initTxt = new String(readStreamSafe(initConn), StandardCharsets.UTF_8);
+                        initConn.disconnect();
+                        if (initCode == 200 && initTxt.trim().startsWith("{")) {
+                            JSONObject initJson = new JSONObject(initTxt);
+                            String convertUrl = initJson.optString("convertURL", "");
+                            if (!convertUrl.isEmpty()) {
+                                String nextUrl = convertUrl;
+                                for (int hop = 0; hop < 3; hop++) {
+                                    String base = nextUrl.split("&v=")[0];
+                                    String sep = base.contains("?") ? "&" : "?";
+                                    String fullConvUrl = base + sep + "v=" + URLEncoder.encode(videoId, "UTF-8")
+                                            + "&f=mp3&_=" + System.currentTimeMillis();
+                                    HttpURLConnection convConn = (HttpURLConnection) new URL(fullConvUrl).openConnection();
+                                    convConn.setConnectTimeout(12000);
+                                    convConn.setReadTimeout(15000);
+                                    convConn.setRequestProperty("User-Agent", WEB_UA);
+                                    convConn.setRequestProperty("Referer", referer);
+                                    convConn.setRequestProperty("Origin", siteOrigin);
+                                    int convCode = convConn.getResponseCode();
+                                    String convTxt = new String(readStreamSafe(convConn), StandardCharsets.UTF_8);
+                                    convConn.disconnect();
+                                    if (convCode != 200 || !convTxt.trim().startsWith("{")) break;
+                                    JSONObject convJson = new JSONObject(convTxt);
+                                    if (convJson.optInt("error", 0) > 0) break;
+                                    if (convJson.optInt("redirect", 0) == 1 && !convJson.optString("redirectURL", "").isEmpty()) {
+                                        nextUrl = convJson.optString("redirectURL", "");
+                                        continue;
+                                    }
+                                    progressUrl = convJson.optString("progressURL", "");
+                                    downloadUrl = convJson.optString("downloadURL", "");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (downloadUrl.isEmpty() && workerUrl != null && !workerUrl.isEmpty()) {
+                try {
+                    String sep = workerUrl.contains("?") ? "&" : "?";
+                    String wUrl = workerUrl + sep + "k=" + URLEncoder.encode(apiKey, "UTF-8")
+                            + "&v=" + URLEncoder.encode(videoId, "UTF-8") + "&f=mp3&_=" + System.currentTimeMillis();
+                    HttpURLConnection wConn = (HttpURLConnection) new URL(wUrl).openConnection();
+                    wConn.setConnectTimeout(12000);
+                    wConn.setReadTimeout(15000);
+                    wConn.setRequestProperty("User-Agent", WEB_UA);
+                    wConn.setRequestProperty("Referer", referer);
+                    int wCode = wConn.getResponseCode();
+                    String wTxt = new String(readStreamSafe(wConn), StandardCharsets.UTF_8);
+                    wConn.disconnect();
+                    if (wCode == 200 && wTxt.trim().startsWith("{")) {
+                        JSONObject wJson = new JSONObject(wTxt);
+                        if (wJson.optInt("error", 0) == 0) {
+                            progressUrl = wJson.optString("progressURL", "");
+                            downloadUrl = wJson.optString("downloadURL", "");
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
+            if (downloadUrl.isEmpty()) continue;
+
+            if (!progressUrl.isEmpty()) {
+                boolean failed = false;
+                for (int attempt = 0; attempt < 28; attempt++) {
+                    try {
+                        String sep = progressUrl.contains("?") ? "&" : "?";
+                        HttpURLConnection pConn = (HttpURLConnection) new URL(progressUrl + sep + "_=" + System.currentTimeMillis()).openConnection();
+                        pConn.setConnectTimeout(10000);
+                        pConn.setReadTimeout(10000);
+                        pConn.setRequestProperty("User-Agent", WEB_UA);
+                        pConn.setRequestProperty("Referer", referer);
+                        int pCode = pConn.getResponseCode();
+                        String pTxt = new String(readStreamSafe(pConn), StandardCharsets.UTF_8);
+                        pConn.disconnect();
+                        if (pCode != 200 || !pTxt.trim().startsWith("{")) break;
+                        JSONObject pJson = new JSONObject(pTxt);
+                        if (pJson.optInt("error", 0) > 0) {
+                            failed = true;
+                            break;
+                        }
+                        if (pJson.optInt("progress", 0) >= 3) break;
+                        Thread.sleep(1500L);
+                    } catch (Throwable ignored) {
+                        break;
+                    }
+                }
+                if (failed) continue;
+            }
+
+            return new AudioStreamCandidate(downloadUrl, "audio/mpeg", WEB_UA, referer, 192000);
+        }
+        return null;
+    }
+
+    private AudioStreamCandidate resolveAudioStream(String videoId, String requestedFormat, boolean preferOpus, String userCookies) {
+        if (videoId == null || videoId.isEmpty()) return null;
+        if ("mp3".equals(requestedFormat) || !preferOpus) {
+            AudioStreamCandidate ytmateStream = resolveAudioViaYtmate(videoId);
+            if (ytmateStream != null) {
+                return ytmateStream;
+            }
+        }
+        JSONObject cfg = readConfig();
+        String visitorData = cfg.optString("visitorData", "");
+        if (visitorData.isEmpty()) {
+            String[] meta = fetchLiveYouTubeClientMeta();
+            if (meta[1] != null && !meta[1].isEmpty()) {
+                visitorData = meta[1];
+                try {
+                    if (meta[0] != null && !meta[0].isEmpty()) cfg.put("webClientVersion", meta[0]);
+                    cfg.put("visitorData", visitorData);
+                    saveConfig(cfg);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        ClientProfile[] profiles = new ClientProfile[]{
+                new ClientProfile(
+                        "ANDROID_VR", "28",
+                        cfg.optString("androidVrVersion", "1.60.19"),
+                        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip",
+                        "Oculus", "Quest 3", "Android", "12", 32, false),
+                new ClientProfile(
+                        "IOS", "5",
+                        cfg.optString("iosVersion", "20.10.4"),
+                        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+                        "Apple", "iPhone16,2", "iOS", "18.3.2.22D82", 0, false),
+                new ClientProfile(
+                        "ANDROID", "3",
+                        cfg.optString("androidVersion", "20.10.38"),
+                        "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8) gzip",
+                        "Google", "Pixel 8", "Android", "14", 34, false),
+                new ClientProfile(
+                        "ANDROID_MUSIC", "21",
+                        cfg.optString("androidMusicVersion", "7.29.52"),
+                        "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14; en_US; Pixel 8) gzip",
+                        "Google", "Pixel 8", "Android", "14", 34, false),
+                new ClientProfile(
+                        "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "85",
+                        "2.0",
+                        "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36 TV Safari/537.36",
+                        "", "", "", "", 0, true),
+                new ClientProfile(
+                        "MWEB", "2",
+                        "2.20261020.01.00",
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                        "", "", "Android", "14", 34, false)
+        };
+
+        for (ClientProfile p : profiles) {
+            try {
+                JSONObject client = new JSONObject();
+                client.put("clientName", p.clientName);
+                client.put("clientVersion", p.clientVersion);
+                client.put("hl", "en");
+                client.put("gl", "US");
+                if (!p.deviceMake.isEmpty()) client.put("deviceMake", p.deviceMake);
+                if (!p.deviceModel.isEmpty()) client.put("deviceModel", p.deviceModel);
+                if (!p.osName.isEmpty()) client.put("osName", p.osName);
+                if (!p.osVersion.isEmpty()) client.put("osVersion", p.osVersion);
+                if (p.androidSdkVersion > 0) client.put("androidSdkVersion", p.androidSdkVersion);
+                if (!visitorData.isEmpty()) client.put("visitorData", visitorData);
+
+                JSONObject ctx = new JSONObject();
+                ctx.put("client", client);
+                if (p.isThirdPartyEmbed) {
+                    JSONObject tp = new JSONObject();
+                    tp.put("embedUrl", "https://www.youtube.com/watch?v=" + videoId);
+                    ctx.put("thirdParty", tp);
+                }
+
+                JSONObject payload = new JSONObject();
+                payload.put("context", ctx);
+                payload.put("videoId", videoId);
+                payload.put("contentCheckOk", true);
+                payload.put("racyCheckOk", true);
+
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("User-Agent", p.userAgent);
+                conn.setRequestProperty("X-YouTube-Client-Name", p.clientId);
+                conn.setRequestProperty("X-YouTube-Client-Version", p.clientVersion);
+                conn.setRequestProperty("Origin", "https://www.youtube.com");
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+                if (!visitorData.isEmpty()) {
+                    conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
+                }
+                if (userCookies != null && !userCookies.isEmpty()) {
+                    conn.setRequestProperty("Cookie", userCookies);
+                }
+                conn.setDoOutput(true);
+                OutputStream os = conn.getOutputStream();
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                os.close();
+
+                int code = conn.getResponseCode();
+                String respText = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                conn.disconnect();
+                if (code < 200 || code >= 300 || respText.isEmpty()) continue;
+
+                JSONObject player = new JSONObject(respText);
+                AudioStreamCandidate best = pickBestAudioCandidate(player, p.userAgent, preferOpus);
+                if (best != null) return best;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // Last-resort HTML player response parse (when direct url exists unencrypted)
+        try {
+            HttpURLConnection conn = (HttpURLConnection)
+                    new URL("https://www.youtube.com/watch?v=" + videoId + "&hl=en").openConnection();
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("User-Agent", WEB_UA);
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+            if (userCookies != null && !userCookies.isEmpty()) {
+                conn.setRequestProperty("Cookie", userCookies);
+            }
+            String html = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+            conn.disconnect();
+            String jsonStr = extractEmbeddedJsonObject(html, "var ytInitialPlayerResponse =");
+            if (jsonStr == null) jsonStr = extractEmbeddedJsonObject(html, "ytInitialPlayerResponse =");
+            if (jsonStr != null) {
+                JSONObject player = new JSONObject(jsonStr);
+                AudioStreamCandidate best = pickBestAudioCandidate(player, WEB_UA, preferOpus);
+                if (best != null) return best;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        return null;
+    }
+
+    private static String parseCookieInputJava(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String trimmed = raw.trim();
+        StringBuilder sb = new StringBuilder();
+        if (trimmed.contains("\t") || trimmed.startsWith("# Netscape")) {
+            for (String line : trimmed.split("\\r?\\n")) {
+                String c = line.trim();
+                if (c.isEmpty()) continue;
+                if (c.startsWith("#") && !c.startsWith("#HttpOnly_")) continue;
+                if (c.startsWith("#HttpOnly_")) c = c.substring("#HttpOnly_".length());
+                String[] cols = c.split("\t");
+                if (cols.length >= 7) {
+                    String dom = cols[0].toLowerCase(Locale.US);
+                    if (dom.contains("youtube.com") || dom.contains("google.com") || dom.contains("youtu.be")) {
+                        if (sb.length() > 0) sb.append("; ");
+                        sb.append(cols[5].trim()).append('=').append(cols[6].trim());
+                    }
+                }
+            }
+            return sb.toString();
+        }
+        return trimmed.replaceFirst("(?i)^cookie:\\s*", "").replaceAll("[\\r\\n]+", "");
+    }
+
+    private AudioStreamCandidate pickBestAudioCandidate(JSONObject player, String userAgent, boolean preferOpus) {
+        if (player == null) return null;
+        JSONObject sd = player.optJSONObject("streamingData");
+        if (sd == null) return null;
+
+        List<AudioStreamCandidate> list = new ArrayList<AudioStreamCandidate>();
+        collectFormatsInto(sd.optJSONArray("adaptiveFormats"), userAgent, list);
+        if (list.isEmpty()) {
+            collectFormatsInto(sd.optJSONArray("formats"), userAgent, list);
+        }
+        if (list.isEmpty()) return null;
+
+        AudioStreamCandidate best = null;
+        for (AudioStreamCandidate c : list) {
+            if (best == null) {
+                best = c;
+                continue;
+            }
+            if (preferOpus) {
+                if (c.isWebmOpus && !best.isWebmOpus) {
+                    best = c;
+                } else if (c.isWebmOpus == best.isWebmOpus && c.bitrate > best.bitrate) {
+                    best = c;
+                }
+            } else {
+                if (c.isMp4Audio && !best.isMp4Audio) {
+                    best = c;
+                } else if (c.isMp4Audio == best.isMp4Audio && c.bitrate > best.bitrate) {
+                    best = c;
+                }
+            }
+        }
+        return best;
+    }
+
+    private void collectFormatsInto(JSONArray arr, String userAgent, List<AudioStreamCandidate> out) {
+        if (arr == null) return;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject f = arr.optJSONObject(i);
+            if (f == null) continue;
+            String url = f.optString("url", "");
+            if (url.isEmpty()) continue;
+            String mime = f.optString("mimeType", "");
+            String lower = mime.toLowerCase(Locale.US);
+            if (!lower.startsWith("audio/")) continue;
+            int bitrate = f.optInt("bitrate", f.optInt("averageBitrate", 128000));
+            out.add(new AudioStreamCandidate(url, mime.split(";")[0].trim(), userAgent, null, bitrate));
+        }
+    }
+
+    private JSONObject inspectSingleVideo(String videoId, String fallbackUrl) throws Exception {
+        String title = "YouTube Track";
+        double durationSec = 0;
+        boolean foundMeta = false;
+
+        // Fast oEmbed metadata lookup
+        try {
+            String oembedUrl = "https://www.youtube.com/oembed?url="
+                    + URLEncoder.encode("https://www.youtube.com/watch?v=" + videoId, "UTF-8")
+                    + "&format=json";
+            HttpURLConnection conn = (HttpURLConnection) new URL(oembedUrl).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("User-Agent", WEB_UA);
+            if (conn.getResponseCode() == 200) {
+                JSONObject o = new JSONObject(new String(readStreamSafe(conn), StandardCharsets.UTF_8));
+                String t = o.optString("title", "").trim();
+                String author = o.optString("author_name", "").trim();
+                if (!t.isEmpty()) {
+                    title = (!author.isEmpty() && !t.toLowerCase(Locale.US).contains(author.toLowerCase(Locale.US)))
+                            ? author + " - " + t
+                            : t;
+                    foundMeta = true;
+                }
+            }
+            conn.disconnect();
+        } catch (Throwable ignored) {
+        }
+
+        // Try player metadata for exact duration & title fallback
+        try {
+            JSONObject cfg = readConfig();
+            JSONObject client = new JSONObject();
+            client.put("clientName", "ANDROID_VR");
+            client.put("clientVersion", cfg.optString("androidVrVersion", "1.60.19"));
+            client.put("hl", "en");
+            client.put("gl", "US");
+            JSONObject ctx = new JSONObject();
+            ctx.put("client", client);
+            JSONObject payload = new JSONObject();
+            payload.put("context", ctx);
+            payload.put("videoId", videoId);
+
+            HttpURLConnection conn = (HttpURLConnection)
+                    new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("User-Agent",
+                    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; en_US; Quest 3) gzip");
+            conn.setDoOutput(true);
+            conn.getOutputStream().write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            if (conn.getResponseCode() == 200) {
+                JSONObject player = new JSONObject(new String(readStreamSafe(conn), StandardCharsets.UTF_8));
+                JSONObject vd = player.optJSONObject("videoDetails");
+                if (vd != null) {
+                    if (!foundMeta && !vd.optString("title", "").isEmpty()) {
+                        title = vd.optString("title");
+                    }
+                    durationSec = vd.optDouble("lengthSeconds", 0);
+                }
+            }
+            conn.disconnect();
+        } catch (Throwable ignored) {
+        }
+
+        JSONObject entry = new JSONObject();
+        entry.put("index", 1);
+        entry.put("title", title);
+        entry.put("url", "https://www.youtube.com/watch?v=" + videoId);
+        if (durationSec > 0) entry.put("durationSec", durationSec);
+        entry.put("status", "queued");
+        entry.put("percent", 0);
+        entry.put("speed", "0 B/s");
+        entry.put("eta", "--:--");
+
+        JSONArray arr = new JSONArray();
+        arr.put(entry);
+
+        JSONObject info = new JSONObject();
+        info.put("title", title);
+        info.put("isPlaylist", false);
+        info.put("entries", arr);
+        return info;
+    }
+
+    private JSONObject inspectPublicPlaylist(String playlistId) {
+        JSONObject cfg = readConfig();
+        String webVersion = cfg.optString("webClientVersion", DEFAULT_WEB_VERSION);
+        List<TrackEntry> entries = new ArrayList<TrackEntry>();
+        Set<String> seenIds = new HashSet<String>();
+        String playlistTitle = "YouTube Playlist";
+
+        // 1. Primary: InnerTube browse API ("VL" + listId)
+        try {
+            JSONObject browseJson = callInnerTubeBrowse("VL" + playlistId, null, webVersion);
+            if (browseJson != null) {
+                String t = extractPlaylistTitle(browseJson);
+                if (t != null && !t.isEmpty()) playlistTitle = t;
+                List<String> continuations = new ArrayList<String>();
+                walkPlaylistJson(browseJson, entries, seenIds, continuations);
+
+                // Follow up to 10 continuation pages (cap at 350 entries)
+                int page = 0;
+                while (entries.size() < MAX_PLAYLIST_ENTRIES && !continuations.isEmpty() && page < 10) {
+                    page++;
+                    String token = continuations.remove(0);
+                    JSONObject nextJson = callInnerTubeBrowse(null, token, webVersion);
+                    if (nextJson == null) break;
+                    walkPlaylistJson(nextJson, entries, seenIds, continuations);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 2. Fallback: scrape https://www.youtube.com/playlist?list=... ytInitialData + continuations
+        if (entries.isEmpty()) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL("https://www.youtube.com/playlist?list=" + URLEncoder.encode(playlistId, "UTF-8") + "&hl=en").openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(20000);
+                conn.setRequestProperty("User-Agent", WEB_UA);
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+                String html = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                conn.disconnect();
+
+                String initialStr = extractEmbeddedJsonObject(html, "var ytInitialData = ");
+                if (initialStr != null) {
+                    JSONObject initJson = new JSONObject(initialStr);
+                    String t = extractPlaylistTitle(initJson);
+                    if (t != null && !t.isEmpty()) playlistTitle = t;
+                    List<String> htmlContinuations = new ArrayList<String>();
+                    walkPlaylistJson(initJson, entries, seenIds, htmlContinuations);
+
+                    int page = 0;
+                    while (entries.size() < MAX_PLAYLIST_ENTRIES && !htmlContinuations.isEmpty() && page < 10) {
+                        page++;
+                        String token = htmlContinuations.remove(0);
+                        JSONObject nextJson = callInnerTubeBrowse(null, token, webVersion);
+                        if (nextJson == null) break;
+                        walkPlaylistJson(nextJson, entries, seenIds, htmlContinuations);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (entries.isEmpty()) return null;
+
+        try {
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < entries.size() && i < MAX_PLAYLIST_ENTRIES; i++) {
+                TrackEntry te = entries.get(i);
+                te.index = i + 1;
+                arr.put(te.toJson());
+            }
+            JSONObject resp = new JSONObject();
+            resp.put("title", playlistTitle);
+            resp.put("isPlaylist", true);
+            resp.put("entries", arr);
+            return resp;
+        } catch (Throwable err) {
+            return null;
+        }
+    }
+
+    private JSONObject callInnerTubeBrowse(String browseId, String continuation, String webVersion) throws Exception {
+        JSONObject client = new JSONObject();
+        client.put("clientName", "WEB");
+        client.put("clientVersion", webVersion);
+        client.put("hl", "en");
+        client.put("gl", "US");
+        JSONObject ctx = new JSONObject();
+        ctx.put("client", client);
+        JSONObject payload = new JSONObject();
+        payload.put("context", ctx);
+        if (browseId != null) payload.put("browseId", browseId);
+        if (continuation != null) payload.put("continuation", continuation);
+
+        HttpURLConnection conn = (HttpURLConnection)
+                new URL("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false").openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("User-Agent", WEB_UA);
+        conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+        conn.setDoOutput(true);
+        conn.getOutputStream().write(payload.toString().getBytes(StandardCharsets.UTF_8));
+        int code = conn.getResponseCode();
+        String txt = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+        conn.disconnect();
+        if (code >= 200 && code < 300 && txt.trim().startsWith("{")) {
+            return new JSONObject(txt);
+        }
+        return null;
+    }
+
+    private String extractPlaylistTitle(JSONObject root) {
+        JSONObject meta = root.optJSONObject("metadata");
+        if (meta != null) {
+            JSONObject pmr = meta.optJSONObject("playlistMetadataRenderer");
+            if (pmr != null) {
+                String t = pmr.optString("title", "").trim();
+                if (!t.isEmpty()) return t;
+            }
+        }
+        JSONObject hdr = root.optJSONObject("header");
+        if (hdr != null) {
+            JSONObject phr = hdr.optJSONObject("playlistHeaderRenderer");
+            if (phr != null) {
+                String t = readYouTubeText(phr.opt("title"));
+                if (!t.isEmpty()) return t;
+            }
+            JSONObject pageHdr = hdr.optJSONObject("pageHeaderRenderer");
+            if (pageHdr != null) {
+                String t = pageHdr.optString("pageTitle", "").trim();
+                if (!t.isEmpty()) return t;
+            }
+        }
+        return null;
+    }
+
+    private void walkPlaylistJson(
+            Object node,
+            List<TrackEntry> entries,
+            Set<String> seenIds,
+            List<String> continuations) {
+        if (entries.size() >= MAX_PLAYLIST_ENTRIES || node == null) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                walkPlaylistJson(arr.opt(i), entries, seenIds, continuations);
+                if (entries.size() >= MAX_PLAYLIST_ENTRIES) return;
+            }
+            return;
+        }
+        if (!(node instanceof JSONObject)) return;
+        JSONObject obj = (JSONObject) node;
+
+        // 1. Modern YouTube lockupViewModel
+        JSONObject lockup = obj.optJSONObject("lockupViewModel");
+        if (lockup != null) {
+            String vid = lockup.optString("contentId", "");
+            if (VIDEO_ID_RE.matcher(vid).matches() && !seenIds.contains(vid)) {
+                seenIds.add(vid);
+                TrackEntry te = new TrackEntry();
+                te.videoId = vid;
+                te.url = "https://www.youtube.com/watch?v=" + vid;
+                String title = "";
+                JSONObject meta = lockup.optJSONObject("metadata");
+                if (meta != null) {
+                    JSONObject lmv = meta.optJSONObject("lockupMetadataViewModel");
+                    if (lmv != null) {
+                        JSONObject tObj = lmv.optJSONObject("title");
+                        if (tObj != null) title = tObj.optString("content", "");
+                    }
+                }
+                te.title = title.isEmpty() ? ("Track " + (entries.size() + 1)) : title;
+                te.durationSec = extractDurationFromLockup(lockup);
+                entries.add(te);
+            }
+            return;
+        }
+
+        // 2. Classic playlistVideoRenderer / playlistPanelVideoRenderer
+        JSONObject pvr = obj.optJSONObject("playlistVideoRenderer");
+        if (pvr == null) pvr = obj.optJSONObject("playlistPanelVideoRenderer");
+        if (pvr != null) {
+            String vid = pvr.optString("videoId", "");
+            if (VIDEO_ID_RE.matcher(vid).matches() && !seenIds.contains(vid)) {
+                seenIds.add(vid);
+                TrackEntry te = new TrackEntry();
+                te.videoId = vid;
+                te.url = "https://www.youtube.com/watch?v=" + vid;
+                String title = readYouTubeText(pvr.opt("title"));
+                te.title = title.isEmpty() ? ("Track " + (entries.size() + 1)) : title;
+                double dur = pvr.optDouble("lengthSeconds", 0);
+                if (dur <= 0) {
+                    dur = parseDurationText(readYouTubeText(pvr.opt("lengthText")));
+                }
+                te.durationSec = dur;
+                entries.add(te);
+            }
+            return;
+        }
+
+        // 3. YouTube Music playlists: musicResponsiveListItemRenderer
+        JSONObject mrlir = obj.optJSONObject("musicResponsiveListItemRenderer");
+        if (mrlir != null) {
+            JSONObject pid = mrlir.optJSONObject("playlistItemData");
+            String vid = pid != null ? pid.optString("videoId", "") : "";
+            if (VIDEO_ID_RE.matcher(vid).matches() && !seenIds.contains(vid)) {
+                seenIds.add(vid);
+                TrackEntry te = new TrackEntry();
+                te.videoId = vid;
+                te.url = "https://www.youtube.com/watch?v=" + vid;
+                String title = extractMusicRendererTitle(mrlir);
+                te.title = title.isEmpty() ? ("Track " + (entries.size() + 1)) : title;
+                entries.add(te);
+            }
+            return;
+        }
+
+        // Continuation token
+        JSONObject contItem = obj.optJSONObject("continuationItemRenderer");
+        if (contItem != null) {
+            JSONObject ep = contItem.optJSONObject("continuationEndpoint");
+            if (ep != null) {
+                JSONObject cc = ep.optJSONObject("continuationCommand");
+                if (cc != null) {
+                    String tok = cc.optString("token", "");
+                    if (!tok.isEmpty()) continuations.add(tok);
+                }
+            }
+            return;
+        }
+
+        Iterator<String> keys = obj.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            walkPlaylistJson(obj.opt(k), entries, seenIds, continuations);
+            if (entries.size() >= MAX_PLAYLIST_ENTRIES) return;
+        }
+    }
+
+    private double extractDurationFromLockup(JSONObject lockup) {
+        try {
+            JSONObject ci = lockup.optJSONObject("contentImage");
+            if (ci == null) return 0;
+            JSONObject tvm = ci.optJSONObject("thumbnailViewModel");
+            if (tvm == null) return 0;
+            JSONArray overlays = tvm.optJSONArray("overlays");
+            if (overlays == null) return 0;
+            for (int i = 0; i < overlays.length(); i++) {
+                JSONObject ov = overlays.optJSONObject(i);
+                if (ov == null) continue;
+                JSONObject tb = ov.optJSONObject("thumbnailBottomOverlayViewModel");
+                if (tb == null) continue;
+                JSONArray badges = tb.optJSONArray("badges");
+                if (badges == null) continue;
+                for (int b = 0; b < badges.length(); b++) {
+                    JSONObject bdg = badges.optJSONObject(b);
+                    if (bdg == null) continue;
+                    JSONObject bvm = bdg.optJSONObject("thumbnailBadgeViewModel");
+                    if (bvm != null) {
+                        double sec = parseDurationText(bvm.optString("text", ""));
+                        if (sec > 0) return sec;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static String extractMusicRendererTitle(JSONObject mrlir) {
+        JSONArray cols = mrlir.optJSONArray("flexColumns");
+        if (cols == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(2, cols.length()); i++) {
+            JSONObject col = cols.optJSONObject(i);
+            if (col == null) continue;
+            JSONObject mrfc = col.optJSONObject("musicResponsiveListItemFlexColumnRenderer");
+            if (mrfc == null) continue;
+            String txt = readYouTubeText(mrfc.opt("text"));
+            if (!txt.isEmpty()) {
+                if (sb.length() > 0) sb.append(" - ");
+                sb.append(txt);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String readYouTubeText(Object obj) {
+        if (obj == null) return "";
+        if (obj instanceof String) return ((String) obj).trim();
+        if (obj instanceof JSONObject) {
+            JSONObject o = (JSONObject) obj;
+            String simple = o.optString("simpleText", "").trim();
+            if (!simple.isEmpty()) return simple;
+            JSONArray runs = o.optJSONArray("runs");
+            if (runs != null) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < runs.length(); i++) {
+                    JSONObject r = runs.optJSONObject(i);
+                    if (r != null) sb.append(r.optString("text", ""));
+                }
+                return sb.toString().trim();
+            }
+        }
+        return "";
+    }
+
+    private static double parseDurationText(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        String[] parts = text.trim().split(":");
+        if (parts.length < 2 || parts.length > 3) return 0;
+        try {
+            double total = 0;
+            for (String p : parts) {
+                total = total * 60 + Integer.parseInt(p.trim());
+            }
+            return total;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
+    private String[] uploadFileToGoogleDrive(
+            File file,
+            String fileName,
+            String mimeType,
+            String accessToken,
+            String targetFolderId,
+            String targetFolderName) throws Exception {
+        byte[] fileBytes = readFileBytes(file);
+        String folderId = (targetFolderId != null && targetFolderId.matches("^[a-zA-Z0-9_-]{5,128}$"))
+                ? targetFolderId
+                : null;
+
+        HttpURLConnection conn = performDriveMultipart(fileBytes, fileName, mimeType, accessToken, folderId);
+        int code = conn.getResponseCode();
+        if ((code == 403 || code == 404) && folderId != null) {
+            conn.disconnect();
+            String fallbackFolder = findOrCreateDriveFolder(accessToken,
+                    (targetFolderName != null && !targetFolderName.isEmpty()) ? targetFolderName : "Skytunes Downloads");
+            if (fallbackFolder != null && !fallbackFolder.equals(folderId)) {
+                conn = performDriveMultipart(fileBytes, fileName, mimeType, accessToken, fallbackFolder);
+                code = conn.getResponseCode();
+            }
+            if (code == 403 || code == 404) {
+                conn.disconnect();
+                conn = performDriveMultipart(fileBytes, fileName, mimeType, accessToken, null);
+                code = conn.getResponseCode();
+            }
+        }
+
+        String respText = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+        conn.disconnect();
+        if (code < 200 || code >= 300) {
+            throw new IOException("Drive upload failed (" + code + "): " + respText.substring(0, Math.min(180, respText.length())));
+        }
+
+        JSONObject parsed = new JSONObject(respText);
+        String id = parsed.optString("id", "");
+        String link = parsed.optString("webViewLink", "");
+        if (link.isEmpty() && !id.isEmpty()) {
+            link = "https://drive.google.com/file/d/" + id + "/view";
+        }
+        return new String[]{id, link};
+    }
+
+    private HttpURLConnection performDriveMultipart(
+            byte[] fileBytes, String fileName, String mimeType, String accessToken, String parentFolderId) throws Exception {
+        JSONObject metadata = new JSONObject();
+        metadata.put("name", fileName);
+        if (parentFolderId != null && !parentFolderId.isEmpty()) {
+            JSONArray parents = new JSONArray();
+            parents.put(parentFolderId);
+            metadata.put("parents", parents);
+        }
+
+        String boundary = "skytunes_boundary_" + UUID.randomUUID().toString().replace("-", "");
+        byte[] metaPart = ("--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                + metadata.toString() + "\r\n").getBytes(StandardCharsets.UTF_8);
+        byte[] mediaHeader = ("--" + boundary + "\r\nContent-Type: " + mimeType + "\r\n\r\n")
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] closing = ("\r\n--" + boundary + "--").getBytes(StandardCharsets.UTF_8);
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink")
+                .openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(60000);
+        conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+        conn.setRequestProperty("Content-Type", "multipart/related; boundary=" + boundary);
+        conn.setFixedLengthStreamingMode(metaPart.length + mediaHeader.length + fileBytes.length + closing.length);
+        conn.setDoOutput(true);
+
+        OutputStream os = conn.getOutputStream();
+        os.write(metaPart);
+        os.write(mediaHeader);
+        os.write(fileBytes);
+        os.write(closing);
+        os.flush();
+        os.close();
+        return conn;
+    }
+
+    private String findOrCreateDriveFolder(String accessToken, String folderName) {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("name", folderName);
+            body.put("mimeType", "application/vnd.google-apps.folder");
+            JSONObject props = new JSONObject();
+            props.put("skytunesApp", "true");
+            body.put("appProperties", props);
+
+            HttpURLConnection conn = (HttpURLConnection)
+                    new URL("https://www.googleapis.com/drive/v3/files?fields=id,name").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setDoOutput(true);
+            conn.getOutputStream().write(body.toString().getBytes(StandardCharsets.UTF_8));
+            int code = conn.getResponseCode();
+            String resp = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+            conn.disconnect();
+            if (code >= 200 && code < 300) {
+                JSONObject j = new JSONObject(resp);
+                String id = j.optString("id", "");
+                return id.isEmpty() ? null : id;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private String[] fetchLiveYouTubeClientMeta() {
+        String webVer = "";
+        String visitorData = "";
+        try {
+            HttpURLConnection conn = (HttpURLConnection)
+                    new URL("https://www.youtube.com/sw.js_data").openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("User-Agent", WEB_UA);
+            if (conn.getResponseCode() == 200) {
+                String txt = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                Matcher vm = Pattern.compile("\"INNERTUBE_CLIENT_VERSION\"\\s*:\\s*\"([^\"]+)\"").matcher(txt);
+                if (vm.find()) webVer = vm.group(1);
+                Matcher vd = Pattern.compile("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"").matcher(txt);
+                if (vd.find()) visitorData = vd.group(1);
+            }
+            conn.disconnect();
+        } catch (Throwable ignored) {
+        }
+        if (webVer.isEmpty() || visitorData.isEmpty()) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL("https://www.youtube.com/?hl=en").openConnection();
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("User-Agent", WEB_UA);
+                if (conn.getResponseCode() == 200) {
+                    String html = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                    if (webVer.isEmpty()) {
+                        Matcher vm = Pattern.compile("\"INNERTUBE_CLIENT_VERSION\"\\s*:\\s*\"([^\"]+)\"").matcher(html);
+                        if (vm.find()) webVer = vm.group(1);
+                    }
+                    if (visitorData.isEmpty()) {
+                        Matcher vd = Pattern.compile("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"").matcher(html);
+                        if (vd.find()) visitorData = vd.group(1);
+                    }
+                }
+                conn.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+        return new String[]{webVer, visitorData};
+    }
+
+    private boolean tryProxyRelay(
+            OutputStream out,
+            String relayBase,
+            String method,
+            String fullPath,
+            Map<String, String> headers,
+            byte[] body) {
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(relayBase + fullPath).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(0);
+            if (headers.containsKey("authorization")) {
+                conn.setRequestProperty("Authorization", headers.get("authorization"));
+            }
+            if (headers.containsKey("content-type")) {
+                conn.setRequestProperty("Content-Type", headers.get("content-type"));
+            }
+            if (body != null && body.length > 0) {
+                conn.setDoOutput(true);
+                OutputStream reqOut = conn.getOutputStream();
+                reqOut.write(body);
+                reqOut.flush();
+            }
+
+            int code = conn.getResponseCode();
+            String cType = conn.getContentType();
+            if (code >= 300 && code < 400) {
+                conn.disconnect();
+                return false;
+            }
+            if (cType != null && cType.toLowerCase(Locale.US).contains("text/html")) {
+                conn.disconnect();
+                return false;
+            }
+
+            InputStream respIn = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("HTTP/1.1 ").append(code).append(" OK\r\n");
+            hdr.append("Content-Type: ").append(cType != null ? cType : "application/json").append("\r\n");
+            hdr.append("Access-Control-Allow-Origin: *\r\n");
+            hdr.append("Cache-Control: no-store\r\n");
+            hdr.append("Connection: close\r\n\r\n");
+            out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+
+            if (respIn != null) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = respIn.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    out.flush();
+                }
+            }
+            conn.disconnect();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private JSONObject readConfig() {
+        synchronized (configLock) {
+            if (context == null) return new JSONObject();
+            File f = new File(context.getFilesDir(), CONFIG_FILE);
+            if (!f.exists()) return new JSONObject();
+            try {
+                byte[] bytes = readFileBytes(f);
+                return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    private void saveConfig(JSONObject cfg) {
+        synchronized (configLock) {
+            if (context == null || cfg == null) return;
+            File f = new File(context.getFilesDir(), CONFIG_FILE);
+            FileOutputStream fos = null;
+            try {
+                fos = new FileOutputStream(f, false);
+                fos.write(cfg.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            } catch (Throwable ignored) {
+            } finally {
+                if (fos != null) {
+                    try {
+                        fos.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private void updateJobOverallPercent(BatchJob job) {
+        synchronized (job) {
+            if (job.items.isEmpty()) return;
+            double sum = 0;
+            for (TrackEntry t : job.items) sum += t.percent;
+            job.overallPercent = (int) Math.round(sum / job.items.size());
+        }
+    }
+
+    private void broadcastJob(BatchJob job) {
+        String json = job.toJsonString();
+        for (OutputStream client : job.sseClients) {
+            try {
+                writeSsePayload(client, json);
+            } catch (Throwable err) {
+                job.sseClients.remove(client);
+            }
+        }
+    }
+
+    private static synchronized void writeSsePayload(OutputStream out, String json) throws IOException {
+        byte[] bytes = ("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8);
+        out.write(bytes);
+        out.flush();
+    }
+
+    private void scheduleCleanup(final String jobId) {
+        workerPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(30L * 60L * 1000L);
+                } catch (InterruptedException ignored) {
+                }
+                BatchJob job = activeJobs.remove(jobId);
+                if (job != null) deleteDirRecursive(job.workDir);
+            }
+        });
+    }
+
+    private static void deleteDirRecursive(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File c : children) deleteDirRecursive(c);
+        }
+        dir.delete();
+    }
+
+    private static boolean isTerminalStatus(String status) {
+        return "completed".equals(status) || "error".equals(status) || "cancelled".equals(status);
+    }
+
+    private static String normalizeInputUrl(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        Matcher m = Pattern.compile("https?://[^\\s\"'<>]+", Pattern.CASE_INSENSITIVE).matcher(trimmed);
+        if (m.find()) {
+            trimmed = m.group(0);
+        } else if (!trimmed.matches("^[a-zA-Z][a-zA-Z0-9+.-]*://.*")
+                && trimmed.matches("^(?:www\\.|m\\.|music\\.)?(?:youtube\\.com|youtu\\.be)/.*")) {
+            trimmed = "https://" + trimmed;
+        }
+        try {
+            URL u = new URL(trimmed);
+            String proto = u.getProtocol().toLowerCase(Locale.US);
+            if (!"http".equals(proto) && !"https".equals(proto)) return null;
+            return u.toString();
+        } catch (Throwable err) {
+            return null;
+        }
+    }
+
+    private static String[] extractYouTubeIds(String urlStr) {
+        String videoId = null;
+        String playlistId = null;
+        try {
+            URL u = new URL(urlStr);
+            String host = u.getHost().toLowerCase(Locale.US);
+            String q = u.getQuery();
+            if (q != null) {
+                for (String pair : q.split("&")) {
+                    int eq = pair.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = java.net.URLDecoder.decode(pair.substring(0, eq), "UTF-8");
+                    String v = java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                    if ("list".equals(k) && PLAYLIST_ID_RE.matcher(v).matches()) {
+                        playlistId = v;
+                    } else if ("v".equals(k) && VIDEO_ID_RE.matcher(v).matches()) {
+                        videoId = v;
+                    }
+                }
+            }
+            if (videoId == null) {
+                if ("youtu.be".equals(host) || host.endsWith(".youtu.be")) {
+                    String seg = u.getPath().replaceAll("^/+", "").split("/")[0];
+                    if (VIDEO_ID_RE.matcher(seg).matches()) videoId = seg;
+                } else if (host.contains("youtube.com")) {
+                    Matcher pm = Pattern.compile("^/(?:shorts|embed|live|v)/([a-zA-Z0-9_-]{11})(?:/|$)").matcher(u.getPath());
+                    if (pm.find()) videoId = pm.group(1);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new String[]{videoId, playlistId};
+    }
+
+    private static boolean shouldTreatAsPlaylist(String urlStr, String playlistId) {
+        if (playlistId == null || playlistId.isEmpty()) return false;
+        if ("WL".equals(playlistId) || "LL".equals(playlistId) || playlistId.startsWith("RD")) {
+            return urlStr.contains("/playlist");
+        }
+        return true;
+    }
+
+    private static String extractEmbeddedJsonObject(String html, String marker) {
+        if (html == null || html.isEmpty()) return null;
+        int start = html.indexOf(marker);
+        if (start < 0) return null;
+        int idx = html.indexOf('{', start + marker.length());
+        if (idx < 0) return null;
+
+        int depth = 0;
+        boolean inStr = false;
+        boolean escaped = false;
+        for (int i = idx; i < html.length(); i++) {
+            char c = html.charAt(i);
+            if (inStr) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+            } else {
+                if (c == '"') {
+                    inStr = true;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        return html.substring(idx, i + 1);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String validateFormat(String raw) {
+        if (raw == null) return "m4a";
+        String f = raw.trim().toLowerCase(Locale.US);
+        if ("mp3".equals(f) || "m4a".equals(f) || "flac".equals(f) || "opus".equals(f) || "wav".equals(f)) {
+            return f;
+        }
+        return "m4a";
+    }
+
+    private static String validateBitrate(String raw) {
+        if ("256".equals(raw) || "192".equals(raw) || "128".equals(raw)) return raw;
+        return "320";
+    }
+
+    private static String sanitizeFilename(String title, String ext) {
+        String clean = (title == null ? "" : title)
+                .replaceAll("[<>:\"/\\\\|?*\\x00-\\x1f]", "")
+                .replaceAll("^\\.+", "")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (clean.length() > 110) clean = clean.substring(0, 110).trim();
+        if (clean.isEmpty()) clean = "skytunes-track";
+        return clean + "." + ext;
+    }
+
+    private static String formatBytesPerSec(double bps) {
+        if (bps >= 1024 * 1024) {
+            return String.format(Locale.US, "%.2fMiB/s", bps / (1024.0 * 1024.0));
+        }
+        if (bps >= 1024) {
+            return String.format(Locale.US, "%.1fKiB/s", bps / 1024.0);
+        }
+        return String.format(Locale.US, "%dB/s", (int) bps);
+    }
+
+    private static byte[] readStreamSafe(HttpURLConnection conn) throws IOException {
+        InputStream is = conn.getResponseCode() >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        if (is == null) return new byte[0];
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+        return baos.toByteArray();
+    }
+
+    private static byte[] readFileBytes(File f) throws IOException {
+        FileInputStream fis = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) != -1) baos.write(buf, 0, n);
+            return baos.toByteArray();
+        } finally {
+            try {
+                fis.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static void sendJson(OutputStream out, int status, String json) throws IOException {
+        sendJsonStatus(out, status, status >= 400 ? "Error" : "OK", json);
+    }
+
+    private static void sendJsonStatus(OutputStream out, int status, String reason, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n");
+        sb.append("Content-Type: application/json; charset=utf-8\r\n");
+        sb.append("Content-Length: ").append(bytes.length).append("\r\n");
+        sb.append("Access-Control-Allow-Origin: *\r\n");
+        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        sb.append("Access-Control-Allow-Headers: Range, Content-Type, Authorization\r\n");
+        sb.append("Cache-Control: no-store\r\n");
+        sb.append("Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+        out.write(bytes);
+        out.flush();
+    }
+}

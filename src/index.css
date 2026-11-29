@@ -1,0 +1,129 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --neon-hex: #00F0FF;
+  --neon-rgb: 0 240 255;
+  --neon-on-bg: #020617;
+  --neon-text-color: color-mix(in srgb, var(--neon-hex) 56%, #020617);
+  --pulse-duration: 3s;
+  --pulse-play-state: running;
+  --font-display: 'Chakra Petch', sans-serif;
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+.dark {
+  --neon-text-color: var(--neon-hex);
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Spaceship metallic surface textures */
+.hull-surface {
+  background: linear-gradient(180deg, #F8FAFC 0%, #EEF2F7 100%);
+}
+
+.dark .hull-surface {
+  background: linear-gradient(180deg, #101622 0%, #0A0E17 100%);
+}
+
+.hull-panel {
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+}
+
+.dark .hull-panel {
+  background: linear-gradient(145deg, rgba(22, 30, 46, 0.92), rgba(11, 15, 25, 0.96));
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+/* Reactive neon glow driven by user-configurable --neon-rgb & --pulse-duration */
+.neon-border-active {
+  border-color: rgb(var(--neon-rgb) / 0.45);
+  box-shadow: 0 4px 18px rgb(var(--neon-rgb) / 0.1);
+}
+
+.dark .neon-border-active {
+  border-color: rgb(var(--neon-rgb) / 0.55);
+  box-shadow: 0 0 18px rgb(var(--neon-rgb) / 0.18), inset 0 1px 0 rgb(var(--neon-rgb) / 0.14);
+}
+
+.neon-text {
+  color: var(--neon-text-color);
+}
+
+.neon-bg {
+  background-color: rgb(var(--neon-rgb));
+  color: var(--neon-on-bg);
+}
+
+.neon-bg-soft {
+  background-color: rgb(var(--neon-rgb) / 0.12);
+}
+
+@keyframes skytunes-pulse {
+  0%, 100% {
+    box-shadow: 0 0 10px rgb(var(--neon-rgb) / 0.22);
+    opacity: 0.92;
+  }
+  50% {
+    box-shadow: 0 0 24px rgb(var(--neon-rgb) / 0.45);
+    opacity: 1;
+  }
+}
+
+.neon-pulse {
+  animation: skytunes-pulse var(--pulse-duration) ease-in-out infinite;
+  animation-play-state: var(--pulse-play-state);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .neon-pulse {
+    animation: none !important;
+  }
+}
+
+/* Custom slim metallic range sliders */
+input[type='range'].skytunes-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].skytunes-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.25);
+}
+
+input[type='range'].skytunes-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 16px;
+  width: 16px;
+  border-radius: 9999px;
+  background: rgb(var(--neon-rgb));
+  border: 2px solid #070A10;
+  margin-top: -5px;
+  box-shadow: 0 0 10px rgb(var(--neon-rgb) / 0.55);
+}
+
+/* Safe area bottom padding for iOS notch/home indicator */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}

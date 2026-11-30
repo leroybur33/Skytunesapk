@@ -1,6 +1,7 @@
 package app.skytunes.android;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 import android.content.res.AssetManager;
 
 import org.json.JSONArray;
@@ -8,11 +9,15 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
@@ -20,6 +25,7 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -97,6 +103,7 @@ public class SkytunesLocalServer {
         }
     }
 
+    private final Context appContext;
     private final AssetManager assets;
     private final String remoteApiBase;
     private final SkytunesYtDlpEngine ytDlpEngine;
@@ -113,6 +120,7 @@ public class SkytunesLocalServer {
     }
 
     public SkytunesLocalServer(Context context, AssetManager assets, String remoteApiBase) {
+        this.appContext = context != null ? context.getApplicationContext() : null;
         this.assets = assets;
         this.remoteApiBase = remoteApiBase == null ? "" : remoteApiBase.replaceAll("/+$", "");
         this.ytDlpEngine = new SkytunesYtDlpEngine(context);
@@ -253,6 +261,10 @@ public class SkytunesLocalServer {
                 serveMobileApkInfo(out);
             } else if ("/api/mobile/skytunes.apk".equals(path)) {
                 serveMobileApkDownload(out, isHead);
+            } else if ("/api/lyrics".equals(path)) {
+                serveLyricsProxy(out, query, isHead);
+            } else if ("/api/cast/network-info".equals(path)) {
+                serveCastNetworkInfo(out, isHead);
             } else if (path.startsWith("/api/converter/") || path.startsWith("/api/ytdlp/")) {
                 if (path.endsWith("/events")) {
                     socket.setSoTimeout(0);
@@ -357,14 +369,14 @@ public class SkytunesLocalServer {
             String fallbackBase = candidates.isEmpty() ? AppConfig.REMOTE_API_BASE : candidates.get(0);
             JSONObject obj = new JSONObject();
             obj.put("available", true);
-            obj.put("versionName", "1.4.2");
-            obj.put("versionCode", 16);
-            obj.put("fileName", "Skytunes-v1.4.2.apk");
+            obj.put("versionName", "1.5.0");
+            obj.put("versionCode", 17);
+            obj.put("fileName", "Skytunes-v1.5.0.apk");
             obj.put("directReachable", false);
-            obj.put("downloadUrl", "/api/mobile/skytunes.apk?v=16&t=" + System.currentTimeMillis());
+            obj.put("downloadUrl", "/api/mobile/skytunes.apk?v=17&t=" + System.currentTimeMillis());
             if (!fallbackBase.isEmpty()) {
-                obj.put("browserUrl", fallbackBase + "/api/mobile/skytunes.apk?v=16&t=" + System.currentTimeMillis());
-                obj.put("absoluteDownloadUrl", fallbackBase + "/api/mobile/skytunes.apk?v=16&t=" + System.currentTimeMillis());
+                obj.put("browserUrl", fallbackBase + "/api/mobile/skytunes.apk?v=17&t=" + System.currentTimeMillis());
+                obj.put("absoluteDownloadUrl", fallbackBase + "/api/mobile/skytunes.apk?v=17&t=" + System.currentTimeMillis());
             }
             sendJson(out, 200, obj.toString(), false);
         } catch (Throwable err) {
@@ -461,7 +473,226 @@ public class SkytunesLocalServer {
             }
         }
 
+        // Sideload/offline fallback: serve the currently installed signed APK package directly from Android
+        if (appContext != null) {
+            FileInputStream fis = null;
+            try {
+                ApplicationInfo ai = appContext.getApplicationInfo();
+                if (ai != null && ai.publicSourceDir != null) {
+                    File apkFile = new File(ai.publicSourceDir);
+                    if (apkFile.exists() && apkFile.isFile()) {
+                        long len = apkFile.length();
+                        StringBuilder hdr = new StringBuilder();
+                        hdr.append("HTTP/1.1 200 OK\r\n");
+                        hdr.append("Content-Type: application/vnd.android.package-archive\r\n");
+                        hdr.append("Content-Length: ").append(len).append("\r\n");
+                        hdr.append("Content-Disposition: attachment; filename=\"Skytunes-v1.5.0.apk\"\r\n");
+                        hdr.append("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n");
+                        hdr.append("Access-Control-Allow-Origin: *\r\n");
+                        hdr.append("Connection: close\r\n\r\n");
+                        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+                        if (!isHead) {
+                            fis = new FileInputStream(apkFile);
+                            byte[] buf = new byte[16384];
+                            int n;
+                            while ((n = fis.read(buf)) != -1) {
+                                out.write(buf, 0, n);
+                            }
+                        }
+                        out.flush();
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (fis != null) {
+                    try {
+                        fis.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+
         sendJson(out, 502, "{\"error\":\"Open Skytunes in Chrome to download the latest signed APK.\"}", isHead);
+    }
+
+    private void serveLyricsProxy(OutputStream out, String query, boolean isHead) throws IOException {
+        String trackName = extractQueryParam(query, "track_name");
+        String artistName = extractQueryParam(query, "artist_name");
+        String albumName = extractQueryParam(query, "album_name");
+        String durationStr = extractQueryParam(query, "duration");
+        if (trackName == null || trackName.trim().isEmpty()) {
+            sendJson(out, 400, "{\"error\":\"track_name required\"}", isHead);
+            return;
+        }
+        String cleanTrack = trackName.trim();
+        String cleanArtist = (artistName == null || artistName.trim().isEmpty()
+                || "Unknown Artist".equalsIgnoreCase(artistName.trim())
+                || "Skytunes".equalsIgnoreCase(artistName.trim()))
+                ? ""
+                : artistName.trim();
+
+        JSONObject matchObj = null;
+        try {
+            if (!cleanArtist.isEmpty()) {
+                StringBuilder urlSb = new StringBuilder("https://lrclib.net/api/get?track_name=");
+                urlSb.append(URLEncoder.encode(cleanTrack, "UTF-8"));
+                urlSb.append("&artist_name=").append(URLEncoder.encode(cleanArtist, "UTF-8"));
+                if (albumName != null && !albumName.trim().isEmpty()) {
+                    urlSb.append("&album_name=").append(URLEncoder.encode(albumName.trim(), "UTF-8"));
+                }
+                if (durationStr != null) {
+                    try {
+                        int d = Integer.parseInt(durationStr.trim());
+                        if (d > 0) urlSb.append("&duration=").append(d);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                String body = fetchJsonGet(urlSb.toString());
+                if (body != null && body.trim().startsWith("{")) {
+                    matchObj = new JSONObject(body);
+                }
+            }
+
+            if (matchObj == null) {
+                String searchQ = (cleanTrack + (cleanArtist.isEmpty() ? "" : (" " + cleanArtist))).trim();
+                String body = fetchJsonGet("https://lrclib.net/api/search?q=" + URLEncoder.encode(searchQ, "UTF-8"));
+                if (body != null && body.trim().startsWith("[")) {
+                    JSONArray arr = new JSONArray(body);
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null) continue;
+                        if (!item.optString("syncedLyrics", "").trim().isEmpty()) {
+                            matchObj = item;
+                            break;
+                        }
+                        if (matchObj == null && !item.optString("plainLyrics", "").trim().isEmpty()) {
+                            matchObj = item;
+                        }
+                    }
+                }
+            }
+
+            JSONObject resp = new JSONObject();
+            resp.put("source", "lrclib");
+            if (matchObj == null) {
+                resp.put("found", false);
+                resp.put("trackName", cleanTrack);
+                resp.put("artistName", cleanArtist);
+                resp.put("syncedLines", new JSONArray());
+                resp.put("plainLyrics", "");
+            } else {
+                String syncedRaw = matchObj.optString("syncedLyrics", "");
+                String plainRaw = matchObj.optString("plainLyrics", "");
+                JSONArray syncedLines = parseLrcLinesJson(syncedRaw);
+                resp.put("found", syncedLines.length() > 0 || !plainRaw.trim().isEmpty() || matchObj.optBoolean("instrumental", false));
+                resp.put("trackName", matchObj.optString("trackName", cleanTrack));
+                resp.put("artistName", matchObj.optString("artistName", cleanArtist));
+                resp.put("syncedLines", syncedLines);
+                resp.put("plainLyrics", plainRaw);
+                resp.put("instrumental", matchObj.optBoolean("instrumental", false));
+            }
+            sendJson(out, 200, resp.toString(), isHead);
+        } catch (Throwable err) {
+            try {
+                JSONObject fallback = new JSONObject();
+                fallback.put("found", false);
+                fallback.put("trackName", cleanTrack);
+                fallback.put("artistName", cleanArtist);
+                fallback.put("syncedLines", new JSONArray());
+                fallback.put("plainLyrics", "");
+                fallback.put("source", "lrclib");
+                sendJson(out, 200, fallback.toString(), isHead);
+            } catch (Throwable ignored) {
+                sendJson(out, 500, "{\"found\":false}", isHead);
+            }
+        }
+    }
+
+    private String fetchJsonGet(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", "Skytunes/1.5.0 (https://skytunes.app)");
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                return new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private static JSONArray parseLrcLinesJson(String lrcRaw) {
+        JSONArray arr = new JSONArray();
+        if (lrcRaw == null || lrcRaw.trim().isEmpty()) return arr;
+        Pattern tagRe = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
+        String[] lines = lrcRaw.split("\\r?\\n");
+        for (String line : lines) {
+            Matcher m = tagRe.matcher(line);
+            List<Double> timestamps = new ArrayList<Double>();
+            int lastEnd = 0;
+            while (m.find()) {
+                int min = Integer.parseInt(m.group(1));
+                int sec = Integer.parseInt(m.group(2));
+                String frac = m.group(3);
+                double fracSec = 0.0;
+                if (frac != null && !frac.isEmpty()) {
+                    if (frac.length() == 1) fracSec = Integer.parseInt(frac) / 10.0;
+                    else if (frac.length() == 2) fracSec = Integer.parseInt(frac) / 100.0;
+                    else fracSec = Integer.parseInt(frac.substring(0, 3)) / 1000.0;
+                }
+                timestamps.add(min * 60.0 + sec + fracSec);
+                lastEnd = m.end();
+            }
+            String text = line.substring(lastEnd).trim();
+            if (timestamps.isEmpty() || text.isEmpty()) continue;
+            for (Double ts : timestamps) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("timeSec", ts.doubleValue());
+                    obj.put("text", text);
+                    arr.put(obj);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return arr;
+    }
+
+    private void serveCastNetworkInfo(OutputStream out, boolean isHead) throws IOException {
+        try {
+            int port = getPort();
+            JSONArray urls = new JSONArray();
+            String primary = "";
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        String u = "http://" + addr.getHostAddress() + ":" + port;
+                        urls.put(u);
+                        if (primary.isEmpty()) primary = u;
+                    }
+                }
+            }
+            if (primary.isEmpty()) primary = "http://127.0.0.1:" + port;
+            JSONObject resp = new JSONObject();
+            resp.put("port", port);
+            resp.put("urls", urls);
+            resp.put("primaryUrl", primary);
+            sendJson(out, 200, resp.toString(), isHead);
+        } catch (Throwable err) {
+            sendJson(out, 200, "{\"port\":" + getPort() + ",\"urls\":[],\"primaryUrl\":\"\"}", isHead);
+        }
     }
 
     private byte[] readAssetBytes(String assetPath) {

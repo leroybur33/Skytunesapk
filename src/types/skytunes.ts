@@ -1,4 +1,4 @@
-export type AppTab = 'library' | 'playlists' | 'extractor' | 'settings';
+export type AppTab = 'library' | 'playlists' | 'extractor' | 'activity' | 'settings';
 
 export type ThemeMode = 'auto' | 'dark' | 'light';
 
@@ -7,6 +7,14 @@ export type StreamQuality = 'lossless' | 'high' | 'balanced';
 export type RepeatMode = 'off' | 'all' | 'one';
 
 export type ShuffleMode = 'off' | 'shuffle' | 'smart';
+
+export type LibrarySortMode =
+  | 'default'
+  | 'title-asc'
+  | 'artist-asc'
+  | 'date-added'
+  | 'most-played'
+  | 'duration-desc';
 
 export type YtDlpFormat = 'mp3' | 'm4a' | 'flac' | 'opus' | 'wav';
 
@@ -40,6 +48,7 @@ export interface Track {
   artworkUrl: string;
   sourceType: 'drive-public' | 'station-relay' | 'drive-picker';
   driveFileId?: string;
+  addedAt?: string;
 }
 
 export interface Playlist {
@@ -71,10 +80,52 @@ export interface SkytunesSettings {
   crossfadeSeconds: number; // 0 to 12
   streamQuality: StreamQuality;
   lowPowerBackground: boolean;
+  volumeNormalization: boolean;
   eqEnabled: boolean;
   activeEqPresetId: string;
   eqGains: number[];
   customEqPresets: EqPreset[];
+}
+
+export interface SleepTimerState {
+  mode: 'off' | 'duration' | 'end-of-song';
+  endsAtMs: number | null;
+  durationMin: number | null;
+  fadeOut: boolean;
+}
+
+export interface PlayHistoryEntry {
+  id: string;
+  trackId: string;
+  title: string;
+  artist: string;
+  album: string;
+  folderName: string;
+  artworkUrl: string;
+  playedAt: string;
+}
+
+export interface ListeningStats {
+  totalListeningSec: number;
+  trackPlayCounts: Record<string, number>;
+  trackListeningSec: Record<string, number>;
+  artistListeningSec: Record<string, number>;
+  dailyListeningSec: Record<string, number>;
+}
+
+export interface SyncedLyricLine {
+  timeSec: number;
+  text: string;
+}
+
+export interface LyricsResult {
+  found: boolean;
+  trackName: string;
+  artistName: string;
+  syncedLines: SyncedLyricLine[];
+  plainLyrics: string;
+  instrumental?: boolean;
+  source: 'lrclib';
 }
 
 export interface YtDlpTrackItem {
@@ -152,4 +203,3 @@ export interface ApkReleaseInfo {
   browserUrl?: string;
   directReachable?: boolean;
 }
-

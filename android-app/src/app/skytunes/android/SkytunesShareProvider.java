@@ -22,8 +22,14 @@ public class SkytunesShareProvider extends ContentProvider {
 
     private File resolveSharedFile(Uri uri) {
         if (getContext() == null || uri == null) return null;
+        String path = uri.getPath();
         String name = uri.getLastPathSegment();
         if (name == null || name.isEmpty() || name.contains("..") || name.contains("/")) return null;
+        if ((path != null && path.startsWith("/apk/")) || name.toLowerCase(Locale.US).endsWith(".apk")) {
+            File apkDir = new File(getContext().getCacheDir(), "shared-apk");
+            File candidate = new File(apkDir, name);
+            if (candidate.exists()) return candidate;
+        }
         File dir = new File(getContext().getCacheDir(), "shared-audio");
         return new File(dir, name);
     }
@@ -32,7 +38,7 @@ public class SkytunesShareProvider extends ContentProvider {
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         File f = resolveSharedFile(uri);
         if (f == null || !f.exists() || !f.isFile()) {
-            throw new FileNotFoundException("Shared audio file not found");
+            throw new FileNotFoundException("Shared file not found");
         }
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
@@ -42,6 +48,7 @@ public class SkytunesShareProvider extends ContentProvider {
         String name = uri != null && uri.getLastPathSegment() != null
                 ? uri.getLastPathSegment().toLowerCase(Locale.US)
                 : "";
+        if (name.endsWith(".apk")) return "application/vnd.android.package-archive";
         if (name.endsWith(".mp3")) return "audio/mpeg";
         if (name.endsWith(".m4a") || name.endsWith(".aac")) return "audio/mp4";
         if (name.endsWith(".wav")) return "audio/wav";

@@ -53,10 +53,10 @@ jobs:
         run: |
           VERSION_NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android-app/AndroidManifest.xml | head -n 1)
           VERSION_CODE=$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' android-app/AndroidManifest.xml | head -n 1)
-          echo "version_name=${VERSION_NAME:-1.4.2}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE:-16}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME:-1.5.0}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE:-17}" >> "$GITHUB_OUTPUT"
           aapt dump badging android-dist/skytunes.apk | head -n 25
-          cp android-dist/skytunes.apk "android-dist/Skytunes-v${VERSION_NAME:-1.4.2}.apk"
+          cp android-dist/skytunes.apk "android-dist/Skytunes-v${VERSION_NAME:-1.5.0}.apk"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4

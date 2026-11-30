@@ -17,15 +17,20 @@ import {
 } from 'lucide-react';
 import type { DriveFolderSource, Playlist, Track } from '../types/skytunes';
 import { formatDuration } from '../utils/audioMath';
+import { buildSmartPlaylists } from '../utils/libraryInsights';
 
 interface PlaylistsViewProps {
   playlists: Playlist[];
   folders: DriveFolderSource[];
   tracks: Track[];
+  favoriteTrackIds?: string[];
+  playCounts?: Record<string, number>;
+  historyDatesByTrack?: Record<string, string[]>;
   currentTrackId: string | null;
   selectedPlaylistId: string;
   onSelectPlaylistId: (id: string) => void;
   onCreatePlaylist: (name: string, description: string) => string;
+  onCreatePlaylistWithTracks?: (name: string, description: string, trackIds: string[]) => string;
   onRenamePlaylist: (id: string, name: string) => void;
   onDeletePlaylist: (id: string) => void;
   onAddTrackToPlaylist: (playlistId: string, trackId: string) => void;
@@ -40,10 +45,14 @@ export const PlaylistsView: React.FC<PlaylistsViewProps> = ({
   playlists,
   folders,
   tracks,
+  favoriteTrackIds = [],
+  playCounts = {},
+  historyDatesByTrack = {},
   currentTrackId,
   selectedPlaylistId,
   onSelectPlaylistId,
   onCreatePlaylist,
+  onCreatePlaylistWithTracks,
   onRenamePlaylist,
   onDeletePlaylist,
   onAddTrackToPlaylist,
@@ -109,6 +118,17 @@ export const PlaylistsView: React.FC<PlaylistsViewProps> = ({
   const resolvedQuickFolder = useMemo(
     () => folders.find((f) => f.id === quickFolderId) || folders[0] || null,
     [folders, quickFolderId]
+  );
+
+  const smartPlaylists = useMemo(
+    () =>
+      buildSmartPlaylists({
+        tracks,
+        favoriteTrackIds,
+        playCounts,
+        historyDatesByTrack,
+      }),
+    [tracks, favoriteTrackIds, playCounts, historyDatesByTrack]
   );
 
   const showFeedback = (msg: string) => {
@@ -193,9 +213,95 @@ export const PlaylistsView: React.FC<PlaylistsViewProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      {/* Playlist Sidebar & Creator */}
-      <section className="hull-panel rounded-2xl p-5 lg:col-span-4">
+    <div className="flex flex-col gap-6">
+      {/* Auto-Generated Smart Playlists */}
+      <section className="hull-panel rounded-2xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-2 font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+              <Sparkles className="h-4 w-4 neon-text" />
+              <span>Smart Playlists</span>
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Live dynamic mixes updated automatically from your favorites, plays, additions, and calendar date.
+            </p>
+          </div>
+          {batchFeedback && (
+            <span className="font-mono text-xs font-medium neon-text">{batchFeedback}</span>
+          )}
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {smartPlaylists.map((sp) => (
+            <div
+              key={sp.id}
+              className="flex flex-col justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-slate-800/80 dark:bg-slate-950/55"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-display text-sm font-bold text-slate-900 dark:text-slate-50">
+                    {sp.name}
+                  </p>
+                  <span className="font-mono text-xs font-semibold neon-text tabular-nums">
+                    {sp.tracks.length}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {sp.description}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={sp.tracks.length === 0}
+                  onClick={() => onPlayTrack(sp.tracks[0], sp.tracks)}
+                  className="neon-bg flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-lg px-2.5 text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>Play</span>
+                </button>
+                {onSmartShuffle && (
+                  <button
+                    type="button"
+                    disabled={sp.tracks.length === 0}
+                    onClick={() => onSmartShuffle(sp.tracks)}
+                    title={`Smart Shuffle ${sp.name}`}
+                    aria-label={`Smart Shuffle ${sp.name}`}
+                    className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-cyan-500/40 bg-cyan-500/10 neon-text disabled:opacity-40"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                {onCreatePlaylistWithTracks && (
+                  <button
+                    type="button"
+                    disabled={sp.tracks.length === 0}
+                    onClick={() => {
+                      const createdId = onCreatePlaylistWithTracks(
+                        `${sp.name} Snapshot`,
+                        sp.description,
+                        sp.tracks.map((t) => t.id)
+                      );
+                      onSelectPlaylistId(createdId);
+                      showFeedback(`Saved "${sp.name} Snapshot"`);
+                    }}
+                    title={`Save ${sp.name} as custom playlist`}
+                    aria-label={`Save ${sp.name} as custom playlist`}
+                    className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Playlist Sidebar & Creator */}
+        <section className="hull-panel rounded-2xl p-5 lg:col-span-4">
         <h1 className="font-display text-xl font-bold text-slate-900 dark:text-slate-50">
           Playlists
         </h1>
@@ -729,6 +835,7 @@ export const PlaylistsView: React.FC<PlaylistsViewProps> = ({
           </div>
         )}
       </section>
+      </div>
     </div>
   );
 };

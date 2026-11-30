@@ -1,13 +1,16 @@
-import type { AppTab, DriveFolderSource, Playlist, Track } from '../types/skytunes';
+import type { AppTab, DriveFolderSource, LibrarySortMode, Playlist, Track } from '../types/skytunes';
 
 export interface SavedViewState {
   activeTab: AppTab;
   libraryFolderId: string;
   librarySearchQuery: string;
+  librarySortMode: LibrarySortMode;
+  recentSearches: string[];
   selectedPlaylistId: string;
   libraryScrollY: number;
   playlistsScrollY: number;
   lastTrackId: string | null;
+  lastPositionSec: number;
   lastQueueTrackIds: string[];
 }
 
@@ -15,14 +18,25 @@ export const DEFAULT_VIEW_STATE: SavedViewState = {
   activeTab: 'library',
   libraryFolderId: 'all',
   librarySearchQuery: '',
+  librarySortMode: 'default',
+  recentSearches: [],
   selectedPlaylistId: '',
   libraryScrollY: 0,
   playlistsScrollY: 0,
   lastTrackId: null,
+  lastPositionSec: 0,
   lastQueueTrackIds: [],
 };
 
-const VALID_TABS: readonly AppTab[] = ['library', 'playlists', 'extractor', 'settings'];
+const VALID_TABS: readonly AppTab[] = ['library', 'playlists', 'extractor', 'activity', 'settings'];
+const VALID_SORT_MODES: readonly LibrarySortMode[] = [
+  'default',
+  'title-asc',
+  'artist-asc',
+  'date-added',
+  'most-played',
+  'duration-desc',
+];
 
 export function mergeTrackIdsIntoPlaylist(
   existingTrackIds: string[],
@@ -80,11 +94,20 @@ export function normalizeSavedViewState(
     ? rawPlaylistId
     : playlists[0]?.id || '';
 
+  const librarySortMode: LibrarySortMode =
+    source.librarySortMode && VALID_SORT_MODES.includes(source.librarySortMode)
+      ? source.librarySortMode
+      : 'default';
+
   return {
     activeTab,
     libraryFolderId,
     librarySearchQuery:
       typeof source.librarySearchQuery === 'string' ? source.librarySearchQuery : '',
+    librarySortMode,
+    recentSearches: Array.isArray(source.recentSearches)
+      ? source.recentSearches.filter((q): q is string => typeof q === 'string' && q.trim().length > 0).slice(0, 8)
+      : [],
     selectedPlaylistId,
     libraryScrollY:
       typeof source.libraryScrollY === 'number' &&
@@ -102,6 +125,12 @@ export function normalizeSavedViewState(
       typeof source.lastTrackId === 'string' && source.lastTrackId.length > 0
         ? source.lastTrackId
         : null,
+    lastPositionSec:
+      typeof source.lastPositionSec === 'number' &&
+      Number.isFinite(source.lastPositionSec) &&
+      source.lastPositionSec >= 0
+        ? source.lastPositionSec
+        : 0,
     lastQueueTrackIds: Array.isArray(source.lastQueueTrackIds)
       ? source.lastQueueTrackIds.filter((id): id is string => typeof id === 'string')
       : [],

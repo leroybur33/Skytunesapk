@@ -3,6 +3,7 @@ package app.skytunes.android;
 import android.app.Activity;
 import android.app.Dialog;
 import android.app.DownloadManager;
+import android.app.SearchManager;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -10,6 +11,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.AudioManager;
@@ -21,6 +24,7 @@ import android.os.Environment;
 import android.os.Message;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.speech.RecognizerIntent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -36,6 +40,7 @@ import android.webkit.WebViewClient;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -46,15 +51,19 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final String PREFS_NAME = "skytunes_store";
     private static final String PENDING_QUEUE_FILE = "pending_native_queue.json";
     private static final int FILE_CHOOSER_REQ_CODE = 2042;
+    private static final int VOICE_REQ_CODE = 2043;
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileCallback;
     private boolean receiversRegistered = false;
+    private boolean webPageReady = false;
+    private String pendingVoiceQuery = null;
 
     private final BroadcastReceiver audioSyncReceiver = new BroadcastReceiver() {
         @Override
@@ -255,12 +264,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getInstalledAppVersion() {
             try {
-                android.content.pm.PackageInfo info =
+                PackageInfo info =
                         getPackageManager().getPackageInfo(getPackageName(), 0);
                 long code = (long) info.versionCode;
                 if (Build.VERSION.SDK_INT >= 28) {
                     try {
-                        Method m = android.content.pm.PackageInfo.class.getMethod("getLongVersionCode");
+                        Method m = PackageInfo.class.getMethod("getLongVersionCode");
                         Object val = m.invoke(info);
                         if (val instanceof Long) {
                             code = (Long) val;
@@ -271,8 +280,97 @@ public class MainActivity extends Activity {
                 return "{\"versionName\":\"" + String.valueOf(info.versionName).replace("\"", "")
                         + "\",\"versionCode\":" + code + "}";
             } catch (Throwable ignored) {
-                return "{\"versionName\":\"1.4.2\",\"versionCode\":16}";
+                return "{\"versionName\":\"1.5.0\",\"versionCode\":17}";
             }
+        }
+
+        @JavascriptInterface
+        public void setNormalization(final boolean enabled) {
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_SET_NORMALIZATION);
+            svc.putExtra(PlaybackService.EXTRA_NORMALIZATION_ENABLED, enabled);
+            startAudioServiceSafely(svc, false);
+        }
+
+        @JavascriptInterface
+        public void setSleepTimer(final String mode, final long durationMs, final boolean fadeOut) {
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_SET_SLEEP_TIMER);
+            svc.putExtra(PlaybackService.EXTRA_SLEEP_MODE, mode != null ? mode : "off");
+            svc.putExtra(PlaybackService.EXTRA_SLEEP_DURATION_MS, Math.max(0L, durationMs));
+            svc.putExtra(PlaybackService.EXTRA_SLEEP_FADE_OUT, fadeOut);
+            startAudioServiceSafely(svc, false);
+        }
+
+        @JavascriptInterface
+        public void updateNativeQueue(final String queueJson, final int queueIndex) {
+            writePendingQueueFile(queueJson);
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_UPDATE_QUEUE_ONLY);
+            svc.putExtra(PlaybackService.EXTRA_QUEUE_FILE, PENDING_QUEUE_FILE);
+            svc.putExtra("queueIndex", queueIndex);
+            startAudioServiceSafely(svc, false);
+        }
+
+        @JavascriptInterface
+        public void updateWidgetFavorites(final boolean isFavorite) {
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_UPDATE_FAVORITE);
+            svc.putExtra(PlaybackService.EXTRA_IS_FAVORITE, isFavorite);
+            startAudioServiceSafely(svc, false);
+        }
+
+        @JavascriptInterface
+        public void openCastPicker() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent castIntent = new Intent("android.settings.CAST_SETTINGS");
+                        castIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(castIntent);
+                    } catch (Throwable err1) {
+                        try {
+                            Intent btIntent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
+                            btIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(btIntent);
+                            Toast.makeText(MainActivity.this, "Select a Bluetooth or Cast audio device", Toast.LENGTH_LONG).show();
+                        } catch (Throwable err2) {
+                            try {
+                                Intent soundIntent = new Intent(Settings.ACTION_SOUND_SETTINGS);
+                                soundIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                startActivity(soundIntent);
+                            } catch (Throwable ignored) {
+                                Toast.makeText(MainActivity.this, "Open Android Quick Settings -> Cast to connect your TV or speaker.", Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void startVoiceRecognition() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent voice = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                        voice.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                        voice.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault());
+                        voice.putExtra(RecognizerIntent.EXTRA_PROMPT, "Say 'Play...', 'Next', 'Pause', or 'Shuffle'");
+                        startActivityForResult(voice, VOICE_REQ_CODE);
+                    } catch (Throwable err) {
+                        dispatchVoiceTranscriptToWeb("");
+                        Toast.makeText(MainActivity.this, "Voice recognition service unavailable on this device.", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void shareInstalledApk() {
+            shareInstalledApkFile();
         }
 
         @JavascriptInterface
@@ -383,6 +481,17 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return handleUriNavigation(Uri.parse(url));
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                webPageReady = true;
+                if (pendingVoiceQuery != null && !pendingVoiceQuery.isEmpty()) {
+                    String q = pendingVoiceQuery;
+                    pendingVoiceQuery = null;
+                    dispatchVoiceTranscriptToWeb(q);
+                }
             }
 
             private boolean handleUriNavigation(Uri uri) {
@@ -535,6 +644,7 @@ public class MainActivity extends Activity {
         });
 
         setContentView(webView);
+        handleIncomingIntent(getIntent());
         waitForAudioServerThenLoad();
     }
 
@@ -873,8 +983,133 @@ public class MainActivity extends Activity {
         receiversRegistered = false;
     }
 
+    private void shareInstalledApkFile() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Toast.makeText(MainActivity.this, "Preparing Skytunes APK for sharing...", Toast.LENGTH_SHORT).show();
+            }
+        });
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                FileInputStream fis = null;
+                FileOutputStream fos = null;
+                try {
+                    ApplicationInfo appInfo = getApplicationInfo();
+                    if (appInfo == null || appInfo.publicSourceDir == null) {
+                        throw new RuntimeException("Installed APK path unavailable");
+                    }
+                    File sourceApk = new File(appInfo.publicSourceDir);
+                    if (!sourceApk.exists() || !sourceApk.isFile()) {
+                        throw new RuntimeException("APK file not accessible");
+                    }
+                    String verName = "1.5.0";
+                    try {
+                        PackageInfo pkg = getPackageManager().getPackageInfo(getPackageName(), 0);
+                        if (pkg != null && pkg.versionName != null && !pkg.versionName.trim().isEmpty()) {
+                            verName = pkg.versionName.trim();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    String shareFileName = sanitizeLocalFileName("Skytunes-v" + verName + ".apk", "Skytunes.apk");
+                    File apkDir = new File(getCacheDir(), "shared-apk");
+                    if (!apkDir.exists()) apkDir.mkdirs();
+                    File target = new File(apkDir, shareFileName);
+
+                    fis = new FileInputStream(sourceApk);
+                    fos = new FileOutputStream(target, false);
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = fis.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                    }
+                    fos.flush();
+
+                    final Uri contentUri = Uri.parse("content://" + SkytunesShareProvider.AUTHORITY + "/apk/" + Uri.encode(shareFileName));
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Intent share = new Intent(Intent.ACTION_SEND);
+                            share.setType("application/vnd.android.package-archive");
+                            share.putExtra(Intent.EXTRA_STREAM, contentUri);
+                            share.putExtra(Intent.EXTRA_SUBJECT, "Skytunes Android App");
+                            share.putExtra(Intent.EXTRA_TEXT, "Install Skytunes (" + shareFileName + ") on Android (allow Unknown Sources if prompted).");
+                            share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(share, "Share Skytunes APK to Install on Another Device"));
+                        }
+                    });
+                } catch (final Throwable err) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, "APK share failed: " + err.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                } finally {
+                    if (fis != null) {
+                        try {
+                            fis.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (fos != null) {
+                        try {
+                            fos.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }).start();
+    }
+
+    private void dispatchVoiceTranscriptToWeb(final String rawTranscript) {
+        final String safe = (rawTranscript == null ? "" : rawTranscript)
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", " ")
+                .replace("\r", " ")
+                .trim();
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript("window.__skytunesVoiceResult && window.__skytunesVoiceResult('" + safe + "');", null);
+                }
+            }
+        });
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if ("android.media.action.MEDIA_PLAY_FROM_SEARCH".equals(action)) {
+            String query = intent.getStringExtra(SearchManager.QUERY);
+            if (query != null && !query.trim().isEmpty()) {
+                String cmd = "play " + query.trim();
+                if (webPageReady && webView != null) {
+                    dispatchVoiceTranscriptToWeb(cmd);
+                } else {
+                    pendingVoiceQuery = cmd;
+                }
+            }
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == VOICE_REQ_CODE) {
+            String transcript = "";
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                ArrayList<String> results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                if (results != null && !results.isEmpty() && results.get(0) != null) {
+                    transcript = results.get(0).trim();
+                }
+            }
+            dispatchVoiceTranscriptToWeb(transcript);
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQ_CODE) {
             if (pendingFileCallback != null) {
                 Uri[] results = null;
@@ -905,6 +1140,7 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        handleIncomingIntent(intent);
     }
 
     @Override

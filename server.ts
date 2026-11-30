@@ -21,6 +21,7 @@ import {
   sanitizeAudioFilename,
   validateMediaUrl,
 } from './src/utils/ytdlpParser.ts';
+import { parseLrcLyrics } from './src/utils/lyricsParser.ts';
 import {
   checkFfmpegAvailable,
   downloadAudioStreamToFile,
@@ -32,6 +33,7 @@ import {
   transcodeWithFfmpeg,
 } from './src/server/youtubeEngine.ts';
 import type {
+  LyricsResult,
   YtDlpBitrate,
   YtDlpBatchJob,
   YtDlpFormat,
@@ -541,8 +543,8 @@ async function createApp() {
   const readApkMeta = async () => {
     const apkPath = path.resolve(__dirname, 'android-dist', 'skytunes.apk');
     const manifestPath = path.resolve(__dirname, 'android-app', 'AndroidManifest.xml');
-    let versionName = '1.4.2';
-    let versionCode = 16;
+    let versionName = '1.5.0';
+    let versionCode = 17;
     try {
       const manifestXml = await fsp.readFile(manifestPath, 'utf8');
       const vcMatch = manifestXml.match(/android:versionCode="(\d+)"/);
@@ -1737,6 +1739,128 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
 
   app.use('/api/converter', converterRouter);
   app.use('/api/ytdlp', converterRouter);
+
+  interface LrcLibRecord {
+    id?: number;
+    trackName?: string;
+    artistName?: string;
+    albumName?: string;
+    duration?: number;
+    instrumental?: boolean;
+    plainLyrics?: string;
+    syncedLyrics?: string;
+  }
+  const lyricsCache = new Map<string, { data: LyricsResult; expiresAt: number }>();
+
+  app.get('/api/lyrics', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const rawTrack = typeof req.query.track_name === 'string' ? req.query.track_name.trim() : '';
+    const rawArtist = typeof req.query.artist_name === 'string' ? req.query.artist_name.trim() : '';
+    const rawAlbum = typeof req.query.album_name === 'string' ? req.query.album_name.trim() : '';
+    const rawDur = Number(req.query.duration || 0);
+
+    if (!rawTrack) {
+      res.status(400).json({ error: 'track_name is required' });
+      return;
+    }
+
+    const cleanTrack = rawTrack
+      .replace(/\s*\([^)]*(?:official|audio|video|lyric|lyrics|hd|hq|remix|remaster|live)[^)]*\)/gi, '')
+      .replace(/\s*\[[^\]]*\]/g, '')
+      .trim() || rawTrack;
+    const genericArtist = /^(unknown|unknown artist|skytunes|public drive archive|various artists)$/i.test(rawArtist);
+    const cleanArtist = genericArtist ? '' : rawArtist;
+
+    const cacheKey = `${cleanTrack.toLowerCase()}::${cleanArtist.toLowerCase()}::${Math.round(rawDur || 0)}`;
+    const cached = lyricsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json(cached.data);
+      return;
+    }
+
+    const headers = {
+      'User-Agent': 'Skytunes/1.5.0 (https://skytunes.app)',
+      Accept: 'application/json',
+    };
+
+    let matched: LrcLibRecord | null = null;
+    try {
+      if (cleanArtist) {
+        const getUrl = new URL('https://lrclib.net/api/get');
+        getUrl.searchParams.set('track_name', cleanTrack);
+        getUrl.searchParams.set('artist_name', cleanArtist);
+        if (rawAlbum) getUrl.searchParams.set('album_name', rawAlbum);
+        if (Number.isFinite(rawDur) && rawDur > 5) {
+          getUrl.searchParams.set('duration', String(Math.round(rawDur)));
+        }
+        const getResp = await fetch(getUrl.toString(), { headers });
+        if (getResp.ok) {
+          matched = (await getResp.json()) as LrcLibRecord;
+        }
+      }
+
+      if (!matched || (!matched.syncedLyrics && !matched.plainLyrics && !matched.instrumental)) {
+        const searchUrl = new URL('https://lrclib.net/api/search');
+        searchUrl.searchParams.set('q', cleanArtist ? `${cleanArtist} ${cleanTrack}` : cleanTrack);
+        const searchResp = await fetch(searchUrl.toString(), { headers });
+        if (searchResp.ok) {
+          const list = (await searchResp.json()) as LrcLibRecord[];
+          if (Array.isArray(list) && list.length > 0) {
+            matched =
+              list.find((item) => Boolean(item.syncedLyrics)) ||
+              list.find((item) => Boolean(item.plainLyrics)) ||
+              list[0];
+          }
+        }
+      }
+
+      const syncedLines = matched?.syncedLyrics ? parseLrcLyrics(matched.syncedLyrics) : [];
+      const plainLyrics = (matched?.plainLyrics || '').trim();
+      const result: LyricsResult = {
+        found: Boolean(matched && (syncedLines.length > 0 || plainLyrics.length > 0 || matched.instrumental)),
+        trackName: matched?.trackName || cleanTrack,
+        artistName: matched?.artistName || cleanArtist || 'Unknown Artist',
+        syncedLines,
+        plainLyrics,
+        instrumental: Boolean(matched?.instrumental),
+        source: 'lrclib',
+      };
+
+      lyricsCache.set(cacheKey, {
+        data: result,
+        expiresAt: Date.now() + 30 * 60 * 1000,
+      });
+      res.json(result);
+    } catch {
+      res.json({
+        found: false,
+        trackName: cleanTrack,
+        artistName: cleanArtist || 'Unknown Artist',
+        syncedLines: [],
+        plainLyrics: '',
+        source: 'lrclib',
+      } satisfies LyricsResult);
+    }
+  });
+
+  app.get('/api/cast/network-info', (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const ifaces = os.networkInterfaces();
+    const addresses: string[] = [];
+    for (const items of Object.values(ifaces)) {
+      if (!items) continue;
+      for (const info of items) {
+        if (info.family === 'IPv4' && !info.internal && info.address) {
+          addresses.push(info.address);
+        }
+      }
+    }
+    res.json({
+      port: PORT,
+      addresses,
+      primaryUrl: addresses[0] ? `http://${addresses[0]}:${PORT}` : `http://localhost:${PORT}`,
+    });
+  });
 
   const httpServer = http.createServer(app);
 

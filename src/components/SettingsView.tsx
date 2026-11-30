@@ -7,11 +7,13 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Share2,
   ShieldCheck,
   Sliders,
   Smartphone,
   Sun,
   Trash2,
+  Volume2,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import type {
@@ -25,7 +27,9 @@ import {
   DEFAULT_EQ_PRESETS,
   EQ_BANDS,
   NEON_PRESETS,
+  applyToneTripletToGains,
   clampEqGain,
+  computeToneTripletFromGains,
 } from '../utils/audioMath';
 
 interface SettingsViewProps {
@@ -120,9 +124,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         return;
       }
 
-      const currentCode = fresh?.versionCode ?? 16;
+      const currentCode = fresh?.versionCode ?? 17;
       const bust = `v=${currentCode}&t=${Date.now()}`;
-      const fileName = fresh?.fileName || `Skytunes-v${fresh?.versionName || '1.4.2'}.apk`;
+      const fileName = fresh?.fileName || `Skytunes-v${fresh?.versionName || '1.5.0'}.apk`;
 
       if (isRunningAndroidApk && window.SkytunesAndroidBridge?.openExternalUrl) {
         const dynamicOrigin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -231,6 +235,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setPresetName('');
   };
 
+  const toneTriplet = useMemo(
+    () => computeToneTripletFromGains(settings.eqGains),
+    [settings.eqGains]
+  );
+
+  const handleToneSliderChange = (band: 'bass' | 'mids' | 'treble', value: number) => {
+    const nextGains = applyToneTripletToGains(settings.eqGains, band, value);
+    onUpdateSettings({
+      eqGains: nextGains,
+      activeEqPresetId: 'custom-unsaved',
+    });
+  };
+
   const handleEqSliderChange = (index: number, value: number) => {
     const nextGains = [...settings.eqGains];
     nextGains[index] = clampEqGain(value);
@@ -238,6 +255,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       eqGains: nextGains,
       activeEqPresetId: 'custom-unsaved',
     });
+  };
+
+  const handleShareApkForSideload = async () => {
+    setApkNotice(null);
+    if (window.SkytunesAndroidBridge?.shareInstalledApk) {
+      window.SkytunesAndroidBridge.shareInstalledApk();
+      setApkNotice('Opened Android Share sheet with your Skytunes APK installer.');
+      return;
+    }
+    const ver = latestApkInfo?.versionName || '1.5.0';
+    const shareUrl =
+      latestApkInfo?.browserUrl ||
+      latestApkInfo?.absoluteDownloadUrl ||
+      (typeof window !== 'undefined'
+        ? `${window.location.origin}/api/mobile/skytunes.apk?v=${latestApkInfo?.versionCode ?? 17}`
+        : '/api/mobile/skytunes.apk');
+    try {
+      if (typeof navigator !== 'undefined' && navigator.share) {
+        await navigator.share({
+          title: `Skytunes v${ver} Android APK`,
+          text: 'Install Skytunes Android APK — stream any public Google Drive music folder or convert playlists with no sign-in required.',
+          url: shareUrl,
+        });
+        setApkNotice('Shared APK download link.');
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(shareUrl);
+        setApkNotice('Copied direct sideload APK link to clipboard — send it to anyone to install!');
+        return;
+      }
+    } catch {
+      // user cancelled or clipboard blocked
+    }
+    setApkNotice(`Share this link with friends to sideload Skytunes: ${shareUrl}`);
   };
 
   return (
@@ -328,6 +380,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               opacity={settings.eqEnabled ? 1 : 0.35}
             />
           </svg>
+        </div>
+
+        {/* Quick Tone Sliders: Bass / Mids / Treble */}
+        <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 sm:grid-cols-3 dark:border-slate-800/80 dark:bg-slate-950/50">
+          {(
+            [
+              { id: 'bass', label: 'Bass', sub: '32–125 Hz', value: toneTriplet.bass },
+              { id: 'mids', label: 'Mids', sub: '250 Hz–2 kHz', value: toneTriplet.mids },
+              { id: 'treble', label: 'Treble', sub: '4–16 kHz', value: toneTriplet.treble },
+            ] as const
+          ).map((tone) => (
+            <div key={tone.id} className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor={`tone-${tone.id}`}
+                  className="text-xs font-semibold text-slate-800 dark:text-slate-100"
+                >
+                  {tone.label}{' '}
+                  <span className="font-normal text-slate-400">({tone.sub})</span>
+                </label>
+                <span className="font-mono text-xs font-bold neon-text tabular-nums">
+                  {tone.value > 0 ? `+${tone.value}` : tone.value} dB
+                </span>
+              </div>
+              <input
+                id={`tone-${tone.id}`}
+                type="range"
+                min={-12}
+                max={12}
+                step={0.5}
+                value={tone.value}
+                disabled={!settings.eqEnabled}
+                onChange={(e) => handleToneSliderChange(tone.id, Number(e.target.value))}
+                className="skytunes-range w-full accent-cyan-400"
+              />
+            </div>
+          ))}
         </div>
 
         {/* 10 Band Sliders */}
@@ -458,6 +547,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Volume Normalization */}
+            <div className="flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
+              <div>
+                <p className="flex items-center gap-1.5 text-sm font-medium text-slate-800 dark:text-slate-200">
+                  <Volume2 className="h-4 w-4 neon-text" />
+                  <span>Volume Normalization</span>
+                </p>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Balances loud and quiet tracks automatically so every song plays at a consistent level.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.volumeNormalization}
+                onClick={() =>
+                  onUpdateSettings({
+                    volumeNormalization: !settings.volumeNormalization,
+                  })
+                }
+                className={`min-h-[40px] rounded-xl px-4 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                  settings.volumeNormalization
+                    ? 'neon-bg font-semibold'
+                    : 'border border-slate-300 text-slate-600 dark:border-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {settings.volumeNormalization ? 'Enabled' : 'Disabled'}
+              </button>
             </div>
 
             <div className="flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
@@ -699,11 +818,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                     {isRunningAndroidApk
                       ? hasNewerApk
-                        ? `New update v${latestApkInfo?.versionName} ready — tap below to download and upgrade in place.`
-                        : 'Running standalone Android APK. Tap to re-download or grab the newest build anytime.'
+                        ? `New update v${latestApkInfo?.versionName} ready — tap to upgrade, or share your installed APK so friends can sideload and use all features with zero account lock-in.`
+                        : 'Standalone multi-user Android APK — share directly with anyone to sideload, stream public Google Drive music folders, or convert URLs independently.'
                       : isInstalled
                         ? 'Running as an installed standalone cross-platform app.'
-                        : 'Always downloads the newest compiled & signed Android APK build.'}
+                        : 'Downloads the signed multi-user Android APK build — ready for anyone to sideload on latest Android devices.'}
                   </p>
                 </div>
 
@@ -725,8 +844,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         ? `Update to v${latestApkInfo.versionName} APK`
                         : latestApkInfo?.versionName
                           ? `Download Skytunes v${latestApkInfo.versionName}.apk`
-                          : 'Download Latest Skytunes.apk'}
+                          : 'Download Skytunes v1.5.0.apk'}
                     </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleShareApkForSideload()}
+                    data-testid="share-apk-btn"
+                    className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Share2 className="h-4 w-4" />
+                    <span>Share APK for Sideload</span>
                   </button>
 
                   {!isInstalled && !isRunningAndroidApk && isInstallable && (

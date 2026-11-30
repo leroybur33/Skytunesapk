@@ -15,13 +15,30 @@ import {
   sanitizeAudioFilename,
 } from './ytdlpParser';
 import {
+  applyToneTripletToGains,
   calculateCrossfadeGains,
   clampEqGain,
   computePulseDurationMs,
+  computeToneTripletFromGains,
+  DEFAULT_EQ_PRESETS,
   formatDuration,
   getContrastTextHex,
   hexToRgbTriplet,
 } from './audioMath';
+import {
+  parseLrcLyrics,
+  findActiveLyricIndex,
+} from './lyricsParser';
+import {
+  buildSmartPlaylists,
+  collectDuplicateIdsToRemove,
+  findDuplicateTracks,
+  formatListeningDuration,
+  getAlphaIndexChar,
+  pushRecentSearchQuery,
+  searchLibraryTracks,
+  sortLibraryTracks,
+} from './libraryInsights';
 import {
   MAX_PLAYLIST_TRACKS,
   buildFfmpegConversionArgs,
@@ -886,6 +903,126 @@ test('smartShuffle cycles modes, enforces no-repeat bags, avoids artist/folder c
   assert.equal(initIdx, 3);
 });
 
+test('lyricsParser parses LRC timestamps, multi-tag lines, and finds active line index', () => {
+  const sampleLrc = [
+    '[ar:Vega]',
+    '[ti:Starlight]',
+    '[00:05.50]First line appears',
+    '[00:12.00][00:45.25]Chorus refrain line',
+    '[00:20.100]Final verse line',
+  ].join('\n');
 
+  const parsed = parseLrcLyrics(sampleLrc);
+  assert.equal(parsed.length, 4);
+  assert.deepEqual(parsed[0], { timeSec: 5.5, text: 'First line appears' });
+  assert.deepEqual(parsed[1], { timeSec: 12, text: 'Chorus refrain line' });
+  assert.deepEqual(parsed[2], { timeSec: 20.1, text: 'Final verse line' });
+  assert.deepEqual(parsed[3], { timeSec: 45.25, text: 'Chorus refrain line' });
 
+  assert.equal(findActiveLyricIndex(parsed, 1.0), -1);
+  assert.equal(findActiveLyricIndex(parsed, 5.5), 0);
+  assert.equal(findActiveLyricIndex(parsed, 15.0), 1);
+  assert.equal(findActiveLyricIndex(parsed, 50.0), 3);
+});
 
+test('audioMath includes Bass Boost, Rock, Hip-Hop presets and syncs bass/mids/treble sliders', () => {
+  const names = DEFAULT_EQ_PRESETS.map((p) => p.id);
+  assert.ok(names.includes('bass-boost'));
+  assert.ok(names.includes('rock'));
+  assert.ok(names.includes('hip-hop'));
+
+  const flat = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const withBass = applyToneTripletToGains(flat, 'bass', 6);
+  const triplet = computeToneTripletFromGains(withBass);
+  assert.equal(triplet.bass, 6);
+  assert.equal(triplet.mids, 0);
+  assert.equal(triplet.treble, 0);
+
+  const withTreble = applyToneTripletToGains(withBass, 'treble', -4);
+  assert.equal(computeToneTripletFromGains(withTreble).treble, -4);
+  assert.equal(computeToneTripletFromGains(withTreble).bass, 6);
+});
+
+test('libraryInsights detects duplicates, searches across fields, sorts, indexes A-Z, and builds smart playlists', () => {
+  const mkTrack = (overrides: Record<string, unknown>) => ({
+    id: 't0',
+    title: 'Alpha Song',
+    artist: 'Luna',
+    album: 'Orbit',
+    durationSec: 180,
+    fileName: 'alpha.mp3',
+    sizeLabel: '4 MB',
+    mimeType: 'audio/mpeg',
+    folderId: 'f1',
+    folderName: 'Vault One',
+    streamUrl: '/stream',
+    downloadUrl: '/dl',
+    artworkUrl: '',
+    sourceType: 'drive-public' as const,
+    addedAt: '2026-11-30T10:00:00.000Z',
+    ...overrides,
+  });
+
+  const t1 = mkTrack({ id: 't1', title: 'Midnight Echoes (Live)', artist: 'Nova', durationSec: 240, addedAt: '2026-11-28T10:00:00.000Z' });
+  const t2 = mkTrack({ id: 't2', title: 'Midnight Echoes', artist: 'Nova', durationSec: 0, addedAt: '2026-11-29T10:00:00.000Z' });
+  const t3 = mkTrack({ id: 't3', title: '100 Miles', artist: 'Zenith', album: 'Horizon LP', durationSec: 300, addedAt: '2026-11-30T12:00:00.000Z' });
+
+  const dups = findDuplicateTracks([t1, t2, t3]);
+  assert.equal(dups.length, 1);
+  assert.deepEqual(collectDuplicateIdsToRemove([t1, t2, t3]), ['t2']);
+
+  assert.equal(searchLibraryTracks([t1, t2, t3], 'horizon lp', 'all').length, 1);
+  assert.equal(searchLibraryTracks([t1, t2, t3], 'vault one', 'f1').length, 3);
+
+  const sortedDuration = sortLibraryTracks([t1, t2, t3], 'duration-desc', {});
+  assert.equal(sortedDuration[0].id, 't3');
+
+  const sortedPlays = sortLibraryTracks([t1, t2, t3], 'most-played', { t2: 9, t3: 2 });
+  assert.equal(sortedPlays[0].id, 't2');
+
+  assert.equal(getAlphaIndexChar('100 Miles'), '#');
+  assert.equal(getAlphaIndexChar('midnight'), 'M');
+
+  const recent = pushRecentSearchQuery(['old'], 'Nova');
+  assert.deepEqual(pushRecentSearchQuery(recent, 'nova'), ['nova', 'old']);
+
+  assert.equal(formatListeningDuration(3725), '1h 2m');
+  assert.equal(formatListeningDuration(125), '2m');
+
+  const smart = buildSmartPlaylists({
+    tracks: [t1, t2, t3],
+    favoriteTrackIds: ['t3'],
+    playCounts: { t1: 5 },
+    historyDatesByTrack: { t2: ['2025-11-30T08:00:00.000Z'] },
+    now: new Date('2026-11-30T15:00:00.000Z'),
+  });
+  assert.deepEqual(smart.find((s) => s.id === 'smart-favorites')?.tracks.map((t) => t.id), ['t3']);
+  assert.deepEqual(smart.find((s) => s.id === 'smart-most-played')?.tracks.map((t) => t.id), ['t1']);
+  assert.equal(smart.find((s) => s.id === 'smart-recently-added')?.tracks[0].id, 't3');
+  assert.deepEqual(
+    smart.find((s) => s.id === 'smart-on-this-day')?.tracks.map((t) => t.id),
+    ['t2', 't3']
+  );
+});
+
+test('playlistUtils normalizes activity tab, sort modes, recent searches, and resume position', async () => {
+  const { normalizeSavedViewState } = await import('./playlistUtils');
+  const norm = normalizeSavedViewState(
+    {
+      activeTab: 'activity',
+      librarySortMode: 'most-played',
+      recentSearches: ['synthwave', ''],
+      lastTrackId: 'track-99',
+      lastPositionSec: 84.5,
+      lastQueueTrackIds: ['track-99', 'track-100'],
+    },
+    [],
+    []
+  );
+  assert.equal(norm.activeTab, 'activity');
+  assert.equal(norm.librarySortMode, 'most-played');
+  assert.deepEqual(norm.recentSearches, ['synthwave']);
+  assert.equal(norm.lastTrackId, 'track-99');
+  assert.equal(norm.lastPositionSec, 84.5);
+  assert.deepEqual(norm.lastQueueTrackIds, ['track-99', 'track-100']);
+});

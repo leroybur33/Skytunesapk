@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getDriveAccessToken } from '../services/driveAuth';
-import type { RepeatMode, ShuffleMode, Track } from '../types/skytunes';
+import type { RepeatMode, ShuffleMode, SleepTimerState, Track } from '../types/skytunes';
 import { calculateCrossfadeGains, EQ_BANDS } from '../utils/audioMath';
 import {
   evaluateAudioHeartbeat,
@@ -19,9 +19,14 @@ interface UseSkytunesAudioOptions {
   eqGains: number[];
   crossfadeSeconds: number;
   lowPowerBackground: boolean;
+  volumeNormalization?: boolean;
   allTracks?: Track[];
   initialTrack?: Track | null;
   initialQueue?: Track[];
+  initialPositionSec?: number;
+  onTrackStarted?: (track: Track) => void;
+  onListeningTick?: (track: Track, deltaSec: number) => void;
+  onFavoriteToggle?: (track: Track) => void;
 }
 
 interface NativeSyncSnapshot {
@@ -41,6 +46,10 @@ interface NativeSyncSnapshot {
   shuffleMode?: ShuffleMode;
   repeat?: RepeatMode;
   playbackError?: string | null;
+  sleepMode?: 'off' | 'duration' | 'end-of-song';
+  sleepEndsAtMs?: number | null;
+  sleepDurationMin?: number | null;
+  sleepFadeOut?: boolean;
 }
 
 interface SkytunesAndroidBridgeApi {
@@ -64,6 +73,13 @@ interface SkytunesAndroidBridgeApi {
     eqEnabled: boolean,
     eqGainsJson: string
   ) => void;
+  setNormalization?: (enabled: boolean) => void;
+  setSleepTimer?: (mode: string, durationMs: number, fadeOut: boolean) => void;
+  updateNativeQueue?: (queueJson: string, queueIndex: number) => void;
+  openCastPicker?: () => void;
+  startVoiceRecognition?: () => void;
+  updateWidgetFavorites?: (isFavorite: boolean) => void;
+  shareInstalledApk?: () => void;
   syncPlaybackState: (
     title: string,
     artist: string,
@@ -99,6 +115,7 @@ declare global {
     __skytunesMediaAction?: (action: string, valueMs?: number) => void;
     __skytunesNativeSync?: (snapshot: NativeSyncSnapshot) => void;
     __skytunesWatchdogPing?: () => WatchdogPingResult;
+    __skytunesVoiceResult?: (transcript: string) => void;
   }
 }
 
@@ -133,9 +150,14 @@ export function useSkytunesAudio({
   eqGains,
   crossfadeSeconds,
   lowPowerBackground,
+  volumeNormalization = true,
   allTracks = [],
   initialTrack = null,
   initialQueue = [],
+  initialPositionSec = 0,
+  onTrackStarted,
+  onListeningTick,
+  onFavoriteToggle,
 }: UseSkytunesAudioOptions) {
   const initialIndex =
     initialTrack && initialQueue.length > 0
@@ -147,13 +169,18 @@ export function useSkytunesAudio({
         ? 0
         : -1;
 
+  const safeInitialPos =
+    typeof initialPositionSec === 'number' && Number.isFinite(initialPositionSec) && initialPositionSec > 0
+      ? initialPositionSec
+      : 0;
+
   const [state, setState] = useState<AudioEngineState>({
     currentTrack: initialTrack,
     queue: initialQueue.length > 0 ? initialQueue : initialTrack ? [initialTrack] : [],
     queueIndex: initialIndex,
     isPlaying: false,
     isBuffering: false,
-    currentTime: 0,
+    currentTime: safeInitialPos,
     duration: initialTrack?.durationSec || 0,
     volume: 0.85,
     isMuted: false,
@@ -164,6 +191,14 @@ export function useSkytunesAudio({
     isCrossfading: false,
     playbackError: null,
   });
+
+  const [sleepTimer, setSleepTimerState] = useState<SleepTimerState>({
+    mode: 'off',
+    endsAtMs: null,
+    durationMin: null,
+    fadeOut: true,
+  });
+  const [sleepRemainingSec, setSleepRemainingSec] = useState(0);
 
   // Dual HTML5 audio decks for browser/PWA playback & crossfading
   const deckARef = useRef<HTMLAudioElement | null>(null);
@@ -177,16 +212,27 @@ export function useSkytunesAudio({
   // Cached short-lived ticket for authenticated Google Picker streaming via HTTP Range proxy
   const streamTicketRef = useRef<{ token: string; ticket: string; expiresAt: number } | null>(null);
 
-  // Web Audio API EQ, per-deck crossfade GainNodes, Master Gain & Analyzer graph
+  // Web Audio API EQ, Volume Normalization Compressor, Sleep Fade, Master Gain & Analyzer graph
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainARef = useRef<GainNode | null>(null);
   const gainBRef = useRef<GainNode | null>(null);
+  const compressorRef = useRef<DynamicsCompressorNode | null>(null);
+  const makeupGainRef = useRef<GainNode | null>(null);
+  const sleepFadeGainRef = useRef<GainNode | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
   const eqFiltersRef = useRef<BiquadFilterNode[]>([]);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const graphConnectedRef = useRef(false);
   const corsRetriedByDeckRef = useRef<{ A: boolean; B: boolean }>({ A: false, B: false });
   const playAttemptIdRef = useRef(0);
+
+  // Resume & telemetry refs
+  const pendingResumeSeekRef = useRef<{ trackId: string; sec: number } | null>(
+    initialTrack && safeInitialPos > 1 ? { trackId: initialTrack.id, sec: safeInitialPos } : null
+  );
+  const lastStartedTrackKeyRef = useRef<string>('');
+  const sleepTimerRef = useRef<SleepTimerState>(sleepTimer);
+  sleepTimerRef.current = sleepTimer;
 
   // Audio Watchdog tracking refs
   const watchdogLastTimeRef = useRef(-1);
@@ -214,8 +260,16 @@ export function useSkytunesAudio({
   eqEnabledRef.current = eqEnabled;
   const eqGainsRef = useRef(eqGains);
   eqGainsRef.current = eqGains;
+  const volumeNormRef = useRef(volumeNormalization);
+  volumeNormRef.current = volumeNormalization;
   const allTracksRef = useRef(allTracks);
   allTracksRef.current = allTracks;
+  const onTrackStartedRef = useRef(onTrackStarted);
+  onTrackStartedRef.current = onTrackStarted;
+  const onListeningTickRef = useRef(onListeningTick);
+  onListeningTickRef.current = onListeningTick;
+  const onFavoriteToggleRef = useRef(onFavoriteToggle);
+  onFavoriteToggleRef.current = onFavoriteToggle;
 
   const getActiveDeck = () =>
     activeDeckRef.current === 'A' ? deckARef.current : deckBRef.current;
@@ -343,6 +397,23 @@ export function useSkytunesAudio({
       });
       eqFiltersRef.current = filters;
 
+      const compressor = ctx.createDynamicsCompressor();
+      const normOn = volumeNormRef.current;
+      compressor.threshold.value = normOn ? -18 : 0;
+      compressor.knee.value = normOn ? 18 : 0;
+      compressor.ratio.value = normOn ? 5 : 1;
+      compressor.attack.value = 0.004;
+      compressor.release.value = 0.22;
+      compressorRef.current = compressor;
+
+      const makeupGain = ctx.createGain();
+      makeupGain.gain.value = normOn ? 1.22 : 1.0;
+      makeupGainRef.current = makeupGain;
+
+      const sleepFadeGain = ctx.createGain();
+      sleepFadeGain.gain.value = 1.0;
+      sleepFadeGainRef.current = sleepFadeGain;
+
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 128;
       analyser.smoothingTimeConstant = 0.78;
@@ -359,7 +430,10 @@ export function useSkytunesAudio({
       for (let i = 0; i < filters.length - 1; i++) {
         filters[i].connect(filters[i + 1]);
       }
-      filters[filters.length - 1].connect(analyser);
+      filters[filters.length - 1].connect(compressor);
+      compressor.connect(makeupGain);
+      makeupGain.connect(sleepFadeGain);
+      sleepFadeGain.connect(analyser);
       analyser.connect(masterGain);
       masterGain.connect(ctx.destination);
 
@@ -370,7 +444,7 @@ export function useSkytunesAudio({
     }
   }, [initAudioElementsIfNeeded]);
 
-  // Apply real-time EQ band gain updates & crossfade settings on both Web and Native Android engines
+  // Apply real-time EQ band gain updates, crossfade & volume normalization settings on both Web and Native Android engines
   useEffect(() => {
     if (hasNativeAndroidPlayer()) {
       try {
@@ -382,10 +456,19 @@ export function useSkytunesAudio({
           eqEnabled,
           JSON.stringify(eqGains)
         );
+        window.SkytunesAndroidBridge?.setNormalization?.(volumeNormalization);
       } catch {
         // ignore
       }
       return;
+    }
+
+    if (compressorRef.current && makeupGainRef.current && audioCtxRef.current) {
+      const now = audioCtxRef.current.currentTime;
+      compressorRef.current.threshold.setTargetAtTime(volumeNormalization ? -18 : 0, now, 0.04);
+      compressorRef.current.ratio.setTargetAtTime(volumeNormalization ? 5 : 1, now, 0.04);
+      compressorRef.current.knee.setTargetAtTime(volumeNormalization ? 18 : 0, now, 0.04);
+      makeupGainRef.current.gain.setTargetAtTime(volumeNormalization ? 1.22 : 1.0, now, 0.04);
     }
 
     if (eqFiltersRef.current.length === 0) return;
@@ -397,7 +480,7 @@ export function useSkytunesAudio({
         filter.gain.value = targetGain;
       }
     });
-  }, [eqEnabled, eqGains, crossfadeSeconds]);
+  }, [eqEnabled, eqGains, crossfadeSeconds, volumeNormalization]);
 
   // Listen for bidirectional state snapshots from native Android MediaPlayer PlaybackService
   useEffect(() => {
@@ -449,6 +532,15 @@ export function useSkytunesAudio({
             : typeof snapshot.shuffle === 'boolean'
               ? (snapshot.shuffle ? (prev.shuffleMode === 'smart' ? 'smart' : 'shuffle') : 'off')
               : prev.shuffleMode;
+
+        if (snapshot.sleepMode) {
+          setSleepTimerState({
+            mode: snapshot.sleepMode,
+            endsAtMs: typeof snapshot.sleepEndsAtMs === 'number' ? snapshot.sleepEndsAtMs : null,
+            durationMin: typeof snapshot.sleepDurationMin === 'number' ? snapshot.sleepDurationMin : null,
+            fadeOut: snapshot.sleepFadeOut !== false,
+          });
+        }
 
         return {
           ...prev,
@@ -557,7 +649,12 @@ export function useSkytunesAudio({
       nextQueue: Track[],
       index: number,
       useCrossfade: boolean,
-      options?: { isBackNavigation?: boolean; resetCycle?: boolean; overrideShuffleMode?: ShuffleMode }
+      options?: {
+        isBackNavigation?: boolean;
+        resetCycle?: boolean;
+        overrideShuffleMode?: ShuffleMode;
+        seekToSec?: number;
+      }
     ) => {
       if (index < 0 || index >= nextQueue.length) return;
       const attemptId = ++playAttemptIdRef.current;
@@ -568,6 +665,15 @@ export function useSkytunesAudio({
       watchdogLastPingAtRef.current = Date.now();
       const track = nextQueue[index];
       const prevTrack = stateRef.current.currentTrack;
+      const initialSeek =
+        typeof options?.seekToSec === 'number' && Number.isFinite(options.seekToSec) && options.seekToSec > 0.5
+          ? options.seekToSec
+          : 0;
+      pendingResumeSeekRef.current = null;
+
+      if (sleepFadeGainRef.current && audioCtxRef.current && sleepTimerRef.current.mode === 'off') {
+        sleepFadeGainRef.current.gain.setValueAtTime(1, audioCtxRef.current.currentTime);
+      }
 
       if (options?.resetCycle) {
         playedIdsRef.current.clear();
@@ -593,6 +699,13 @@ export function useSkytunesAudio({
       const activeShuffleMode = options?.overrideShuffleMode ?? stateRef.current.shuffleMode;
       const isSmartPickTrack = smartPickIdsRef.current.has(track.id);
 
+      // Record track-started history event (deduplicate back-to-back attempts of the same attemptId)
+      const startKey = `${attemptId}:${track.id}`;
+      if (lastStartedTrackKeyRef.current !== startKey) {
+        lastStartedTrackKeyRef.current = startKey;
+        onTrackStartedRef.current?.(track);
+      }
+
       // Native Android MediaPlayer path (runs natively in foreground PlaybackService)
       if (hasNativeAndroidPlayer() && window.SkytunesAndroidBridge?.playNativeQueue) {
         setState((prev) => ({
@@ -605,7 +718,7 @@ export function useSkytunesAudio({
           isSmartPick: isSmartPickTrack,
           isBuffering: true,
           playbackError: null,
-          currentTime: 0,
+          currentTime: initialSeek,
           duration: track.durationSec || 0,
         }));
 
@@ -633,6 +746,14 @@ export function useSkytunesAudio({
             eqEnabledRef.current,
             JSON.stringify(eqGainsRef.current)
           );
+          window.SkytunesAndroidBridge.setNormalization?.(volumeNormRef.current);
+          if (initialSeek > 0.5) {
+            window.setTimeout(() => {
+              if (attemptId === playAttemptIdRef.current) {
+                window.SkytunesAndroidBridge?.nativeControl?.('seek', Math.round(initialSeek * 1000));
+              }
+            }, 650);
+          }
         } catch (err: unknown) {
           setState((prev) => ({
             ...prev,
@@ -712,7 +833,22 @@ export function useSkytunesAudio({
       const usingGainNodes = Boolean(graphConnectedRef.current && ctx && gainARef.current && gainBRef.current);
 
       targetDeck.src = resolvedSrc;
-      targetDeck.currentTime = 0;
+      if (initialSeek > 0.5) {
+        const applyInitialSeek = () => {
+          targetDeck.removeEventListener('loadedmetadata', applyInitialSeek);
+          if (attemptId !== playAttemptIdRef.current) return;
+          if (!Number.isFinite(targetDeck.duration) || initialSeek < targetDeck.duration - 0.5) {
+            try {
+              targetDeck.currentTime = initialSeek;
+            } catch {
+              // ignore unseekable stream
+            }
+          }
+        };
+        targetDeck.addEventListener('loadedmetadata', applyInitialSeek);
+      } else {
+        targetDeck.currentTime = 0;
+      }
 
       if (usingGainNodes && ctx) {
         targetDeck.volume = 1;
@@ -728,6 +864,13 @@ export function useSkytunesAudio({
       const beginPlay = async () => {
         await targetDeck.play();
         if (attemptId !== playAttemptIdRef.current) return;
+        if (initialSeek > 0.5 && targetDeck.currentTime < initialSeek - 1.5) {
+          try {
+            targetDeck.currentTime = initialSeek;
+          } catch {
+            // ignore
+          }
+        }
 
         if (shouldCrossfade && currentDeck) {
           activeDeckRef.current = targetDeckKey;
@@ -844,6 +987,14 @@ export function useSkytunesAudio({
 
   const togglePlayPause = useCallback(async () => {
     if (hasNativeAndroidPlayer() && window.SkytunesAndroidBridge?.nativeControl) {
+      if (stateRef.current.currentTrack && !stateRef.current.isPlaying && stateRef.current.queue.length > 0) {
+        const idx = stateRef.current.queueIndex >= 0 ? stateRef.current.queueIndex : 0;
+        const resume = pendingResumeSeekRef.current;
+        if (resume && resume.trackId === stateRef.current.currentTrack.id) {
+          void startTrackAtIndex(stateRef.current.queue, idx, false, { seekToSec: resume.sec });
+          return;
+        }
+      }
       if (!stateRef.current.currentTrack && stateRef.current.queue.length > 0) {
         void startTrackAtIndex(stateRef.current.queue, 0, false);
         return;
@@ -859,6 +1010,21 @@ export function useSkytunesAudio({
 
     if (!stateRef.current.currentTrack && stateRef.current.queue.length > 0) {
       void startTrackAtIndex(stateRef.current.queue, 0, false);
+      return;
+    }
+
+    // Restored session track whose <audio> element hasn't loaded a stream src yet
+    if (stateRef.current.currentTrack && (!deck.src || deck.readyState === 0)) {
+      const idx =
+        stateRef.current.queueIndex >= 0
+          ? stateRef.current.queueIndex
+          : Math.max(0, stateRef.current.queue.findIndex((t) => t.id === stateRef.current.currentTrack?.id));
+      const list = stateRef.current.queue.length > 0 ? stateRef.current.queue : [stateRef.current.currentTrack];
+      const resumeSec =
+        pendingResumeSeekRef.current?.trackId === stateRef.current.currentTrack.id
+          ? pendingResumeSeekRef.current.sec
+          : stateRef.current.currentTime;
+      void startTrackAtIndex(list, idx, false, { seekToSec: resumeSec > 1 ? resumeSec : undefined });
       return;
     }
 
@@ -1077,6 +1243,12 @@ export function useSkytunesAudio({
       if (activeDeckRef.current !== deckName) return;
       if (crossfadingRef.current) {
         finishCrossfadeCleanup();
+      }
+      if (sleepTimerRef.current.mode === 'end-of-song') {
+        setSleepTimerState((prev) => ({ ...prev, mode: 'off', endsAtMs: null, durationMin: null }));
+        setSleepRemainingSec(0);
+        setState((prev) => ({ ...prev, isPlaying: false, currentTime: 0 }));
+        return;
       }
       if (stateRef.current.repeat === 'one' && stateRef.current.currentTrack) {
         const deck = deckName === 'A' ? deckA : deckB;
@@ -1453,6 +1625,9 @@ export function useSkytunesAudio({
         prevTrack();
       } else if (action === 'seek' && typeof valueMs === 'number') {
         seekTo(valueMs / 1000);
+      } else if (action === 'favorite') {
+        const track = stateRef.current.currentTrack;
+        if (track) onFavoriteToggleRef.current?.(track);
       }
     };
 
@@ -1471,6 +1646,9 @@ export function useSkytunesAudio({
       navigator.mediaSession.setActionHandler('pause', () => {
         if (stateRef.current.isPlaying) void togglePlayPause();
       });
+      navigator.mediaSession.setActionHandler('stop', () => {
+        if (stateRef.current.isPlaying) void togglePlayPause();
+      });
       navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
       navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
       navigator.mediaSession.setActionHandler('seekto', (details) => {
@@ -1487,9 +1665,234 @@ export function useSkytunesAudio({
     }
   }, [nextTrack, prevTrack, seekTo, togglePlayPause]);
 
+  // Listening time tracker (records 5-second listening increments for Stats page)
+  useEffect(() => {
+    if (!state.isPlaying || !state.currentTrack) return;
+    const timer = window.setInterval(() => {
+      const current = stateRef.current.currentTrack;
+      if (stateRef.current.isPlaying && current) {
+        onListeningTickRef.current?.(current, 5);
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [state.isPlaying, state.currentTrack?.id]);
+
+  // Sync queue edits cleanly to Native Android PlaybackService
+  const syncQueueToNative = useCallback(
+    async (nextQueue: Track[], nextIndex: number) => {
+      if (!hasNativeAndroidPlayer() || !window.SkytunesAndroidBridge?.updateNativeQueue) return;
+      try {
+        const resolved = await Promise.all(
+          nextQueue.map(async (item) => ({
+            id: item.id,
+            title: item.title,
+            artist: item.artist,
+            album: item.album || item.folderName || 'Skytunes',
+            streamUrl: await resolveTrackStreamUrl(item),
+            artworkUrl: item.artworkUrl || '',
+            durationSec: item.durationSec || 0,
+          }))
+        );
+        window.SkytunesAndroidBridge.updateNativeQueue(JSON.stringify(resolved), nextIndex);
+      } catch {
+        // ignore native queue sync error
+      }
+    },
+    [resolveTrackStreamUrl]
+  );
+
+  // Queue Manipulation API (Play Next, Add to Queue, Reorder, Remove, Clear Upcoming, Jump)
+  const playNextInQueue = useCallback(
+    (track: Track) => {
+      const { queue, queueIndex, currentTrack } = stateRef.current;
+      if (!currentTrack || queue.length === 0) {
+        playTrack(track, [track]);
+        return;
+      }
+      const nextQueue = [...queue];
+      // Remove any later duplicate so Play Next places this track cleanly next
+      const dupAfterIdx = nextQueue.findIndex((t, i) => i > queueIndex && t.id === track.id);
+      if (dupAfterIdx > queueIndex) {
+        nextQueue.splice(dupAfterIdx, 1);
+      }
+      const insertAt = Math.min(nextQueue.length, Math.max(0, queueIndex + 1));
+      nextQueue.splice(insertAt, 0, track);
+      setState((prev) => ({ ...prev, queue: nextQueue }));
+      void syncQueueToNative(nextQueue, queueIndex);
+    },
+    [playTrack, syncQueueToNative]
+  );
+
+  const addToQueue = useCallback(
+    (track: Track) => {
+      const { queue, queueIndex, currentTrack } = stateRef.current;
+      if (!currentTrack || queue.length === 0) {
+        playTrack(track, [track]);
+        return;
+      }
+      if (queue.some((t) => t.id === track.id)) return;
+      const nextQueue = [...queue, track];
+      setState((prev) => ({ ...prev, queue: nextQueue }));
+      void syncQueueToNative(nextQueue, queueIndex);
+    },
+    [playTrack, syncQueueToNative]
+  );
+
+  const reorderQueue = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      const { queue, queueIndex } = stateRef.current;
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= queue.length ||
+        toIndex >= queue.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+      const currentId = queue[queueIndex]?.id ?? null;
+      const nextQueue = [...queue];
+      const [moved] = nextQueue.splice(fromIndex, 1);
+      nextQueue.splice(toIndex, 0, moved);
+      const nextIdx = currentId ? nextQueue.findIndex((t) => t.id === currentId) : queueIndex;
+      const finalIdx = nextIdx >= 0 ? nextIdx : queueIndex;
+      setState((prev) => ({ ...prev, queue: nextQueue, queueIndex: finalIdx }));
+      void syncQueueToNative(nextQueue, finalIdx);
+    },
+    [syncQueueToNative]
+  );
+
+  const removeFromQueue = useCallback(
+    (removeIndex: number) => {
+      const { queue, queueIndex } = stateRef.current;
+      if (removeIndex < 0 || removeIndex >= queue.length) return;
+      if (queue.length === 1) {
+        setState((prev) => ({ ...prev, queue: [], queueIndex: -1 }));
+        void syncQueueToNative([], -1);
+        return;
+      }
+      const nextQueue = queue.filter((_, idx) => idx !== removeIndex);
+      if (removeIndex === queueIndex) {
+        const nextIdx = Math.min(removeIndex, nextQueue.length - 1);
+        void startTrackAtIndex(nextQueue, nextIdx, false);
+        return;
+      }
+      const nextIdx = removeIndex < queueIndex ? Math.max(0, queueIndex - 1) : queueIndex;
+      setState((prev) => ({ ...prev, queue: nextQueue, queueIndex: nextIdx }));
+      void syncQueueToNative(nextQueue, nextIdx);
+    },
+    [startTrackAtIndex, syncQueueToNative]
+  );
+
+  const clearUpcomingQueue = useCallback(() => {
+    const { queue, queueIndex } = stateRef.current;
+    if (queueIndex < 0 || queueIndex >= queue.length - 1) return;
+    const nextQueue = queue.slice(0, queueIndex + 1);
+    setState((prev) => ({ ...prev, queue: nextQueue }));
+    void syncQueueToNative(nextQueue, queueIndex);
+  }, [syncQueueToNative]);
+
+  const jumpToQueueIndex = useCallback(
+    (index: number) => {
+      const { queue } = stateRef.current;
+      if (index < 0 || index >= queue.length) return;
+      void startTrackAtIndex(queue, index, stateRef.current.isPlaying && crossfadeSecondsRef.current > 0);
+    },
+    [startTrackAtIndex]
+  );
+
+  // Sleep Timer Controls (10/15/30/60 min countdown + fade out + end-of-song)
+  const setSleepTimer = useCallback(
+    (mode: SleepTimerState['mode'], durationMin: number | null = null, fadeOut = true) => {
+      if (mode === 'duration' && (!durationMin || durationMin <= 0)) return;
+      const endsAtMs = mode === 'duration' && durationMin ? Date.now() + durationMin * 60_000 : null;
+      const nextState: SleepTimerState = {
+        mode,
+        endsAtMs,
+        durationMin: mode === 'duration' ? durationMin : null,
+        fadeOut,
+      };
+      setSleepTimerState(nextState);
+      setSleepRemainingSec(mode === 'duration' && durationMin ? durationMin * 60 : 0);
+
+      if (sleepFadeGainRef.current && audioCtxRef.current) {
+        sleepFadeGainRef.current.gain.setTargetAtTime(1.0, audioCtxRef.current.currentTime, 0.05);
+      }
+      if (hasNativeAndroidPlayer()) {
+        try {
+          const durationMs = mode === 'duration' && durationMin ? durationMin * 60_000 : 0;
+          window.SkytunesAndroidBridge?.setSleepTimer?.(mode, durationMs, fadeOut);
+        } catch {
+          // ignore
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (sleepTimer.mode !== 'duration' || !sleepTimer.endsAtMs) {
+      if (sleepTimer.mode === 'off') setSleepRemainingSec(0);
+      return;
+    }
+
+    const tick = () => {
+      const ends = sleepTimer.endsAtMs;
+      if (!ends) return;
+      const remMs = ends - Date.now();
+      const remSec = Math.max(0, Math.ceil(remMs / 1000));
+      setSleepRemainingSec(remSec);
+
+      if (hasNativeAndroidPlayer()) {
+        // Android PlaybackService handles countdown + native player volume fade
+        return;
+      }
+
+      // 15-second gentle logarithmic fade out before sleep stop
+      if (sleepTimer.fadeOut && remMs > 0 && remMs <= 15_000 && stateRef.current.isPlaying) {
+        const factor = Math.max(0.04, remMs / 15_000);
+        if (sleepFadeGainRef.current && audioCtxRef.current) {
+          sleepFadeGainRef.current.gain.setTargetAtTime(factor, audioCtxRef.current.currentTime, 0.15);
+        } else {
+          const deck = getActiveDeck();
+          if (deck && !crossfadingRef.current) {
+            const master = stateRef.current.isMuted ? 0 : stateRef.current.volume;
+            deck.volume = master * factor;
+          }
+        }
+      }
+
+      if (remMs <= 0) {
+        const deck = getActiveDeck();
+        if (deck && !deck.paused) deck.pause();
+        const other = getInactiveDeck();
+        if (other && !other.paused) other.pause();
+        finishCrossfadeCleanup();
+        if (sleepFadeGainRef.current && audioCtxRef.current) {
+          sleepFadeGainRef.current.gain.setValueAtTime(1.0, audioCtxRef.current.currentTime);
+        } else if (deck) {
+          deck.volume = stateRef.current.isMuted ? 0 : stateRef.current.volume;
+        }
+        setState((prev) => ({ ...prev, isPlaying: false, isCrossfading: false }));
+        setSleepTimerState((prev) => ({ ...prev, mode: 'off', endsAtMs: null, durationMin: null }));
+        setSleepRemainingSec(0);
+      }
+    };
+
+    tick();
+    const id = window.setInterval(tick, 500);
+    return () => window.clearInterval(id);
+  }, [finishCrossfadeCleanup, sleepTimer.endsAtMs, sleepTimer.fadeOut, sleepTimer.mode]);
+
   return {
     ...state,
     analyserRef,
+    deckARef,
+    deckBRef,
+    activeDeckRef,
+    sleepTimer,
+    sleepRemainingSec,
+    setSleepTimer,
     playTrack,
     startSmartShuffle,
     togglePlayPause,
@@ -1502,5 +1905,12 @@ export function useSkytunesAudio({
     setShuffleMode: applyShuffleMode,
     cycleRepeat,
     pingAudioWatchdog,
+    playNextInQueue,
+    addToQueue,
+    reorderQueue,
+    removeFromQueue,
+    clearUpcomingQueue,
+    jumpToQueueIndex,
+    resolveTrackStreamUrl,
   };
 }

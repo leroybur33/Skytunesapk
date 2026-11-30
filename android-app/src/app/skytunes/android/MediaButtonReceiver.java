@@ -30,6 +30,10 @@ public class MediaButtonReceiver extends BroadcastReceiver {
             serviceAction = PlaybackService.ACTION_PREV;
         } else if (keyCode == KeyEvent.KEYCODE_MEDIA_STOP) {
             serviceAction = PlaybackService.ACTION_PAUSE;
+        } else if (keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD || keyCode == 272) {
+            serviceAction = PlaybackService.ACTION_FF_15S;
+        } else if (keyCode == KeyEvent.KEYCODE_MEDIA_REWIND || keyCode == 273) {
+            serviceAction = PlaybackService.ACTION_REW_15S;
         }
 
         if (serviceAction != null) {

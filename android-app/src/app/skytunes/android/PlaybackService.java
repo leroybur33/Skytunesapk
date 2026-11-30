@@ -63,10 +63,17 @@ public class PlaybackService extends MediaBrowserService {
     public static final String ACTION_TOGGLE_PLAY = "app.skytunes.android.ACTION_TOGGLE_PLAY";
     public static final String ACTION_NEXT = "app.skytunes.android.ACTION_NEXT";
     public static final String ACTION_PREV = "app.skytunes.android.ACTION_PREV";
+    public static final String ACTION_FF_15S = "app.skytunes.android.ACTION_FF_15S";
+    public static final String ACTION_REW_15S = "app.skytunes.android.ACTION_REW_15S";
     public static final String ACTION_STOP = "app.skytunes.android.ACTION_STOP";
     public static final String ACTION_PLAY_QUEUE_FILE = "app.skytunes.android.ACTION_PLAY_QUEUE_FILE";
+    public static final String ACTION_UPDATE_QUEUE_ONLY = "app.skytunes.android.ACTION_UPDATE_QUEUE_ONLY";
     public static final String ACTION_NATIVE_CONTROL = "app.skytunes.android.ACTION_NATIVE_CONTROL";
     public static final String ACTION_UPDATE_SETTINGS = "app.skytunes.android.ACTION_UPDATE_SETTINGS";
+    public static final String ACTION_SET_NORMALIZATION = "app.skytunes.android.ACTION_SET_NORMALIZATION";
+    public static final String ACTION_SET_SLEEP_TIMER = "app.skytunes.android.ACTION_SET_SLEEP_TIMER";
+    public static final String ACTION_UPDATE_FAVORITE = "app.skytunes.android.ACTION_UPDATE_FAVORITE";
+    public static final String ACTION_TOGGLE_FAVORITE = "app.skytunes.android.ACTION_TOGGLE_FAVORITE";
     public static final String ACTION_SYNC_WEB_STATE = "app.skytunes.android.ACTION_SYNC_WEB_STATE";
     public static final String ACTION_REQUEST_SYNC = "app.skytunes.android.ACTION_REQUEST_SYNC";
 
@@ -84,8 +91,15 @@ public class PlaybackService extends MediaBrowserService {
     public static final String EXTRA_REPEAT = "repeat";
     public static final String EXTRA_EQ_ENABLED = "eqEnabled";
     public static final String EXTRA_EQ_GAINS_JSON = "eqGainsJson";
+    public static final String EXTRA_NORMALIZATION_ENABLED = "normalizationEnabled";
+    public static final String EXTRA_SLEEP_MODE = "sleepMode";
+    public static final String EXTRA_SLEEP_DURATION_MS = "sleepDurationMs";
+    public static final String EXTRA_SLEEP_FADE_OUT = "sleepFadeOut";
+    public static final String EXTRA_IS_FAVORITE = "isFavorite";
 
     private static final String MEDIA_ROOT_ID = "skytunes_root";
+    private static final String MEDIA_CAT_QUEUE = "cat_queue";
+    private static final String MEDIA_CAT_ALL = "cat_all";
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "skytunes_playback_v2";
     private static final String AUDIO_STATE_FILE = "skytunes_native_audio_state.json";
@@ -134,7 +148,9 @@ public class PlaybackService extends MediaBrowserService {
     private MediaPlayer playerA;
     private MediaPlayer playerB;
     private Equalizer equalizer;
+    private Object loudnessEnhancer;
     private int equalizerSessionId = -1;
+    private int loudnessSessionId = -1;
     private char activeDeck = 'A';
     private boolean playerAPrepared = false;
     private boolean playerBPrepared = false;
@@ -144,7 +160,7 @@ public class PlaybackService extends MediaBrowserService {
     private boolean pendingNetworkRecovery = false;
     private long pendingSeekAfterPrepareMs = 0L;
 
-    // Crossfade & EQ settings
+    // Crossfade, EQ, Normalization & Sleep Timer settings
     private boolean isCrossfading = false;
     private long crossfadeStartedAtMs = 0L;
     private long crossfadeDurationMs = 0L;
@@ -154,10 +170,18 @@ public class PlaybackService extends MediaBrowserService {
     private String shuffleMode = "off"; // "off" | "shuffle" | "smart"
     private String repeatMode = "all"; // "off" | "all" | "one"
     private boolean eqEnabled = false;
+    private boolean normalizationEnabled = true;
     private final float[] eqGains = new float[10];
     private final Set<String> playedIdsInCycle = new HashSet<String>();
     private final List<String> recentTrackIds = new ArrayList<String>();
     private final List<Integer> shuffleHistoryIndices = new ArrayList<Integer>();
+
+    private String sleepMode = "off"; // "off" | "duration" | "end-of-song"
+    private long sleepEndsAtMs = 0L;
+    private int sleepDurationMin = 0;
+    private boolean sleepFadeOut = true;
+    private float sleepFadeFactor = 1.0f;
+    private boolean currentIsFavorite = false;
 
     // Live playback state
     private boolean nativeEngineActive = false;
@@ -385,11 +409,25 @@ public class PlaybackService extends MediaBrowserService {
         defaultArtwork = loadDefaultArtwork();
 
         initMediaSession();
-        registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
-        registerReceiver(connectivityReceiver, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
+        registerSystemReceiverCompat(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+        registerSystemReceiverCompat(connectivityReceiver, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
 
         restorePersistedAudioState();
         mainHandler.postDelayed(watchdogRunnable, 2500L);
+    }
+
+    private void registerSystemReceiverCompat(BroadcastReceiver receiver, IntentFilter filter) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                Method m = Context.class.getMethod(
+                        "registerReceiver", BroadcastReceiver.class, IntentFilter.class, int.class);
+                // 2 = RECEIVER_EXPORTED (needed for system broadcasts)
+                m.invoke(this, receiver, filter, 2);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        registerReceiver(receiver, filter);
     }
 
     private synchronized void ensureLocalServerRunning() {
@@ -414,15 +452,41 @@ public class PlaybackService extends MediaBrowserService {
     @Override
     public void onLoadChildren(String parentId, Result<List<MediaBrowser.MediaItem>> result) {
         List<MediaBrowser.MediaItem> items = new ArrayList<MediaBrowser.MediaItem>();
+        Bitmap art = currentArtwork != null ? currentArtwork : defaultArtwork;
         if (MEDIA_ROOT_ID.equals(parentId)) {
+            MediaDescription.Builder qFolder = new MediaDescription.Builder()
+                    .setMediaId(MEDIA_CAT_QUEUE)
+                    .setTitle("Up Next Queue")
+                    .setSubtitle(queue.isEmpty() ? "Open Skytunes to mount tracks" : (queue.size() + " tracks"));
+            if (art != null) qFolder.setIconBitmap(art);
+            items.add(new MediaBrowser.MediaItem(qFolder.build(), MediaBrowser.MediaItem.FLAG_BROWSABLE));
+
+            MediaDescription.Builder allFolder = new MediaDescription.Builder()
+                    .setMediaId(MEDIA_CAT_ALL)
+                    .setTitle("Library & Queue")
+                    .setSubtitle("Tap any track to stream");
+            if (art != null) allFolder.setIconBitmap(art);
+            items.add(new MediaBrowser.MediaItem(allFolder.build(), MediaBrowser.MediaItem.FLAG_BROWSABLE));
+
+            if (!queue.isEmpty() && queueIndex >= 0 && queueIndex < queue.size()) {
+                NativeTrackItem cur = queue.get(queueIndex);
+                MediaDescription.Builder nowItem = new MediaDescription.Builder()
+                        .setMediaId(cur.id != null ? cur.id : "skytunes_current")
+                        .setTitle("Now: " + cur.title)
+                        .setSubtitle(cur.artist);
+                if (art != null) nowItem.setIconBitmap(art);
+                items.add(new MediaBrowser.MediaItem(nowItem.build(), MediaBrowser.MediaItem.FLAG_PLAYABLE));
+            }
+        } else if (MEDIA_CAT_QUEUE.equals(parentId) || MEDIA_CAT_ALL.equals(parentId)) {
             if (!queue.isEmpty()) {
-                for (int i = 0; i < Math.min(queue.size(), 40); i++) {
+                int start = MEDIA_CAT_QUEUE.equals(parentId) && queueIndex >= 0 ? queueIndex : 0;
+                int limit = Math.min(queue.size(), start + 50);
+                for (int i = start; i < limit; i++) {
                     NativeTrackItem t = queue.get(i);
                     MediaDescription.Builder desc = new MediaDescription.Builder()
                             .setMediaId(t.id != null ? t.id : ("track_" + i))
                             .setTitle(t.title)
                             .setSubtitle(t.artist);
-                    Bitmap art = currentArtwork != null ? currentArtwork : defaultArtwork;
                     if (art != null) desc.setIconBitmap(art);
                     items.add(new MediaBrowser.MediaItem(desc.build(), MediaBrowser.MediaItem.FLAG_PLAYABLE));
                 }
@@ -431,7 +495,6 @@ public class PlaybackService extends MediaBrowserService {
                         .setMediaId("skytunes_current")
                         .setTitle(currentTitle)
                         .setSubtitle(currentArtist);
-                Bitmap art = currentArtwork != null ? currentArtwork : defaultArtwork;
                 if (art != null) desc.setIconBitmap(art);
                 items.add(new MediaBrowser.MediaItem(desc.build(), MediaBrowser.MediaItem.FLAG_PLAYABLE));
             }
@@ -501,6 +564,60 @@ public class PlaybackService extends MediaBrowserService {
             }
 
             @Override
+            public void onFastForward() {
+                handleTransportSeek(currentPositionMs + 15000L);
+            }
+
+            @Override
+            public void onRewind() {
+                handleTransportSeek(Math.max(0L, currentPositionMs - 15000L));
+            }
+
+            @Override
+            public void onPlayFromMediaId(String mediaId, Bundle extras) {
+                if (mediaId == null || queue.isEmpty()) {
+                    handleTransportPlay();
+                    return;
+                }
+                for (int i = 0; i < queue.size(); i++) {
+                    if (mediaId.equals(queue.get(i).id) || ("track_" + i).equals(mediaId)) {
+                        startNativeTrackAt(i, false, 0L);
+                        return;
+                    }
+                }
+                handleTransportPlay();
+            }
+
+            @Override
+            public void onPlayFromSearch(String query, Bundle extras) {
+                if (query == null || query.trim().isEmpty() || queue.isEmpty()) {
+                    handleTransportPlay();
+                    return;
+                }
+                String q = query.trim().toLowerCase(Locale.US);
+                for (int i = 0; i < queue.size(); i++) {
+                    NativeTrackItem item = queue.get(i);
+                    String title = item.title != null ? item.title.toLowerCase(Locale.US) : "";
+                    String artist = item.artist != null ? item.artist.toLowerCase(Locale.US) : "";
+                    String album = item.album != null ? item.album.toLowerCase(Locale.US) : "";
+                    if (title.contains(q) || artist.contains(q) || album.contains(q)) {
+                        startNativeTrackAt(i, false, 0L);
+                        return;
+                    }
+                }
+                handleTransportPlay();
+            }
+
+            @Override
+            public void onCustomAction(String action, Bundle extras) {
+                if ("ACTION_FAVORITE".equals(action)) {
+                    currentIsFavorite = !currentIsFavorite;
+                    dispatchToWeb("toggle_favorite", 0);
+                    updateMediaSessionPlaybackState();
+                }
+            }
+
+            @Override
             public void onStop() {
                 stopPlaybackAndDismissNotification();
             }
@@ -533,6 +650,33 @@ public class PlaybackService extends MediaBrowserService {
             } else if (ACTION_PREV.equals(act)) {
                 explicitlyStopped = false;
                 handleTransportPrev();
+            } else if (ACTION_FF_15S.equals(act)) {
+                handleTransportSeek(currentPositionMs + 15000L);
+            } else if (ACTION_REW_15S.equals(act)) {
+                handleTransportSeek(Math.max(0L, currentPositionMs - 15000L));
+            } else if (ACTION_TOGGLE_FAVORITE.equals(act)) {
+                currentIsFavorite = !currentIsFavorite;
+                dispatchToWeb("toggle_favorite", 0);
+                updateMediaSessionPlaybackState();
+            } else if (ACTION_UPDATE_FAVORITE.equals(act)) {
+                currentIsFavorite = intent.getBooleanExtra(EXTRA_IS_FAVORITE, false);
+                updateMediaSessionPlaybackState();
+            } else if (ACTION_SET_NORMALIZATION.equals(act)) {
+                normalizationEnabled = intent.getBooleanExtra(EXTRA_NORMALIZATION_ENABLED, true);
+                applyLoudnessToActiveSession();
+                persistAudioStateAsync();
+            } else if (ACTION_SET_SLEEP_TIMER.equals(act)) {
+                String mode = intent.getStringExtra(EXTRA_SLEEP_MODE);
+                long durMs = intent.getLongExtra(EXTRA_SLEEP_DURATION_MS, 0L);
+                boolean fade = intent.getBooleanExtra(EXTRA_SLEEP_FADE_OUT, true);
+                applySleepTimer(mode, durMs, fade);
+            } else if (ACTION_UPDATE_QUEUE_ONLY.equals(act)) {
+                String qFile = intent.getStringExtra(EXTRA_QUEUE_FILE);
+                int qIdx = intent.getIntExtra("queueIndex", queueIndex);
+                String qJson = readTextFile(qFile);
+                if (qJson != null && !qJson.isEmpty()) {
+                    applyQueueReorderInPlace(qJson, qIdx);
+                }
             } else if (ACTION_STOP.equals(act)) {
                 if (Build.VERSION.SDK_INT >= 26) {
                     startForegroundWithMedia(buildMediaNotification());
@@ -740,6 +884,7 @@ public class PlaybackService extends MediaBrowserService {
             }
         }
         notificationPosted = false;
+        SkytunesWidgetProvider.updateAllWidgets(this, currentTitle, currentArtist, false);
         try {
             stopForeground(true);
         } catch (Throwable ignored) {
@@ -1294,6 +1439,21 @@ public class PlaybackService extends MediaBrowserService {
         midStreamDropRetries = 0;
         streamRetryCount = 0;
 
+        if ("end-of-song".equals(sleepMode)) {
+            sleepMode = "off";
+            sleepEndsAtMs = 0L;
+            sleepDurationMin = 0;
+            sleepFadeFactor = 1.0f;
+            applyDeckVolumes();
+            currentIsPlaying = false;
+            currentIsBuffering = false;
+            releasePowerAndWifiLocks();
+            refreshNotificationAndSession();
+            emitNativeSnapshot();
+            persistAudioStateAsync();
+            return;
+        }
+
         if ("one".equals(repeatMode)) {
             MediaPlayer active = getPlayer(activeDeck);
             if (active != null && isDeckPrepared(activeDeck)) {
@@ -1647,7 +1807,84 @@ public class PlaybackService extends MediaBrowserService {
         } catch (Throwable ignored) {
         }
 
+        if ("duration".equals(sleepMode) && sleepEndsAtMs > 0L) {
+            long remMs = sleepEndsAtMs - System.currentTimeMillis();
+            if (sleepFadeOut && remMs > 0L && remMs <= 15000L) {
+                sleepFadeFactor = Math.max(0.0f, Math.min(1.0f, remMs / 15000.0f));
+                applyDeckVolumes();
+            } else if (!sleepFadeOut && sleepFadeFactor < 1.0f) {
+                sleepFadeFactor = 1.0f;
+                applyDeckVolumes();
+            }
+            if (remMs <= 0L) {
+                sleepMode = "off";
+                sleepEndsAtMs = 0L;
+                sleepDurationMin = 0;
+                sleepFadeFactor = 1.0f;
+                applyDeckVolumes();
+                handleNativeControl("pause", 0L);
+                return;
+            }
+        }
+
         emitNativeSnapshot();
+    }
+
+    private void applySleepTimer(String rawMode, long durationMs, boolean fadeOut) {
+        this.sleepFadeOut = fadeOut;
+        if ("duration".equals(rawMode) && durationMs > 0L) {
+            this.sleepMode = "duration";
+            this.sleepDurationMin = (int) Math.max(1L, Math.round(durationMs / 60000.0));
+            this.sleepEndsAtMs = System.currentTimeMillis() + durationMs;
+            this.sleepFadeFactor = 1.0f;
+        } else if ("end-of-song".equals(rawMode)) {
+            this.sleepMode = "end-of-song";
+            this.sleepDurationMin = 0;
+            this.sleepEndsAtMs = 0L;
+            this.sleepFadeFactor = 1.0f;
+        } else {
+            this.sleepMode = "off";
+            this.sleepDurationMin = 0;
+            this.sleepEndsAtMs = 0L;
+            this.sleepFadeFactor = 1.0f;
+        }
+        applyDeckVolumes();
+        emitNativeSnapshot();
+    }
+
+    private void applyQueueReorderInPlace(String queueJson, int nextQueueIdx) {
+        try {
+            JSONArray arr = new JSONArray(queueJson);
+            List<NativeTrackItem> parsed = new ArrayList<NativeTrackItem>();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String streamUrl = o.optString("streamUrl", "").trim();
+                if (streamUrl.isEmpty()) continue;
+                NativeTrackItem item = new NativeTrackItem();
+                item.id = o.optString("id", "track_" + i);
+                item.title = o.optString("title", "Untitled Track");
+                item.artist = o.optString("artist", "Skytunes");
+                item.album = o.optString("album", "Skytunes");
+                item.streamUrl = resolveLocalStreamUrl(streamUrl);
+                item.artworkUrl = o.optString("artworkUrl", "");
+                item.durationSec = o.optDouble("durationSec", 0.0);
+                parsed.add(item);
+            }
+            if (!parsed.isEmpty()) {
+                queue.clear();
+                queue.addAll(parsed);
+                if (nextQueueIdx >= 0 && nextQueueIdx < queue.size()) {
+                    queueIndex = nextQueueIdx;
+                }
+                notifyChildrenChanged(MEDIA_ROOT_ID);
+                notifyChildrenChanged(MEDIA_CAT_QUEUE);
+                notifyChildrenChanged(MEDIA_CAT_ALL);
+                emitNativeSnapshot();
+                persistAudioStateAsync();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void finishCrossfade() {
@@ -1673,7 +1910,7 @@ public class PlaybackService extends MediaBrowserService {
     }
 
     private float effectiveVolume() {
-        return isMuted ? 0.0f : (masterVolume * focusDuckFactor);
+        return isMuted ? 0.0f : (masterVolume * focusDuckFactor * sleepFadeFactor);
     }
 
     private void applyDeckVolumes() {
@@ -1693,15 +1930,49 @@ public class PlaybackService extends MediaBrowserService {
         try {
             int sid = mp.getAudioSessionId();
             if (sid <= 0) return;
-            if (equalizer != null && equalizerSessionId == sid) {
-                applyEqualizerToActiveSession();
-                return;
+            if (equalizer == null || equalizerSessionId != sid) {
+                releaseEqualizer();
+                equalizer = new Equalizer(0, sid);
+                equalizerSessionId = sid;
             }
-            releaseEqualizer();
-            equalizer = new Equalizer(0, sid);
-            equalizerSessionId = sid;
             applyEqualizerToActiveSession();
+            if (loudnessEnhancer == null || loudnessSessionId != sid) {
+                releaseLoudnessEnhancer();
+                try {
+                    Class<?> leClass = Class.forName("android.media.audiofx.LoudnessEnhancer");
+                    Constructor<?> ctor = leClass.getConstructor(int.class);
+                    loudnessEnhancer = ctor.newInstance(sid);
+                    loudnessSessionId = sid;
+                } catch (Throwable ignored) {
+                    loudnessEnhancer = null;
+                    loudnessSessionId = -1;
+                }
+            }
+            applyLoudnessToActiveSession();
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyLoudnessToActiveSession() {
+        if (loudnessEnhancer == null) return;
+        try {
+            Class<?> leClass = loudnessEnhancer.getClass();
+            Method setTarget = leClass.getMethod("setTargetGain", int.class);
+            Method setEnabled = leClass.getMethod("setEnabled", boolean.class);
+            setTarget.invoke(loudnessEnhancer, normalizationEnabled ? 450 : 0);
+            setEnabled.invoke(loudnessEnhancer, normalizationEnabled);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void releaseLoudnessEnhancer() {
+        if (loudnessEnhancer != null) {
+            try {
+                loudnessEnhancer.getClass().getMethod("release").invoke(loudnessEnhancer);
+            } catch (Throwable ignored) {
+            }
+            loudnessEnhancer = null;
+            loudnessSessionId = -1;
         }
     }
 
@@ -1747,6 +2018,7 @@ public class PlaybackService extends MediaBrowserService {
             equalizer = null;
             equalizerSessionId = -1;
         }
+        releaseLoudnessEnhancer();
     }
 
     private MediaPlayer getPlayer(char deck) {
@@ -1805,6 +2077,11 @@ public class PlaybackService extends MediaBrowserService {
             obj.put("shuffle", shuffleEnabled);
             obj.put("shuffleMode", shuffleMode);
             obj.put("repeat", repeatMode);
+            obj.put("normalizationEnabled", normalizationEnabled);
+            obj.put("sleepMode", sleepMode);
+            obj.put("sleepEndsAtMs", sleepEndsAtMs > 0L ? sleepEndsAtMs : JSONObject.NULL);
+            obj.put("sleepDurationMin", sleepDurationMin > 0 ? sleepDurationMin : JSONObject.NULL);
+            obj.put("sleepFadeOut", sleepFadeOut);
             obj.put("playbackError", playbackError.isEmpty() ? JSONObject.NULL : playbackError);
             String json = obj.toString();
 
@@ -1831,6 +2108,7 @@ public class PlaybackService extends MediaBrowserService {
         state.put("shuffleMode", shuffleMode);
         state.put("repeatMode", repeatMode);
         state.put("eqEnabled", eqEnabled);
+        state.put("normalizationEnabled", normalizationEnabled);
         state.put("masterVolume", masterVolume);
         state.put("isMuted", isMuted);
 
@@ -1909,6 +2187,7 @@ public class PlaybackService extends MediaBrowserService {
             }
             String rep = obj.optString("repeatMode", "all");
             boolean eqOn = obj.optBoolean("eqEnabled", false);
+            normalizationEnabled = obj.optBoolean("normalizationEnabled", true);
             masterVolume = (float) Math.max(0.0, Math.min(1.0, obj.optDouble("masterVolume", 0.85)));
             isMuted = obj.optBoolean("isMuted", false);
             JSONArray eqArr = obj.optJSONArray("eqGains");
@@ -2094,7 +2373,11 @@ public class PlaybackService extends MediaBrowserService {
                 | PlaybackState.ACTION_PLAY_PAUSE
                 | PlaybackState.ACTION_SKIP_TO_PREVIOUS
                 | PlaybackState.ACTION_SKIP_TO_NEXT
+                | PlaybackState.ACTION_FAST_FORWARD
+                | PlaybackState.ACTION_REWIND
                 | PlaybackState.ACTION_SEEK_TO
+                | PlaybackState.ACTION_PLAY_FROM_MEDIA_ID
+                | PlaybackState.ACTION_PLAY_FROM_SEARCH
                 | PlaybackState.ACTION_STOP;
 
         int pbState = currentIsBuffering
@@ -2104,6 +2387,13 @@ public class PlaybackService extends MediaBrowserService {
         PlaybackState.Builder stateBuilder = new PlaybackState.Builder()
                 .setActions(actions)
                 .setState(pbState, currentPositionMs, currentIsPlaying ? 1.0f : 0.0f);
+
+        stateBuilder.addCustomAction(new PlaybackState.CustomAction.Builder(
+                "ACTION_FAVORITE",
+                currentIsFavorite ? "Liked" : "Like",
+                currentIsFavorite ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off
+        ).build());
+
         mediaSession.setPlaybackState(stateBuilder.build());
     }
 
@@ -2125,6 +2415,8 @@ public class PlaybackService extends MediaBrowserService {
             updateMediaSessionPlaybackState();
             mediaSession.setActive(true);
         }
+
+        SkytunesWidgetProvider.updateAllWidgets(this, currentTitle, currentArtist, currentIsPlaying);
 
         Notification notification = buildMediaNotification();
         boolean shouldForeground = currentIsPlaying || currentIsBuffering;

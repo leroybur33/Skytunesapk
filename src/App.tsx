@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   DownloadCloud,
   Library,
   ListMusic,
@@ -8,6 +9,14 @@ import {
   Settings,
   WifiOff,
 } from 'lucide-react';
+import { ActivityView } from './components/ActivityView';
+import {
+  CarModeOverlay,
+  CastModal,
+  LyricsModal,
+  QueueModal,
+  SleepTimerModal,
+} from './components/DeckModals';
 import { ExtractorView } from './components/ExtractorView';
 import { LibraryView } from './components/LibraryView';
 import { PlaylistsView } from './components/PlaylistsView';
@@ -26,7 +35,10 @@ import type {
   AppTab,
   DriveFolderSource,
   EqPreset,
+  LibrarySortMode,
+  ListeningStats,
   Playlist,
+  PlayHistoryEntry,
   SkytunesSettings,
   Track,
 } from './types/skytunes';
@@ -42,6 +54,10 @@ import {
   guessAudioMimeType,
   isAudioFileName,
 } from './utils/driveParser';
+import {
+  createEmptyStats,
+  pushRecentSearchQuery,
+} from './utils/libraryInsights';
 import {
   loadJsonStorage,
   saveJsonStorage,
@@ -59,6 +75,9 @@ const STORAGE_KEYS = {
   playlists: 'skytunes.playlists.v1',
   settings: 'skytunes.settings.v1',
   viewState: 'skytunes.viewState.v1',
+  favorites: 'skytunes.favorites.v1',
+  history: 'skytunes.history.v1',
+  stats: 'skytunes.stats.v1',
 };
 
 export default function App() {
@@ -90,6 +109,22 @@ export default function App() {
   const [tracks, setTracks] = useState<Track[]>(initialLibrary.tracks);
   const [playlists, setPlaylists] = useState<Playlist[]>(initialLibrary.playlists);
   const [viewState, setViewState] = useState<SavedViewState>(initialLibrary.viewState);
+  const [favoriteTrackIds, setFavoriteTrackIds] = useState<string[]>(() =>
+    loadJsonStorage<string[]>(STORAGE_KEYS.favorites, [])
+  );
+  const [history, setHistory] = useState<PlayHistoryEntry[]>(() =>
+    loadJsonStorage<PlayHistoryEntry[]>(STORAGE_KEYS.history, [])
+  );
+  const [stats, setStats] = useState<ListeningStats>(() => ({
+    ...createEmptyStats(),
+    ...loadJsonStorage<Partial<ListeningStats>>(STORAGE_KEYS.stats, {}),
+  }));
+
+  const [queueModalOpen, setQueueModalOpen] = useState(false);
+  const [lyricsModalOpen, setLyricsModalOpen] = useState(false);
+  const [sleepModalOpen, setSleepModalOpen] = useState(false);
+  const [castModalOpen, setCastModalOpen] = useState(false);
+  const [carModeOpen, setCarModeOpen] = useState(false);
 
   const activeTab = viewState.activeTab;
 
@@ -109,18 +144,75 @@ export default function App() {
     return { restoredTrack, restoredQueue };
   }, [initialLibrary]);
 
+  const handleToggleFavorite = useCallback((trackId: string) => {
+    setFavoriteTrackIds((prev) =>
+      prev.includes(trackId) ? prev.filter((id) => id !== trackId) : [trackId, ...prev]
+    );
+  }, []);
+
+  const handleTrackStarted = useCallback((track: Track) => {
+    const nowIso = new Date().toISOString();
+    const entry: PlayHistoryEntry = {
+      id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      trackId: track.id,
+      title: track.title,
+      artist: track.artist,
+      album: track.album || '',
+      folderName: track.folderName || '',
+      artworkUrl: track.artworkUrl || '',
+      playedAt: nowIso,
+    };
+    setHistory((prev) => [entry, ...prev].slice(0, 120));
+    setStats((prev) => ({
+      ...prev,
+      trackPlayCounts: {
+        ...prev.trackPlayCounts,
+        [track.id]: (prev.trackPlayCounts[track.id] || 0) + 1,
+      },
+    }));
+  }, []);
+
+  const handleListeningTick = useCallback((track: Track, deltaSec: number) => {
+    if (!Number.isFinite(deltaSec) || deltaSec <= 0) return;
+    const dayKey = new Date().toISOString().slice(0, 10);
+    setStats((prev) => ({
+      ...prev,
+      totalListeningSec: prev.totalListeningSec + deltaSec,
+      trackListeningSec: {
+        ...prev.trackListeningSec,
+        [track.id]: (prev.trackListeningSec[track.id] || 0) + deltaSec,
+      },
+      artistListeningSec: {
+        ...prev.artistListeningSec,
+        [track.artist || 'Unknown Artist']:
+          (prev.artistListeningSec[track.artist || 'Unknown Artist'] || 0) + deltaSec,
+      },
+      dailyListeningSec: {
+        ...prev.dailyListeningSec,
+        [dayKey]: (prev.dailyListeningSec[dayKey] || 0) + deltaSec,
+      },
+    }));
+  }, []);
+
   const audio = useSkytunesAudio({
     eqEnabled: settings.eqEnabled,
     eqGains: settings.eqGains,
     crossfadeSeconds: settings.crossfadeSeconds,
     lowPowerBackground: settings.lowPowerBackground,
+    volumeNormalization: settings.volumeNormalization,
     allTracks: tracks,
     initialTrack: initialTrackAndQueue.restoredTrack,
     initialQueue: initialTrackAndQueue.restoredQueue,
+    initialPositionSec: initialLibrary.viewState.lastPositionSec,
+    onTrackStarted: handleTrackStarted,
+    onListeningTick: handleListeningTick,
+    onFavoriteToggle: (t) => handleToggleFavorite(t.id),
   });
 
   const viewStateRef = useRef(viewState);
   viewStateRef.current = viewState;
+  const currentTimeRef = useRef(audio.currentTime);
+  currentTimeRef.current = audio.currentTime;
 
   // Main layout heartbeat / watchdog: periodically pings the audio element and
   // re-initiates playback if the stream becomes silent or background-throttled.
@@ -176,6 +268,27 @@ export default function App() {
     saveJsonStorage(STORAGE_KEYS.viewState, viewState);
   }, [viewState]);
 
+  useEffect(() => {
+    saveJsonStorage(STORAGE_KEYS.favorites, favoriteTrackIds);
+  }, [favoriteTrackIds]);
+
+  useEffect(() => {
+    saveJsonStorage(STORAGE_KEYS.history, history);
+  }, [history]);
+
+  useEffect(() => {
+    saveJsonStorage(STORAGE_KEYS.stats, stats);
+  }, [stats]);
+
+  const isCurrentFavorite = Boolean(
+    audio.currentTrack && favoriteTrackIds.includes(audio.currentTrack.id)
+  );
+
+  // Sync favorite status to native Android MediaSession & Widget
+  useEffect(() => {
+    window.SkytunesAndroidBridge?.updateWidgetFavorites?.(isCurrentFavorite);
+  }, [isCurrentFavorite, audio.currentTrack?.id]);
+
   // Keep last played track & queue synced to viewState so returning after Android activity kill restores deck
   useEffect(() => {
     const trackId = audio.currentTrack?.id || null;
@@ -193,6 +306,42 @@ export default function App() {
       };
     });
   }, [audio.currentTrack?.id, audio.queue]);
+
+  // Persist Resume Where You Left Off timestamp (throttled + on pause/hide)
+  const lastSavedPosTimeRef = useRef<number>(0);
+  useEffect(() => {
+    const now = Date.now();
+    const rounded = Math.max(0, Math.floor(audio.currentTime || 0));
+    const shouldSave =
+      !audio.isPlaying || now - lastSavedPosTimeRef.current >= 2500;
+    if (!shouldSave) return;
+    lastSavedPosTimeRef.current = now;
+    setViewState((prev) =>
+      Math.abs(prev.lastPositionSec - rounded) < 1
+        ? prev
+        : { ...prev, lastPositionSec: rounded }
+    );
+  }, [audio.currentTime, audio.isPlaying]);
+
+  useEffect(() => {
+    const flushPosition = () => {
+      const rounded = Math.max(0, Math.floor(currentTimeRef.current || 0));
+      const next: SavedViewState = {
+        ...viewStateRef.current,
+        lastPositionSec: rounded,
+      };
+      saveJsonStorage(STORAGE_KEYS.viewState, next);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushPosition();
+    };
+    window.addEventListener('pagehide', flushPosition);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', flushPosition);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
 
   // Restore saved scroll spot on initial mount (returning from other apps or relaunching)
   const didInitialScrollRestoreRef = useRef(false);
@@ -312,6 +461,27 @@ export default function App() {
     }));
   }, []);
 
+  const handleCommitSearch = useCallback((query: string) => {
+    setViewState((prev) => ({
+      ...prev,
+      recentSearches: pushRecentSearchQuery(prev.recentSearches, query),
+    }));
+  }, []);
+
+  const handleClearRecentSearches = useCallback(() => {
+    setViewState((prev) => ({
+      ...prev,
+      recentSearches: [],
+    }));
+  }, []);
+
+  const handleChangeSortMode = useCallback((mode: LibrarySortMode) => {
+    setViewState((prev) => ({
+      ...prev,
+      librarySortMode: mode,
+    }));
+  }, []);
+
   const handleSelectPlaylistId = useCallback((playlistId: string) => {
     setViewState((prev) => ({
       ...prev,
@@ -424,10 +594,12 @@ export default function App() {
           return false;
         }
 
+        const stamp = new Date().toISOString();
         const fetchedTracks: Track[] = (data.tracks || []).map(
           (t: Omit<Track, 'artworkUrl'>, idx: number) => ({
             ...t,
             artworkUrl: pickArtworkByIndex(idx),
+            addedAt: t.addedAt || stamp,
           })
         );
 
@@ -445,8 +617,8 @@ export default function App() {
           id: data.folderId,
           name: data.folderName,
           url: resolvedFolderUrl,
-          addedAt: new Date().toISOString(),
-          lastSyncedAt: new Date().toISOString(),
+          addedAt: stamp,
+          lastSyncedAt: stamp,
           trackCount: fetchedTracks.length,
         };
 
@@ -487,10 +659,15 @@ export default function App() {
         setFolderError(data.error || 'Failed to refresh folder.');
         return;
       }
+      const existingAddedMap = new Map(
+        tracks.filter((t) => t.folderId === folderId && t.addedAt).map((t) => [t.id, t.addedAt!])
+      );
+      const nowStamp = new Date().toISOString();
       const fetchedTracks: Track[] = (data.tracks || []).map(
         (t: Omit<Track, 'artworkUrl'>, idx: number) => ({
           ...t,
           artworkUrl: pickArtworkByIndex(idx),
+          addedAt: existingAddedMap.get(t.id) || t.addedAt || nowStamp,
         })
       );
       setTracks((prev) => [
@@ -503,7 +680,7 @@ export default function App() {
             ? {
                 ...f,
                 trackCount: fetchedTracks.length,
-                lastSyncedAt: new Date().toISOString(),
+                lastSyncedAt: nowStamp,
               }
             : f
         )
@@ -513,11 +690,28 @@ export default function App() {
     } finally {
       setRefreshingFolderId(null);
     }
-  }, [folders]);
+  }, [folders, tracks]);
 
   const handleRemoveFolder = useCallback((folderId: string) => {
     setFolders((prev) => prev.filter((f) => f.id !== folderId));
     setTracks((prev) => prev.filter((t) => t.folderId !== folderId));
+  }, []);
+
+  const handleRemoveTrackIds = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    const removeSet = new Set(ids);
+    setTracks((prev) => prev.filter((t) => !removeSet.has(t.id)));
+    setFavoriteTrackIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    setPlaylists((prev) =>
+      prev.map((pl) => ({
+        ...pl,
+        trackIds: pl.trackIds.filter((id) => !removeSet.has(id)),
+      }))
+    );
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    setHistory([]);
   }, []);
 
   const handleOpenGooglePicker = useCallback(async () => {
@@ -550,6 +744,7 @@ export default function App() {
         return `${(num / (1024 * 1024)).toFixed(1)} MB`;
       };
 
+      const nowIso = new Date().toISOString();
       for (const folderItem of pickedFolders) {
         const files = await listAudioFilesInDriveFolder(token, folderItem.id);
         const mapped: Track[] = files.map((file, idx) => {
@@ -570,6 +765,7 @@ export default function App() {
             artworkUrl: pickArtworkByIndex(idx),
             sourceType: 'drive-picker',
             driveFileId: file.id,
+            addedAt: nowIso,
           };
         });
         if (mapped.length > 0) {
@@ -578,8 +774,8 @@ export default function App() {
             id: folderItem.id,
             name: folderItem.name,
             url: `https://drive.google.com/drive/folders/${folderItem.id}`,
-            addedAt: new Date().toISOString(),
-            lastSyncedAt: new Date().toISOString(),
+            addedAt: nowIso,
+            lastSyncedAt: nowIso,
             trackCount: mapped.length,
           });
         }
@@ -605,6 +801,7 @@ export default function App() {
             artworkUrl: pickArtworkByIndex(idx),
             sourceType: 'drive-picker',
             driveFileId: file.id,
+            addedAt: nowIso,
           };
         });
         newTracks.push(...mappedFiles);
@@ -612,8 +809,8 @@ export default function App() {
           id: selectionFolderId,
           name: 'Google Drive Picker',
           url: 'https://drive.google.com',
-          addedAt: new Date().toISOString(),
-          lastSyncedAt: new Date().toISOString(),
+          addedAt: nowIso,
+          lastSyncedAt: nowIso,
           trackCount: mappedFiles.length,
         });
       }
@@ -800,6 +997,76 @@ export default function App() {
     []
   );
 
+  const historyDatesByTrack = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const h of history) {
+      if (!map[h.trackId]) map[h.trackId] = [];
+      map[h.trackId].push(h.playedAt);
+    }
+    return map;
+  }, [history]);
+
+  const handleVoiceCommand = useCallback(
+    (transcript: string): string => {
+      const clean = transcript.trim().toLowerCase();
+      if (!clean) return 'No command heard.';
+
+      if (clean.startsWith('play ')) {
+        const query = clean.replace(/^play\s+/, '').trim();
+        if (query === 'music' || query === 'anything' || query === 'all') {
+          if (tracks.length > 0) {
+            audio.startSmartShuffle(tracks);
+            return 'Started Smart Shuffle across your library.';
+          }
+          return 'No tracks in library yet.';
+        }
+        const match = tracks.find(
+          (t) =>
+            t.title.toLowerCase().includes(query) ||
+            t.artist.toLowerCase().includes(query)
+        );
+        if (match) {
+          audio.playTrack(match, tracks);
+          return `Playing "${match.title}" by ${match.artist}.`;
+        }
+        return `Could not find "${query}" in your library.`;
+      }
+
+      if (clean.includes('next') || clean.includes('skip')) {
+        void audio.nextTrack();
+        return 'Skipped to next track.';
+      }
+      if (clean.includes('prev') || clean.includes('back')) {
+        void audio.prevTrack();
+        return 'Went back to previous track.';
+      }
+      if (clean.includes('pause') || clean.includes('stop')) {
+        if (audio.isPlaying) void audio.togglePlayPause();
+        return 'Playback paused.';
+      }
+      if (clean === 'play' || clean.includes('resume')) {
+        if (!audio.isPlaying) {
+          if (audio.currentTrack) void audio.togglePlayPause();
+          else if (tracks.length > 0) audio.playTrack(tracks[0], tracks);
+        }
+        return 'Resumed playback.';
+      }
+      if (clean.includes('shuffle')) {
+        audio.toggleShuffle();
+        return 'Toggled shuffle mode.';
+      }
+      if (clean.includes('like') || clean.includes('favorite') || clean.includes('heart')) {
+        if (audio.currentTrack) {
+          handleToggleFavorite(audio.currentTrack.id);
+          return `Updated favorite status for "${audio.currentTrack.title}".`;
+        }
+        return 'No active track to favorite.';
+      }
+      return `Heard "${transcript}" — try "Play [song]", "Next", "Pause", "Shuffle", or "Like".`;
+    },
+    [audio, handleToggleFavorite, tracks]
+  );
+
   const handleHeaderAction = () => {
     if (audio.currentTrack) {
       void audio.togglePlayPause();
@@ -814,6 +1081,7 @@ export default function App() {
     { id: 'library', label: 'Library', icon: Library },
     { id: 'playlists', label: 'Playlists', icon: ListMusic },
     { id: 'extractor', label: 'Import', icon: DownloadCloud },
+    { id: 'activity', label: 'Activity', icon: Activity },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
@@ -928,6 +1196,10 @@ export default function App() {
           pulseSpeed={settings.pulseSpeed}
           lowPowerBackground={settings.lowPowerBackground}
           canPlayInitial={tracks.length > 0}
+          isFavorite={isCurrentFavorite}
+          queueCount={audio.queue.length}
+          sleepTimer={audio.sleepTimer}
+          sleepRemainingSec={audio.sleepRemainingSec}
           analyserRef={audio.analyserRef}
           onTogglePlay={handleHeaderAction}
           onNext={audio.nextTrack}
@@ -937,6 +1209,14 @@ export default function App() {
           onToggleMute={audio.toggleMute}
           onToggleShuffle={audio.toggleShuffle}
           onCycleRepeat={audio.cycleRepeat}
+          onToggleFavorite={() => {
+            if (audio.currentTrack) handleToggleFavorite(audio.currentTrack.id);
+          }}
+          onOpenQueue={() => setQueueModalOpen(true)}
+          onOpenLyrics={() => setLyricsModalOpen(true)}
+          onOpenSleepTimer={() => setSleepModalOpen(true)}
+          onOpenCast={() => setCastModalOpen(true)}
+          onOpenCarMode={() => setCarModeOpen(true)}
         />
 
         {activeTab === 'library' && (
@@ -944,6 +1224,10 @@ export default function App() {
             folders={folders}
             tracks={tracks}
             playlists={playlists}
+            favoriteTrackIds={favoriteTrackIds}
+            playCounts={stats.trackPlayCounts}
+            recentSearches={viewState.recentSearches}
+            sortMode={viewState.librarySortMode}
             currentTrackId={audio.currentTrack?.id || null}
             isPlaying={audio.isPlaying}
             refreshingFolderId={refreshingFolderId}
@@ -952,12 +1236,19 @@ export default function App() {
             searchQuery={viewState.librarySearchQuery}
             onChangeFolderId={handleChangeLibraryFolder}
             onChangeSearchQuery={handleChangeLibrarySearch}
+            onCommitSearch={handleCommitSearch}
+            onClearRecentSearches={handleClearRecentSearches}
+            onChangeSortMode={handleChangeSortMode}
             onGoToImport={() => switchTab('extractor')}
+            onOpenDuplicates={() => switchTab('activity')}
             onRefreshFolder={handleRefreshFolder}
             onRemoveFolder={handleRemoveFolder}
             onPlayTrack={audio.playTrack}
             onSmartShuffle={audio.startSmartShuffle}
             onTogglePlay={() => void audio.togglePlayPause()}
+            onToggleFavorite={handleToggleFavorite}
+            onPlayNext={audio.playNextInQueue}
+            onAddToQueue={audio.addToQueue}
             onAddTrackToPlaylist={handleAddTrackToPlaylist}
             onAddTracksToPlaylist={handleAddTracksToPlaylist}
             onCreatePlaylistWithTracks={handleCreatePlaylistWithTracks}
@@ -970,10 +1261,14 @@ export default function App() {
             playlists={playlists}
             folders={folders}
             tracks={tracks}
+            favoriteTrackIds={favoriteTrackIds}
+            playCounts={stats.trackPlayCounts}
+            historyDatesByTrack={historyDatesByTrack}
             currentTrackId={audio.currentTrack?.id || null}
             selectedPlaylistId={viewState.selectedPlaylistId}
             onSelectPlaylistId={handleSelectPlaylistId}
             onCreatePlaylist={handleCreatePlaylist}
+            onCreatePlaylistWithTracks={handleCreatePlaylistWithTracks}
             onRenamePlaylist={handleRenamePlaylist}
             onDeletePlaylist={handleDeletePlaylist}
             onAddTrackToPlaylist={handleAddTrackToPlaylist}
@@ -998,6 +1293,18 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'activity' && (
+          <ActivityView
+            tracks={tracks}
+            favoriteTrackIds={favoriteTrackIds}
+            history={history}
+            stats={stats}
+            onPlayTrack={audio.playTrack}
+            onClearHistory={handleClearHistory}
+            onRemoveTrackIds={handleRemoveTrackIds}
+          />
+        )}
+
         {activeTab === 'settings' && (
           <SettingsView
             settings={settings}
@@ -1010,12 +1317,73 @@ export default function App() {
         )}
       </main>
 
+      <QueueModal
+        open={queueModalOpen}
+        onClose={() => setQueueModalOpen(false)}
+        queue={audio.queue}
+        queueIndex={audio.queueIndex}
+        onJumpToIndex={audio.jumpToQueueIndex}
+        onReorderQueue={audio.reorderQueue}
+        onRemoveFromQueue={audio.removeFromQueue}
+        onClearUpcoming={audio.clearUpcomingQueue}
+        onSaveQueueAsPlaylist={(name) => {
+          const ids = audio.queue.map((t) => t.id);
+          const id = handleCreatePlaylistWithTracks(name, 'Saved from Up Next queue', ids);
+          handleSelectPlaylistId(id);
+        }}
+      />
+
+      <LyricsModal
+        open={lyricsModalOpen}
+        onClose={() => setLyricsModalOpen(false)}
+        track={audio.currentTrack}
+        currentTime={audio.currentTime}
+        onSeek={audio.seekTo}
+      />
+
+      <SleepTimerModal
+        open={sleepModalOpen}
+        onClose={() => setSleepModalOpen(false)}
+        sleepTimer={audio.sleepTimer}
+        sleepRemainingSec={audio.sleepRemainingSec}
+        onSetSleepTimer={audio.setSleepTimer}
+      />
+
+      <CastModal
+        open={castModalOpen}
+        onClose={() => setCastModalOpen(false)}
+        currentTrack={audio.currentTrack}
+        activeDeckRef={audio.activeDeckRef.current === 'B' ? audio.deckBRef : audio.deckARef}
+        resolveTrackStreamUrl={audio.resolveTrackStreamUrl}
+      />
+
+      <CarModeOverlay
+        open={carModeOpen}
+        onClose={() => setCarModeOpen(false)}
+        currentTrack={audio.currentTrack}
+        isPlaying={audio.isPlaying}
+        isFavorite={isCurrentFavorite}
+        shuffleMode={audio.shuffleMode}
+        repeat={audio.repeat}
+        currentTime={audio.currentTime}
+        duration={audio.duration}
+        onTogglePlay={handleHeaderAction}
+        onNext={audio.nextTrack}
+        onPrev={audio.prevTrack}
+        onToggleFavorite={() => {
+          if (audio.currentTrack) handleToggleFavorite(audio.currentTrack.id);
+        }}
+        onToggleShuffle={audio.toggleShuffle}
+        onCycleRepeat={audio.cycleRepeat}
+        onVoiceCommand={handleVoiceCommand}
+      />
+
       {/* Mobile Fixed Bottom Thumb Navigation Bar (52px, <=15% total mobile sticky height with 56px mini player) */}
       <nav
         aria-label="Mobile navigation"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/80 bg-white/95 backdrop-blur-md pb-safe md:hidden dark:border-slate-800/80 dark:bg-[#070A10]/95"
       >
-        <div className="grid h-[52px] grid-cols-4 items-center">
+        <div className="grid h-[52px] grid-cols-5 items-center">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -1024,7 +1392,7 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => switchTab(item.id)}
-                className={`flex h-full min-w-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                className={`flex h-full min-w-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
                   active
                     ? 'neon-text'
                     : 'text-slate-500 dark:text-slate-400'

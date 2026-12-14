@@ -1,8 +1,18 @@
 package app.skytunes.android;
 
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.DocumentsContract;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -11,9 +21,12 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -25,6 +38,9 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -36,6 +52,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -70,6 +87,17 @@ public class SkytunesLocalServer {
             "\"([a-zA-Z0-9_-]{15,64})\"\\s*,\\s*(?:null|\\[[^\\]]*\\])\\s*,\\s*\"([^\"]{1,180})\"\\s*,\\s*\"(audio/(?:mpeg|mp3|mp4|x-m4a|wav|x-wav|flac|ogg|aac|opus|webm))\"",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern TITLE_RE = Pattern.compile("<title>([^<]+)</title>", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TITLE_NOISE_BRACKETS_RE = Pattern.compile(
+            "\\s*[\\[(][^\\]\\)]*(?:official|audio|video|lyric|lyrics|visualizer|hd|hq|4k|explicit|clean|remaster(?:ed)?|live|version|edit|mix|kbps|mp3|m4a|flac|public\\s+drive|drive\\s+folder|y2mate|ytmate)[^\\]\\)]*[\\])]",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DRIVE_BOILERPLATE_RE = Pattern.compile(
+            "\\b(?:public\\s+drive\\s+(?:folder|archive)|google\\s+drive\\s*(?:picker|folder|archive)?|drive\\s+(?:stream|archive)|y2mate\\.com|ytmate)\\b",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern LEADING_TRACK_NUM_RE = Pattern.compile("^\\d{1,2}\\s*[.)_-]+\\s+(?=\\S)");
+    private static final Pattern TRAILING_FEAT_RE = Pattern.compile("\\s*(?:ft\\.?|feat\\.?|featuring)\\s+[^-|(\\[]+$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GENERIC_FOLDER_RE = Pattern.compile(
+            "(?:folder|drive|downloads|archive|library|playlist|relay|music|songs|audio)",
+            Pattern.CASE_INSENSITIVE);
 
     private static final class TicketEntry {
         final String token;
@@ -110,10 +138,18 @@ public class SkytunesLocalServer {
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, TicketEntry> streamTickets = new ConcurrentHashMap<String, TicketEntry>();
     private final ConcurrentHashMap<String, UpstreamCacheEntry> driveUpstreamCache = new ConcurrentHashMap<String, UpstreamCacheEntry>();
+    private final ConcurrentHashMap<String, Boolean> cachingInFlight = new ConcurrentHashMap<String, Boolean>();
+    private final Object diskCacheLock = new Object();
+    private volatile boolean streamCacheEnabled = true;
+    private volatile long streamCacheLimitBytes = 500L * 1024L * 1024L;
+    private final List<String> driveApiKeys = parseApiKeys(AppConfig.DRIVE_API_KEYS);
+    private final ConcurrentHashMap<String, Long> apiKeyCooldowns = new ConcurrentHashMap<String, Long>();
+    private final AtomicInteger apiKeyCursor = new AtomicInteger(0);
     private ServerSocket serverSocket;
     private volatile boolean running = false;
 
     public static final int DEFAULT_PORT = 28741;
+    private static final long MAX_DISK_CACHE_BYTES = 500L * 1024L * 1024L;
 
     public SkytunesLocalServer(AssetManager assets, String remoteApiBase) {
         this(null, assets, remoteApiBase);
@@ -124,6 +160,7 @@ public class SkytunesLocalServer {
         this.assets = assets;
         this.remoteApiBase = remoteApiBase == null ? "" : remoteApiBase.replaceAll("/+$", "");
         this.ytDlpEngine = new SkytunesYtDlpEngine(context);
+        loadDiskCacheConfigFromFile();
     }
 
     public synchronized void start() throws IOException {
@@ -265,7 +302,21 @@ public class SkytunesLocalServer {
                 serveLyricsProxy(out, query, isHead);
             } else if ("/api/cast/network-info".equals(path)) {
                 serveCastNetworkInfo(out, isHead);
-            } else if (path.startsWith("/api/converter/") || path.startsWith("/api/ytdlp/")) {
+            } else if ("/api/local-folder/scan".equals(path)) {
+                serveLocalFolderScan(out, query, isHead);
+            } else if ("/api/local-folder/stream".equals(path)) {
+                serveLocalFolderStream(out, query, headers.get("range"), isHead);
+            } else if ("/api/native-cache/stats".equals(path)) {
+                sendJson(out, 200, getDiskStreamCacheStatsJson(), isHead);
+            } else if ("/api/native-cache/config".equals(path) && "POST".equals(method)) {
+                serveNativeCacheConfig(out, body);
+            } else if ("/api/native-cache/clear".equals(path) && "POST".equals(method)) {
+                clearDiskStreamCache();
+                sendJson(out, 200, "{\"ok\":true,\"totalBytes\":0,\"trackCount\":0,\"cachedTrackIds\":[]}", false);
+            } else if ("/api/native-downloads/save".equals(path) && "POST".equals(method)) {
+                socket.setSoTimeout(120000);
+                serveNativeDownloadSave(out, body);
+            } else if (path.startsWith("/api/converter/") || path.endsWith("/ytdlp") || path.startsWith("/api/ytdlp/")) {
                 if (path.endsWith("/events")) {
                     socket.setSoTimeout(0);
                 }
@@ -357,7 +408,9 @@ public class SkytunesLocalServer {
                 if (code == 200 && ct != null && ct.toLowerCase(Locale.US).contains("application/json") && txt.trim().startsWith("{")) {
                     JSONObject obj = new JSONObject(txt);
                     obj.put("directReachable", true);
-                    obj.put("browserUrl", base + "/api/mobile/skytunes.apk?t=" + System.currentTimeMillis());
+                    if (!obj.has("browserUrl") || obj.optString("browserUrl", "").isEmpty()) {
+                        obj.put("browserUrl", base + "/api/mobile/install?t=" + System.currentTimeMillis());
+                    }
                     sendJson(out, 200, obj.toString(), false);
                     return;
                 }
@@ -366,17 +419,33 @@ public class SkytunesLocalServer {
         }
 
         try {
+            String localVerName = "1.6.6";
+            int localVerCode = 33;
+            if (appContext != null) {
+                try {
+                    PackageInfo pi = appContext.getPackageManager().getPackageInfo(appContext.getPackageName(), 0);
+                    if (pi != null) {
+                        if (pi.versionName != null && !pi.versionName.trim().isEmpty()) {
+                            localVerName = pi.versionName.trim();
+                        }
+                        if (pi.versionCode > 0) {
+                            localVerCode = pi.versionCode;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             String fallbackBase = candidates.isEmpty() ? AppConfig.REMOTE_API_BASE : candidates.get(0);
             JSONObject obj = new JSONObject();
             obj.put("available", true);
-            obj.put("versionName", "1.5.0");
-            obj.put("versionCode", 17);
-            obj.put("fileName", "Skytunes-v1.5.0.apk");
+            obj.put("versionName", localVerName);
+            obj.put("versionCode", localVerCode);
+            obj.put("fileName", "Skytunes-v" + localVerName + ".apk");
             obj.put("directReachable", false);
-            obj.put("downloadUrl", "/api/mobile/skytunes.apk?v=17&t=" + System.currentTimeMillis());
+            obj.put("downloadUrl", "/api/mobile/skytunes.apk?v=" + localVerCode + "&t=" + System.currentTimeMillis());
             if (!fallbackBase.isEmpty()) {
-                obj.put("browserUrl", fallbackBase + "/api/mobile/skytunes.apk?v=17&t=" + System.currentTimeMillis());
-                obj.put("absoluteDownloadUrl", fallbackBase + "/api/mobile/skytunes.apk?v=17&t=" + System.currentTimeMillis());
+                obj.put("browserUrl", fallbackBase + "/api/mobile/install?v=" + localVerCode + "&t=" + System.currentTimeMillis());
+                obj.put("absoluteDownloadUrl", fallbackBase + "/api/mobile/skytunes.apk?v=" + localVerCode + "&t=" + System.currentTimeMillis());
             }
             sendJson(out, 200, obj.toString(), false);
         } catch (Throwable err) {
@@ -482,11 +551,19 @@ public class SkytunesLocalServer {
                     File apkFile = new File(ai.publicSourceDir);
                     if (apkFile.exists() && apkFile.isFile()) {
                         long len = apkFile.length();
+                        String localVerName = "1.6.6";
+                        try {
+                            PackageInfo pi = appContext.getPackageManager().getPackageInfo(appContext.getPackageName(), 0);
+                            if (pi != null && pi.versionName != null && !pi.versionName.trim().isEmpty()) {
+                                localVerName = pi.versionName.trim();
+                            }
+                        } catch (Throwable ignored) {
+                        }
                         StringBuilder hdr = new StringBuilder();
                         hdr.append("HTTP/1.1 200 OK\r\n");
                         hdr.append("Content-Type: application/vnd.android.package-archive\r\n");
                         hdr.append("Content-Length: ").append(len).append("\r\n");
-                        hdr.append("Content-Disposition: attachment; filename=\"Skytunes-v1.5.0.apk\"\r\n");
+                        hdr.append("Content-Disposition: attachment; filename=\"Skytunes-v").append(localVerName).append(".apk\"\r\n");
                         hdr.append("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n");
                         hdr.append("Access-Control-Allow-Origin: *\r\n");
                         hdr.append("Connection: close\r\n\r\n");
@@ -521,17 +598,28 @@ public class SkytunesLocalServer {
         String trackName = extractQueryParam(query, "track_name");
         String artistName = extractQueryParam(query, "artist_name");
         String albumName = extractQueryParam(query, "album_name");
+        String rawQuery = extractQueryParam(query, "raw_query");
         String durationStr = extractQueryParam(query, "duration");
-        if (trackName == null || trackName.trim().isEmpty()) {
+        if ((trackName == null || trackName.trim().isEmpty()) && (rawQuery == null || rawQuery.trim().isEmpty())) {
             sendJson(out, 400, "{\"error\":\"track_name required\"}", isHead);
             return;
         }
-        String cleanTrack = trackName.trim();
-        String cleanArtist = (artistName == null || artistName.trim().isEmpty()
-                || "Unknown Artist".equalsIgnoreCase(artistName.trim())
-                || "Skytunes".equalsIgnoreCase(artistName.trim()))
-                ? ""
-                : artistName.trim();
+        if (trackName == null || trackName.trim().isEmpty()) {
+            trackName = rawQuery;
+        }
+
+        double targetDurationSec = 0.0;
+        if (durationStr != null) {
+            try {
+                double parsedDur = Double.parseDouble(durationStr.trim());
+                if (parsedDur > 0.0) targetDurationSec = parsedDur;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+
+        String[] splitMeta = splitEmbeddedArtistTitle(trackName, artistName, albumName);
+        String cleanTrack = splitMeta[0];
+        String cleanArtist = splitMeta[1];
 
         JSONObject matchObj = null;
         try {
@@ -539,38 +627,57 @@ public class SkytunesLocalServer {
                 StringBuilder urlSb = new StringBuilder("https://lrclib.net/api/get?track_name=");
                 urlSb.append(URLEncoder.encode(cleanTrack, "UTF-8"));
                 urlSb.append("&artist_name=").append(URLEncoder.encode(cleanArtist, "UTF-8"));
-                if (albumName != null && !albumName.trim().isEmpty()) {
+                if (albumName != null && !albumName.trim().isEmpty() && !GENERIC_FOLDER_RE.matcher(albumName).find()) {
                     urlSb.append("&album_name=").append(URLEncoder.encode(albumName.trim(), "UTF-8"));
                 }
-                if (durationStr != null) {
-                    try {
-                        int d = Integer.parseInt(durationStr.trim());
-                        if (d > 0) urlSb.append("&duration=").append(d);
-                    } catch (NumberFormatException ignored) {
-                    }
+                if (targetDurationSec > 5.0) {
+                    urlSb.append("&duration=").append(Math.round(targetDurationSec));
                 }
                 String body = fetchJsonGet(urlSb.toString());
                 if (body != null && body.trim().startsWith("{")) {
-                    matchObj = new JSONObject(body);
+                    JSONObject exact = new JSONObject(body);
+                    if (!exact.optString("syncedLyrics", "").trim().isEmpty()
+                            || !exact.optString("plainLyrics", "").trim().isEmpty()
+                            || exact.optBoolean("instrumental", false)) {
+                        matchObj = exact;
+                    }
                 }
             }
 
             if (matchObj == null) {
-                String searchQ = (cleanTrack + (cleanArtist.isEmpty() ? "" : (" " + cleanArtist))).trim();
-                String body = fetchJsonGet("https://lrclib.net/api/search?q=" + URLEncoder.encode(searchQ, "UTF-8"));
-                if (body != null && body.trim().startsWith("[")) {
-                    JSONArray arr = new JSONArray(body);
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject item = arr.optJSONObject(i);
-                        if (item == null) continue;
-                        if (!item.optString("syncedLyrics", "").trim().isEmpty()) {
-                            matchObj = item;
+                List<String> queries = buildLyricsSearchQueries(cleanTrack, cleanArtist);
+                if (rawQuery != null && !rawQuery.trim().isEmpty()) {
+                    String rq = rawQuery.trim();
+                    boolean exists = false;
+                    for (String q : queries) {
+                        if (q.equalsIgnoreCase(rq)) {
+                            exists = true;
                             break;
                         }
-                        if (matchObj == null && !item.optString("plainLyrics", "").trim().isEmpty()) {
-                            matchObj = item;
+                    }
+                    if (!exists) {
+                        queries.add(0, rq);
+                    }
+                }
+                List<JSONObject> aggregated = new ArrayList<JSONObject>();
+                for (int qIdx = 0; qIdx < queries.size(); qIdx++) {
+                    String q = queries.get(qIdx);
+                    String body = fetchJsonGet("https://lrclib.net/api/search?q=" + URLEncoder.encode(q, "UTF-8"));
+                    if (body != null && body.trim().startsWith("[")) {
+                        JSONArray arr = new JSONArray(body);
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject item = arr.optJSONObject(i);
+                            if (item != null) aggregated.add(item);
+                        }
+                        JSONObject bestSoFar = pickBestLrcCandidate(aggregated, cleanTrack, cleanArtist, targetDurationSec);
+                        if (bestSoFar != null && !bestSoFar.optString("syncedLyrics", "").trim().isEmpty()) {
+                            matchObj = bestSoFar;
+                            break;
                         }
                     }
+                }
+                if (matchObj == null && !aggregated.isEmpty()) {
+                    matchObj = pickBestLrcCandidate(aggregated, cleanTrack, cleanArtist, targetDurationSec);
                 }
             }
 
@@ -579,7 +686,7 @@ public class SkytunesLocalServer {
             if (matchObj == null) {
                 resp.put("found", false);
                 resp.put("trackName", cleanTrack);
-                resp.put("artistName", cleanArtist);
+                resp.put("artistName", cleanArtist.isEmpty() ? "Unknown Artist" : cleanArtist);
                 resp.put("syncedLines", new JSONArray());
                 resp.put("plainLyrics", "");
             } else {
@@ -588,7 +695,7 @@ public class SkytunesLocalServer {
                 JSONArray syncedLines = parseLrcLinesJson(syncedRaw);
                 resp.put("found", syncedLines.length() > 0 || !plainRaw.trim().isEmpty() || matchObj.optBoolean("instrumental", false));
                 resp.put("trackName", matchObj.optString("trackName", cleanTrack));
-                resp.put("artistName", matchObj.optString("artistName", cleanArtist));
+                resp.put("artistName", matchObj.optString("artistName", cleanArtist.isEmpty() ? "Unknown Artist" : cleanArtist));
                 resp.put("syncedLines", syncedLines);
                 resp.put("plainLyrics", plainRaw);
                 resp.put("instrumental", matchObj.optBoolean("instrumental", false));
@@ -599,7 +706,7 @@ public class SkytunesLocalServer {
                 JSONObject fallback = new JSONObject();
                 fallback.put("found", false);
                 fallback.put("trackName", cleanTrack);
-                fallback.put("artistName", cleanArtist);
+                fallback.put("artistName", cleanArtist.isEmpty() ? "Unknown Artist" : cleanArtist);
                 fallback.put("syncedLines", new JSONArray());
                 fallback.put("plainLyrics", "");
                 fallback.put("source", "lrclib");
@@ -610,13 +717,213 @@ public class SkytunesLocalServer {
         }
     }
 
+    private static boolean isGenericArtistName(String lower) {
+        return lower.isEmpty()
+                || "unknown".equals(lower)
+                || "unknown artist".equals(lower)
+                || "skytunes".equals(lower)
+                || "public drive archive".equals(lower)
+                || "public drive folder".equals(lower)
+                || "google drive".equals(lower)
+                || "google drive picker".equals(lower)
+                || "google drive folder".equals(lower)
+                || "drive stream".equals(lower)
+                || "drive archive".equals(lower)
+                || "local file".equals(lower)
+                || "local folder".equals(lower)
+                || "local music folder".equals(lower)
+                || "downloads".equals(lower)
+                || "music".equals(lower)
+                || "audio".equals(lower)
+                || "songs".equals(lower)
+                || "various artists".equals(lower)
+                || "va".equals(lower);
+    }
+
+    private static String cleanLyricsTrackTitle(String rawTitle) {
+        if (rawTitle == null || rawTitle.trim().isEmpty()) return "";
+        String cleaned = AUDIO_EXT_RE.matcher(rawTitle.trim()).replaceAll("")
+                .replace('_', ' ');
+        cleaned = DRIVE_BOILERPLATE_RE.matcher(cleaned).replaceAll(" ");
+        cleaned = TITLE_NOISE_BRACKETS_RE.matcher(cleaned).replaceAll("");
+        cleaned = cleaned.replaceAll("\\s*\\[[^\\]]*\\]", "");
+        cleaned = LEADING_TRACK_NUM_RE.matcher(cleaned).replaceFirst("");
+        cleaned = TRAILING_FEAT_RE.matcher(cleaned).replaceFirst("");
+        cleaned = cleaned.replaceAll("\\s+", " ").replaceAll("^[\\s\\-_|]+|[\\s\\-_|]+$", "").trim();
+        return cleaned.isEmpty() ? rawTitle.trim() : cleaned;
+    }
+
+    private static String cleanLyricsArtistName(String rawArtist, String albumOrFolder) {
+        if (rawArtist == null || rawArtist.trim().isEmpty()) return "";
+        String cleaned = DRIVE_BOILERPLATE_RE.matcher(rawArtist).replaceAll(" ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (cleaned.isEmpty()) return "";
+        String lower = cleaned.toLowerCase(Locale.US);
+        if (isGenericArtistName(lower)) return "";
+        if (albumOrFolder != null
+                && lower.equals(albumOrFolder.trim().toLowerCase(Locale.US))
+                && GENERIC_FOLDER_RE.matcher(lower).find()) {
+            return "";
+        }
+        return cleaned;
+    }
+
+    private static String[] splitEmbeddedArtistTitle(String rawTitle, String rawArtist, String albumOrFolder) {
+        String title = cleanLyricsTrackTitle(rawTitle);
+        String artist = cleanLyricsArtistName(rawArtist, albumOrFolder);
+        int dashIdx = title.indexOf(" - ");
+        if (dashIdx > 0 && dashIdx < title.length() - 3) {
+            String left = cleanLyricsArtistName(title.substring(0, dashIdx).trim(), albumOrFolder);
+            String right = cleanLyricsTrackTitle(title.substring(dashIdx + 3).trim());
+            if (artist.isEmpty() && !left.isEmpty() && !right.isEmpty()) {
+                artist = left;
+                title = right;
+            } else if (!artist.isEmpty() && !left.isEmpty() && left.equalsIgnoreCase(artist) && !right.isEmpty()) {
+                title = right;
+            }
+        }
+        return new String[]{title.isEmpty() ? rawTitle.trim() : title, artist};
+    }
+
+    private static String normalizeLyricsPhrase(String text) {
+        if (text == null) return "";
+        return text.toLowerCase(Locale.US)
+                .replaceAll("[^a-z0-9\\s]+", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    private static List<String> tokenizeLyricsWords(String text) {
+        List<String> out = new ArrayList<String>();
+        String norm = normalizeLyricsPhrase(text);
+        if (norm.isEmpty()) return out;
+        for (String tok : norm.split("\\s+")) {
+            if (!tok.isEmpty() && !"the".equals(tok) && !"a".equals(tok) && !"an".equals(tok)) {
+                out.add(tok);
+            }
+        }
+        return out;
+    }
+
+    private static List<String> buildLyricsSearchQueries(String cleanTitle, String cleanArtist) {
+        List<String> queries = new ArrayList<String>();
+        Set<String> seenLower = new HashSet<String>();
+        if (!cleanArtist.isEmpty() && !cleanTitle.isEmpty()) {
+            String q = (cleanArtist + " " + cleanTitle).replaceAll("\\s+", " ").trim();
+            if (!q.isEmpty() && seenLower.add(q.toLowerCase(Locale.US))) queries.add(q);
+        }
+        if (!cleanTitle.isEmpty()) {
+            String q = cleanTitle.replaceAll("\\s+", " ").trim();
+            if (!q.isEmpty() && seenLower.add(q.toLowerCase(Locale.US))) queries.add(q);
+        }
+        String core = normalizeLyricsPhrase(
+                cleanTitle.replaceAll("\\([^)]*\\)", "").replaceAll("\\s*[-:|/].*$", ""));
+        if (!core.isEmpty() && seenLower.add(core.toLowerCase(Locale.US))) {
+            queries.add(core);
+        }
+        List<String> tokens = tokenizeLyricsWords(cleanTitle);
+        if (tokens.size() > 3) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 4; i++) {
+                if (i > 0) sb.append(' ');
+                sb.append(tokens.get(i));
+            }
+            String q = sb.toString().trim();
+            if (!q.isEmpty() && seenLower.add(q.toLowerCase(Locale.US))) queries.add(q);
+        }
+        return queries;
+    }
+
+    private static int scoreLrcCandidate(JSONObject candidate, String queryTitle, String queryArtist, double targetDurationSec) {
+        boolean hasLyrics = !candidate.optString("syncedLyrics", "").trim().isEmpty()
+                || !candidate.optString("plainLyrics", "").trim().isEmpty()
+                || candidate.optBoolean("instrumental", false);
+        if (!hasLyrics) return -1;
+
+        String qTitleNorm = normalizeLyricsPhrase(cleanLyricsTrackTitle(queryTitle));
+        String cTitleNorm = normalizeLyricsPhrase(cleanLyricsTrackTitle(candidate.optString("trackName", "")));
+        if (qTitleNorm.isEmpty() || cTitleNorm.isEmpty()) {
+            return !candidate.optString("syncedLyrics", "").trim().isEmpty() ? 5 : 1;
+        }
+
+        int score = 0;
+        if (cTitleNorm.equals(qTitleNorm)) {
+            score += 110;
+        } else if (cTitleNorm.contains(qTitleNorm) || qTitleNorm.contains(cTitleNorm)) {
+            score += 55;
+        }
+
+        List<String> qTokens = tokenizeLyricsWords(qTitleNorm);
+        List<String> cTokens = tokenizeLyricsWords(cTitleNorm);
+        if (!qTokens.isEmpty() && !cTokens.isEmpty()) {
+            Set<String> cSet = new HashSet<String>(cTokens);
+            int overlap = 0;
+            for (String tok : qTokens) {
+                if (cSet.contains(tok)) overlap++;
+            }
+            double f1 = (2.0 * overlap) / (qTokens.size() + cTokens.size());
+            score += (int) Math.round(f1 * 75.0);
+        }
+
+        if (queryArtist != null && !queryArtist.isEmpty()) {
+            String qArtistNorm = normalizeLyricsPhrase(queryArtist);
+            String cArtistNorm = normalizeLyricsPhrase(candidate.optString("artistName", ""));
+            if (!qArtistNorm.isEmpty() && !cArtistNorm.isEmpty()) {
+                if (cArtistNorm.equals(qArtistNorm)) {
+                    score += 40;
+                } else if (cArtistNorm.contains(qArtistNorm) || qArtistNorm.contains(cArtistNorm)) {
+                    score += 25;
+                } else {
+                    List<String> qa = tokenizeLyricsWords(qArtistNorm);
+                    Set<String> ca = new HashSet<String>(tokenizeLyricsWords(cArtistNorm));
+                    if (!qa.isEmpty() && !ca.isEmpty()) {
+                        int aOverlap = 0;
+                        for (String tok : qa) {
+                            if (ca.contains(tok)) aOverlap++;
+                        }
+                        score += (int) Math.round(((2.0 * aOverlap) / (qa.size() + ca.size())) * 25.0);
+                    }
+                }
+            }
+        }
+
+        double candDur = candidate.optDouble("duration", 0.0);
+        if (targetDurationSec > 5.0 && candDur > 5.0) {
+            double diff = Math.abs(candDur - targetDurationSec);
+            if (diff <= 3.0) score += 20;
+            else if (diff <= 8.0) score += 12;
+            else if (diff <= 15.0) score += 4;
+            else if (diff > 45.0) score -= 10;
+        }
+
+        if (!candidate.optString("syncedLyrics", "").trim().isEmpty()) score += 18;
+        else if (!candidate.optString("plainLyrics", "").trim().isEmpty()) score += 8;
+
+        return score;
+    }
+
+    private static JSONObject pickBestLrcCandidate(List<JSONObject> candidates, String queryTitle, String queryArtist, double targetDurationSec) {
+        JSONObject best = null;
+        int bestScore = -1;
+        for (int i = 0; i < candidates.size(); i++) {
+            JSONObject item = candidates.get(i);
+            int s = scoreLrcCandidate(item, queryTitle, queryArtist, targetDurationSec);
+            if (s > bestScore) {
+                bestScore = s;
+                best = item;
+            }
+        }
+        return best;
+    }
+
     private String fetchJsonGet(String urlStr) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(8000);
-            conn.setRequestProperty("User-Agent", "Skytunes/1.5.0 (https://skytunes.app)");
+            conn.setRequestProperty("User-Agent", "Skytunes/1.6.0 (https://skytunes.app)");
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
                 return new String(readStreamSafe(conn), StandardCharsets.UTF_8);
@@ -692,6 +999,263 @@ public class SkytunesLocalServer {
             sendJson(out, 200, resp.toString(), isHead);
         } catch (Throwable err) {
             sendJson(out, 200, "{\"port\":" + getPort() + ",\"urls\":[],\"primaryUrl\":\"\"}", isHead);
+        }
+    }
+
+    private void serveLocalFolderScan(OutputStream out, String query, boolean isHead) throws IOException {
+        if (appContext == null) {
+            sendJson(out, 500, "{\"error\":\"Context unavailable\"}", isHead);
+            return;
+        }
+        String rawTreeUri = extractQueryParam(query, "treeUri");
+        if (rawTreeUri == null || rawTreeUri.trim().isEmpty()) {
+            sendJson(out, 400, "{\"error\":\"Missing treeUri parameter\"}", isHead);
+            return;
+        }
+        try {
+            Uri treeUri = Uri.parse(rawTreeUri.trim());
+            String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
+            String folderName = queryDisplayName(rootDocUri);
+            if (folderName == null || folderName.trim().isEmpty()) {
+                int colon = rootDocId.indexOf(':');
+                folderName = (colon >= 0 && colon + 1 < rootDocId.length())
+                        ? rootDocId.substring(colon + 1)
+                        : "Device Folder";
+                int slash = folderName.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < folderName.length()) {
+                    folderName = folderName.substring(slash + 1);
+                }
+            }
+            String folderId = "local-" + Integer.toHexString(rawTreeUri.hashCode());
+            JSONArray tracks = new JSONArray();
+            Set<String> seen = new HashSet<String>();
+            scanDocumentTreeRecursive(treeUri, rootDocId, folderId, folderName, 0, seen, tracks);
+
+            JSONObject resp = new JSONObject();
+            resp.put("folderId", folderId);
+            resp.put("folderName", folderName);
+            resp.put("treeUri", rawTreeUri.trim());
+            resp.put("tracks", tracks);
+            sendJson(out, 200, resp.toString(), isHead);
+        } catch (Throwable err) {
+            sendJson(out, 403, "{\"error\":" + JSONObject.quote("Could not read selected folder: " + err.getMessage()) + "}", isHead);
+        }
+    }
+
+    private String queryDisplayName(Uri docUri) {
+        Cursor c = null;
+        try {
+            c = appContext.getContentResolver().query(
+                    docUri,
+                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null, null, null);
+            if (c != null && c.moveToFirst()) {
+                return c.getString(0);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return null;
+    }
+
+    private void scanDocumentTreeRecursive(
+            Uri treeUri,
+            String parentDocId,
+            String folderId,
+            String folderName,
+            int depth,
+            Set<String> seen,
+            JSONArray tracks) {
+        if (depth > 5 || tracks.length() >= 10000) return;
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        Cursor c = null;
+        List<String> subDirIds = new ArrayList<String>();
+        try {
+            c = appContext.getContentResolver().query(
+                    childrenUri,
+                    new String[]{
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE,
+                            DocumentsContract.Document.COLUMN_SIZE
+                    },
+                    null, null, null);
+            if (c == null) return;
+            while (c.moveToNext() && tracks.length() < 10000) {
+                String docId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                long sizeBytes = c.isNull(3) ? 0L : c.getLong(3);
+                if (docId == null || name == null) continue;
+
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    subDirIds.add(docId);
+                    continue;
+                }
+
+                boolean isAudio = (mime != null && mime.toLowerCase(Locale.US).startsWith("audio/"))
+                        || AUDIO_EXT_RE.matcher(name).find();
+                if (!isAudio) continue;
+
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                String docUriStr = docUri.toString();
+                if (seen.contains(docUriStr)) continue;
+                seen.add(docUriStr);
+
+                String[] meta = cleanTrackMetadata(name);
+                String sizeLabel = sizeBytes > 0L
+                        ? String.format(Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
+                        : "Local File";
+                String encodedUri = URLEncoder.encode(docUriStr, "UTF-8");
+                String encodedName = URLEncoder.encode(name, "UTF-8");
+
+                JSONObject t = new JSONObject();
+                t.put("id", "local-" + Integer.toHexString(docUriStr.hashCode()));
+                t.put("title", meta[0]);
+                t.put("artist", meta[1]);
+                t.put("album", folderName);
+                t.put("durationSec", 0);
+                t.put("fileName", name);
+                t.put("sizeLabel", sizeLabel);
+                t.put("mimeType", (mime != null && mime.startsWith("audio/")) ? mime : guessAudioMime(name));
+                t.put("folderId", folderId);
+                t.put("folderName", folderName);
+                t.put("streamUrl", "/api/local-folder/stream?uri=" + encodedUri + "&name=" + encodedName);
+                t.put("downloadUrl", "/api/local-folder/stream?uri=" + encodedUri + "&name=" + encodedName + "&download=1");
+                t.put("sourceType", "local-folder");
+                tracks.put(t);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        for (String subId : subDirIds) {
+            scanDocumentTreeRecursive(treeUri, subId, folderId, folderName, depth + 1, seen, tracks);
+        }
+    }
+
+    private void serveLocalFolderStream(OutputStream out, String query, String rangeHeader, boolean isHead) throws IOException {
+        if (appContext == null) {
+            sendJson(out, 500, "{\"error\":\"Context unavailable\"}", isHead);
+            return;
+        }
+        String rawDocUri = extractQueryParam(query, "uri");
+        String fileName = extractQueryParam(query, "name");
+        if (fileName == null || fileName.isEmpty()) fileName = "track.mp3";
+        if (rawDocUri == null || rawDocUri.trim().isEmpty()) {
+            sendJson(out, 400, "{\"error\":\"Missing document uri\"}", isHead);
+            return;
+        }
+
+        AssetFileDescriptor afd = null;
+        InputStream in = null;
+        try {
+            Uri docUri = Uri.parse(rawDocUri.trim());
+            afd = appContext.getContentResolver().openAssetFileDescriptor(docUri, "r");
+            long totalLen = afd != null ? afd.getLength() : -1L;
+            in = afd != null ? afd.createInputStream() : appContext.getContentResolver().openInputStream(docUri);
+            if (in == null) {
+                sendJson(out, 404, "{\"error\":\"Audio file unavailable\"}", isHead);
+                return;
+            }
+
+            String mime = guessAudioMime(fileName);
+            Map<String, String> hdrs = createStreamCorsHeaders();
+            hdrs.put("Accept-Ranges", totalLen > 0 ? "bytes" : "none");
+            hdrs.put("Cache-Control", "no-store");
+            if (query != null && query.contains("download=1")) {
+                hdrs.put("Content-Disposition", "attachment; filename=\"" + fileName.replaceAll("[\"\\\\/]", "_") + "\"");
+            }
+
+            if (totalLen > 0 && rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                String[] rp = rangeHeader.substring(6).split("-", -1);
+                long start = 0L;
+                long end = totalLen - 1L;
+                try {
+                    if (!rp[0].isEmpty()) start = Long.parseLong(rp[0]);
+                    if (rp.length > 1 && !rp[1].isEmpty()) end = Long.parseLong(rp[1]);
+                } catch (NumberFormatException ignored) {
+                }
+                if (start < 0L) start = 0L;
+                if (end >= totalLen) end = totalLen - 1L;
+                if (start > end) {
+                    writeResponse(out, 416, "Range Not Satisfiable", "text/plain", new byte[0], hdrs, true);
+                    return;
+                }
+                long skipRemaining = start;
+                while (skipRemaining > 0) {
+                    long skipped = in.skip(skipRemaining);
+                    if (skipped <= 0) {
+                        if (in.read() == -1) break;
+                        skipRemaining--;
+                    } else {
+                        skipRemaining -= skipped;
+                    }
+                }
+                long sliceLen = end - start + 1L;
+                StringBuilder sb = new StringBuilder();
+                sb.append("HTTP/1.1 206 Partial Content\r\n");
+                sb.append("Content-Type: ").append(mime).append("\r\n");
+                sb.append("Content-Length: ").append(sliceLen).append("\r\n");
+                sb.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(totalLen).append("\r\n");
+                sb.append("Accept-Ranges: bytes\r\n");
+                sb.append("Access-Control-Allow-Origin: *\r\n");
+                sb.append("Cache-Control: no-store\r\n");
+                sb.append("Connection: close\r\n\r\n");
+                out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+                if (!isHead) {
+                    byte[] buf = new byte[16384];
+                    long left = sliceLen;
+                    while (left > 0) {
+                        int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                        if (n == -1) break;
+                        out.write(buf, 0, n);
+                        left -= n;
+                    }
+                }
+                out.flush();
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("HTTP/1.1 200 OK\r\n");
+            sb.append("Content-Type: ").append(mime).append("\r\n");
+            if (totalLen > 0) {
+                sb.append("Content-Length: ").append(totalLen).append("\r\n");
+                sb.append("Accept-Ranges: bytes\r\n");
+            }
+            sb.append("Access-Control-Allow-Origin: *\r\n");
+            sb.append("Cache-Control: no-store\r\n");
+            if (query != null && query.contains("download=1")) {
+                sb.append("Content-Disposition: attachment; filename=\"").append(fileName.replaceAll("[\"\\\\/]", "_")).append("\"\r\n");
+            }
+            sb.append("Connection: close\r\n\r\n");
+            out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+            if (!isHead) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+            }
+            out.flush();
+        } catch (Throwable err) {
+            sendJson(out, 404, "{\"error\":\"Could not read local audio file.\"}", isHead);
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (afd != null) {
+                try {
+                    afd.close();
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
@@ -873,7 +1437,17 @@ public class SkytunesLocalServer {
                 }
             }
 
+            if ((tracks.length() == 0 || tracks.length() >= 450) && !driveApiKeys.isEmpty()) {
+                queryDriveFolderViaApiKeys(folderId, resourceKey, folderName, rkParam, seen, tracks);
+            }
+
             if (tracks.length() == 0) {
+                if (!buildRelayCandidates().isEmpty()) {
+                    Map<String, String> relayHeaders = new HashMap<String, String>();
+                    relayHeaders.put("content-type", "application/json; charset=utf-8");
+                    proxyToRemoteApi(out, "POST", "/api/drive/public-folder", relayHeaders, body);
+                    return;
+                }
                 sendJson(out, 404, "{\"error\":\"No public audio files found inside this folder. Verify it contains MP3/audio files and sharing is set to Anyone with the link.\"}", false);
                 return;
             }
@@ -1002,12 +1576,19 @@ public class SkytunesLocalServer {
         if (fileName == null || fileName.isEmpty()) fileName = fileId + ".mp3";
         String resourceKey = extractQueryParam(query, "resourcekey");
 
+        if (streamCacheEnabled && serveDiskCachedDriveAudio(out, fileId, fileName, query, rangeHeader, isHead)) {
+            return;
+        }
+
         DriveFetchResult resolved = resolvePublicDriveUpstream(fileId, resourceKey, rangeHeader, isHead ? "HEAD" : "GET");
         if (resolved != null) {
             try {
                 pipeDriveConnectionToClient(resolved.conn, out, fileId, fileName, query, isHead);
             } finally {
                 resolved.conn.disconnect();
+            }
+            if (streamCacheEnabled && !isHead && (query == null || !query.contains("download=1"))) {
+                cacheDriveTrackAsync(fileId, resourceKey, null);
             }
             return;
         }
@@ -1044,6 +1625,10 @@ public class SkytunesLocalServer {
         TicketEntry entry = ticket != null ? streamTickets.get(ticket) : null;
         String token = (entry != null && entry.expiresAt > System.currentTimeMillis()) ? entry.token : null;
 
+        if (streamCacheEnabled && serveDiskCachedDriveAudio(out, fileId, fileName, query, rangeHeader, isHead)) {
+            return;
+        }
+
         if (token != null) {
             Map<String, String> authHeaders = new HashMap<String, String>();
             authHeaders.put("Authorization", "Bearer " + token);
@@ -1057,6 +1642,9 @@ public class SkytunesLocalServer {
                     } finally {
                         res.conn.disconnect();
                     }
+                    if (streamCacheEnabled && !isHead && (query == null || !query.contains("download=1"))) {
+                        cacheDriveTrackAsync(fileId, null, token);
+                    }
                     return;
                 }
                 res.conn.disconnect();
@@ -1069,6 +1657,9 @@ public class SkytunesLocalServer {
                 pipeDriveConnectionToClient(fallback.conn, out, fileId, fileName, query, isHead);
             } finally {
                 fallback.conn.disconnect();
+            }
+            if (streamCacheEnabled && !isHead && (query == null || !query.contains("download=1"))) {
+                cacheDriveTrackAsync(fileId, null, null);
             }
             return;
         }
@@ -1158,6 +1749,199 @@ public class SkytunesLocalServer {
                 }
             } else {
                 first.conn.disconnect();
+            }
+        }
+
+        if (!driveApiKeys.isEmpty()) {
+            DriveFetchResult apiRes = fetchDriveMediaViaApiKeys(fileId, resourceKey, rangeHeader, method, cacheKey);
+            if (apiRes != null) {
+                return apiRes;
+            }
+        }
+        return null;
+    }
+
+    private static List<String> parseApiKeys(String raw) {
+        List<String> out = new ArrayList<String>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        Set<String> seen = new HashSet<String>();
+        for (String part : raw.split("[\\s,;]+")) {
+            String cleaned = part.trim().replaceAll("^['\"]|['\"]$", "");
+            if (cleaned.length() < 12) continue;
+            if (cleaned.toUpperCase(Locale.US).startsWith("MY_")) continue;
+            if (seen.add(cleaned)) {
+                out.add(cleaned);
+            }
+        }
+        return out;
+    }
+
+    private List<String> getOrderedDriveApiKeys() {
+        List<String> ordered = new ArrayList<String>();
+        if (driveApiKeys.isEmpty()) return ordered;
+        int total = driveApiKeys.size();
+        int start = Math.abs(apiKeyCursor.getAndIncrement() % total);
+        long now = System.currentTimeMillis();
+        List<String> cooled = new ArrayList<String>();
+        for (int offset = 0; offset < total; offset++) {
+            String key = driveApiKeys.get((start + offset) % total);
+            Long until = apiKeyCooldowns.get(key);
+            if (until == null || until.longValue() <= now) {
+                apiKeyCooldowns.remove(key);
+                ordered.add(key);
+            } else {
+                cooled.add(key);
+            }
+        }
+        Collections.sort(cooled, new Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                long ua = apiKeyCooldowns.containsKey(a) ? apiKeyCooldowns.get(a) : 0L;
+                long ub = apiKeyCooldowns.containsKey(b) ? apiKeyCooldowns.get(b) : 0L;
+                return Long.compare(ua, ub);
+            }
+        });
+        ordered.addAll(cooled);
+        return ordered;
+    }
+
+    private static boolean isQuotaOrRateLimited(int status, String bodyText) {
+        String lower = bodyText == null ? "" : bodyText.toLowerCase(Locale.US);
+        if (status == 429 || status == 401) return true;
+        if (lower.contains("api_key_invalid") || lower.contains("keyinvalid")
+                || lower.contains("quotaexceeded") || lower.contains("userratelimitexceeded")
+                || lower.contains("ratelimitexceeded") || lower.contains("dailylimitexceeded")) {
+            return true;
+        }
+        return status == 403 && (lower.contains("quota") || lower.contains("limit"));
+    }
+
+    private void markApiKeyRateLimited(String key, int status, String bodyText) {
+        String lower = bodyText == null ? "" : bodyText.toLowerCase(Locale.US);
+        long durationMs = 60L * 1000L;
+        if (status == 401 || lower.contains("api_key_invalid") || lower.contains("keyinvalid")) {
+            durationMs = 24L * 60L * 60L * 1000L;
+        } else if (lower.contains("quotaexceeded") || lower.contains("dailylimitexceeded")) {
+            durationMs = 15L * 60L * 1000L;
+        }
+        apiKeyCooldowns.put(key, System.currentTimeMillis() + durationMs);
+    }
+
+    private void queryDriveFolderViaApiKeys(String folderId, String resourceKey, String folderName,
+                                            String rkParam, Set<String> seen, JSONArray tracks) {
+        List<String> keys = getOrderedDriveApiKeys();
+        for (String apiKey : keys) {
+            try {
+                String pageToken = null;
+                boolean keyFailedQuota = false;
+                for (int page = 0; page < 50; page++) {
+                    String q = "'" + folderId + "' in parents and trashed = false";
+                    StringBuilder apiUrl = new StringBuilder();
+                    apiUrl.append("https://www.googleapis.com/drive/v3/files?q=").append(URLEncoder.encode(q, "UTF-8"));
+                    apiUrl.append("&fields=").append(URLEncoder.encode("nextPageToken,files(id,name,mimeType,size)", "UTF-8"));
+                    apiUrl.append("&pageSize=1000&includeItemsFromAllDrives=true&supportsAllDrives=true");
+                    apiUrl.append("&key=").append(URLEncoder.encode(apiKey, "UTF-8"));
+                    if (pageToken != null && !pageToken.isEmpty()) {
+                        apiUrl.append("&pageToken=").append(URLEncoder.encode(pageToken, "UTF-8"));
+                    }
+
+                    Map<String, String> hdrs = null;
+                    if (resourceKey != null && !resourceKey.isEmpty()) {
+                        hdrs = new HashMap<String, String>();
+                        hdrs.put("X-Goog-Drive-Resource-Keys", folderId + "/" + resourceKey);
+                    }
+
+                    DriveFetchResult res = openFollowedUrl(apiUrl.toString(), null, hdrs, "GET", null);
+                    if (res == null) break;
+                    int code = res.conn.getResponseCode();
+                    String body = new String(readStreamSafe(res.conn), StandardCharsets.UTF_8);
+                    res.conn.disconnect();
+
+                    if (code < 200 || code >= 300) {
+                        if (isQuotaOrRateLimited(code, body)) {
+                            markApiKeyRateLimited(apiKey, code, body);
+                            keyFailedQuota = true;
+                        }
+                        break;
+                    }
+
+                    JSONObject json = new JSONObject(body);
+                    JSONArray files = json.optJSONArray("files");
+                    if (files != null) {
+                        for (int i = 0; i < files.length(); i++) {
+                            JSONObject f = files.optJSONObject(i);
+                            if (f == null) continue;
+                            String fid = f.optString("id", "");
+                            String name = f.optString("name", "").trim();
+                            String mime = f.optString("mimeType", "").trim();
+                            if (fid.isEmpty() || name.isEmpty() || "application/vnd.google-apps.folder".equals(mime)) {
+                                continue;
+                            }
+                            boolean isAudio = mime.toLowerCase(Locale.US).startsWith("audio/")
+                                    || AUDIO_EXT_RE.matcher(name).find();
+                            if (!isAudio) continue;
+                            String effName = AUDIO_EXT_RE.matcher(name).find() ? name : (name + "." + mimeToExt(mime));
+                            addDriveTrackJson(fid, effName, mime.isEmpty() ? null : mime, folderId, folderName, rkParam, seen, tracks);
+                        }
+                    }
+
+                    String next = json.optString("nextPageToken", "");
+                    if (next == null || next.isEmpty()) {
+                        return;
+                    }
+                    pageToken = next;
+                }
+                if (!keyFailedQuota) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private DriveFetchResult fetchDriveMediaViaApiKeys(String fileId, String resourceKey,
+                                                       String rangeHeader, String method, String cacheKey) {
+        List<String> keys = getOrderedDriveApiKeys();
+        String encodedId;
+        try {
+            encodedId = URLEncoder.encode(fileId, "UTF-8");
+        } catch (Throwable err) {
+            return null;
+        }
+        for (String apiKey : keys) {
+            try {
+                String apiUrl = "https://www.googleapis.com/drive/v3/files/" + encodedId
+                        + "?alt=media&acknowledgeAbuse=true&supportsAllDrives=true&key="
+                        + URLEncoder.encode(apiKey, "UTF-8");
+                Map<String, String> hdrs = null;
+                if (resourceKey != null && !resourceKey.isEmpty()) {
+                    hdrs = new HashMap<String, String>();
+                    hdrs.put("X-Goog-Drive-Resource-Keys", fileId + "/" + resourceKey);
+                }
+                DriveFetchResult res = openFollowedUrl(apiUrl, rangeHeader, hdrs, method, null);
+                if (res == null) continue;
+                int code = res.conn.getResponseCode();
+                String cType = res.conn.getContentType();
+                boolean isHtmlOrJson = cType != null && (cType.toLowerCase(Locale.US).contains("text/html")
+                        || cType.toLowerCase(Locale.US).contains("application/json"));
+
+                if (((code >= 200 && code < 300) || code == 206 || code == 416) && !isHtmlOrJson) {
+                    String directTarget = res.conn.getURL() != null ? res.conn.getURL().toString() : apiUrl;
+                    driveUpstreamCache.put(cacheKey, new UpstreamCacheEntry(
+                            directTarget, res.cookieHeader, System.currentTimeMillis() + 25L * 60L * 1000L));
+                    return res;
+                }
+
+                String errBody = "HEAD".equals(method) ? "" : new String(readStreamSafe(res.conn), StandardCharsets.UTF_8);
+                res.conn.disconnect();
+                if (isQuotaOrRateLimited(code, errBody)) {
+                    markApiKeyRateLimited(apiKey, code, errBody);
+                    continue;
+                }
+                if (code == 404) {
+                    return null;
+                }
+            } catch (Throwable ignored) {
             }
         }
         return null;
@@ -1486,12 +2270,24 @@ public class SkytunesLocalServer {
     }
 
     private static String[] cleanTrackMetadata(String fileName) {
-        String base = AUDIO_EXT_RE.matcher(fileName).replaceAll("").replace('_', ' ').replaceAll("\\s+", " ").trim();
+        String base = AUDIO_EXT_RE.matcher(fileName).replaceAll("").replace('_', ' ').trim();
+        base = TITLE_NOISE_BRACKETS_RE.matcher(base).replaceAll("");
+        base = DRIVE_BOILERPLATE_RE.matcher(base).replaceAll(" ");
+        base = LEADING_TRACK_NUM_RE.matcher(base).replaceFirst("");
+        base = base.replaceAll("\\s*-\\s*\\d{2,3}\\s*kbps\\b", "")
+                .replaceAll("^[\\s\\-_|]+|[\\s\\-_|]+$", "")
+                .replaceAll("\\s+", " ")
+                .trim();
         int dash = base.indexOf(" - ");
         if (dash > 0 && dash < base.length() - 3) {
-            return new String[]{base.substring(dash + 3).trim(), base.substring(0, dash).trim()};
+            String artistPart = base.substring(0, dash).trim();
+            String titlePart = base.substring(dash + 3).trim();
+            return new String[]{
+                    titlePart.isEmpty() ? (base.isEmpty() ? "Untitled Track" : base) : titlePart,
+                    artistPart.isEmpty() ? "Unknown Artist" : artistPart
+            };
         }
-        return new String[]{base.isEmpty() ? "Untitled Track" : base, "Public Drive Archive"};
+        return new String[]{base.isEmpty() ? "Untitled Track" : base, "Unknown Artist"};
     }
 
     private static String mimeToExt(String mime) {
@@ -1639,5 +2435,475 @@ public class SkytunesLocalServer {
     private static void writeShortLE(byte[] dst, int offset, short v) {
         dst[offset] = (byte) (v & 0xFF);
         dst[offset + 1] = (byte) ((v >> 8) & 0xFF);
+    }
+
+    // --- 500 MB LRU Disk Stream Cache & Native Batch Download Save ---
+
+    private File getDiskStreamCacheDir() {
+        if (appContext == null) return null;
+        File dir = new File(appContext.getCacheDir(), "skytunes-stream-cache");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private void loadDiskCacheConfigFromFile() {
+        File dir = getDiskStreamCacheDir();
+        if (dir == null) return;
+        File cfg = new File(dir, "config.json");
+        if (!cfg.exists() || !cfg.isFile()) return;
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(cfg);
+            String raw = new String(readAll(fis), StandardCharsets.UTF_8);
+            JSONObject json = new JSONObject(raw);
+            streamCacheEnabled = json.optBoolean("enabled", true);
+            int limitMb = Math.max(50, Math.min(500, json.optInt("limitMb", 500)));
+            streamCacheLimitBytes = ((long) limitMb) * 1024L * 1024L;
+        } catch (Throwable ignored) {
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private File getCachedDriveFile(String fileId) {
+        File dir = getDiskStreamCacheDir();
+        if (dir == null || fileId == null) return null;
+        String safeId = fileId.replaceAll("[^a-zA-Z0-9_-]", "_");
+        return new File(dir, "drive-" + safeId + ".audio");
+    }
+
+    private String getDiskStreamCacheStatsJson() {
+        File dir = getDiskStreamCacheDir();
+        if (dir == null) return "{\"totalBytes\":0,\"trackCount\":0,\"cachedTrackIds\":[]}";
+        try {
+            File[] files = dir.listFiles();
+            long totalBytes = 0L;
+            JSONArray ids = new JSONArray();
+            if (files != null) {
+                for (File f : files) {
+                    if (f != null && f.isFile() && f.getName().endsWith(".audio") && f.length() > 0L) {
+                        totalBytes += f.length();
+                        String n = f.getName();
+                        ids.put(n.substring(0, n.length() - ".audio".length()));
+                    }
+                }
+            }
+            JSONObject obj = new JSONObject();
+            obj.put("totalBytes", totalBytes);
+            obj.put("trackCount", ids.length());
+            obj.put("cachedTrackIds", ids);
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return "{\"totalBytes\":0,\"trackCount\":0,\"cachedTrackIds\":[]}";
+        }
+    }
+
+    private void clearDiskStreamCache() {
+        synchronized (diskCacheLock) {
+            File dir = getDiskStreamCacheDir();
+            if (dir == null) return;
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f != null && f.isFile() && (f.getName().endsWith(".audio") || f.getName().endsWith(".tmp"))) {
+                        f.delete();
+                    }
+                }
+            }
+        }
+    }
+
+    private void trimDiskStreamCache(long budgetBytes) {
+        long cap = Math.max(0L, Math.min(MAX_DISK_CACHE_BYTES, budgetBytes));
+        synchronized (diskCacheLock) {
+            File dir = getDiskStreamCacheDir();
+            if (dir == null) return;
+            File[] raw = dir.listFiles();
+            if (raw == null) return;
+            List<File> audioFiles = new ArrayList<File>();
+            long total = 0L;
+            for (File f : raw) {
+                if (f != null && f.isFile() && f.getName().endsWith(".audio") && f.length() > 0L) {
+                    audioFiles.add(f);
+                    total += f.length();
+                }
+            }
+            if (total <= cap) return;
+            Collections.sort(audioFiles, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    return Long.compare(a.lastModified(), b.lastModified());
+                }
+            });
+            for (File oldest : audioFiles) {
+                if (total <= cap) break;
+                long len = oldest.length();
+                if (oldest.delete()) {
+                    total -= len;
+                }
+            }
+        }
+    }
+
+    private void serveNativeCacheConfig(OutputStream out, byte[] body) throws IOException {
+        try {
+            JSONObject json = body != null && body.length > 0
+                    ? new JSONObject(new String(body, StandardCharsets.UTF_8))
+                    : new JSONObject();
+            boolean enabled = json.optBoolean("enabled", true);
+            int limitMb = Math.max(50, Math.min(500, json.optInt("limitMb", 500)));
+            streamCacheEnabled = enabled;
+            streamCacheLimitBytes = ((long) limitMb) * 1024L * 1024L;
+            File dir = getDiskStreamCacheDir();
+            if (dir != null) {
+                FileOutputStream fos = null;
+                try {
+                    fos = new FileOutputStream(new File(dir, "config.json"), false);
+                    fos.write(("{\"enabled\":" + enabled + ",\"limitMb\":" + limitMb + "}").getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                } finally {
+                    if (fos != null) fos.close();
+                }
+            }
+            trimDiskStreamCache(streamCacheLimitBytes);
+            sendJson(out, 200, getDiskStreamCacheStatsJson(), false);
+        } catch (Throwable err) {
+            sendJson(out, 400, "{\"error\":\"Invalid cache config\"}", false);
+        }
+    }
+
+    private boolean serveDiskCachedDriveAudio(OutputStream out, String fileId, String fileName,
+                                              String query, String rangeHeader, boolean isHead) throws IOException {
+        File cached = getCachedDriveFile(fileId);
+        if (cached == null || !cached.exists() || !cached.isFile() || cached.length() <= 0L) {
+            return false;
+        }
+        cached.setLastModified(System.currentTimeMillis());
+
+        long totalLen = cached.length();
+        String mime = guessAudioMime(fileName);
+        long start = 0L;
+        long end = totalLen - 1L;
+        boolean partial = false;
+
+        if (rangeHeader != null && rangeHeader.toLowerCase(Locale.US).startsWith("bytes=")) {
+            partial = true;
+            String spec = rangeHeader.substring(6).trim();
+            int comma = spec.indexOf(',');
+            if (comma > 0) spec = spec.substring(0, comma).trim();
+            int dash = spec.indexOf('-');
+            if (dash >= 0) {
+                String startPart = spec.substring(0, dash).trim();
+                String endPart = spec.substring(dash + 1).trim();
+                try {
+                    if (startPart.isEmpty() && !endPart.isEmpty()) {
+                        long suffix = Long.parseLong(endPart);
+                        start = Math.max(0L, totalLen - suffix);
+                    } else {
+                        if (!startPart.isEmpty()) start = Long.parseLong(startPart);
+                        if (!endPart.isEmpty()) end = Math.min(totalLen - 1L, Long.parseLong(endPart));
+                    }
+                } catch (NumberFormatException ignored) {
+                    start = 0L;
+                    end = totalLen - 1L;
+                }
+            }
+            if (start < 0L || start >= totalLen || end < start) {
+                StringBuilder hdr416 = new StringBuilder();
+                hdr416.append("HTTP/1.1 416 Range Not Satisfiable\r\n");
+                hdr416.append("Content-Range: bytes */").append(totalLen).append("\r\n");
+                hdr416.append("Access-Control-Allow-Origin: *\r\n");
+                hdr416.append("Connection: close\r\n\r\n");
+                out.write(hdr416.toString().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return true;
+            }
+        }
+
+        long chunkLen = (end - start) + 1L;
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("HTTP/1.1 ").append(partial ? "206 Partial Content" : "200 OK").append("\r\n");
+        hdr.append("Content-Type: ").append(mime).append("\r\n");
+        hdr.append("Content-Length: ").append(chunkLen).append("\r\n");
+        if (partial) {
+            hdr.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(totalLen).append("\r\n");
+        }
+        hdr.append("Accept-Ranges: bytes\r\n");
+        hdr.append("X-Skytunes-Cache: HIT\r\n");
+        hdr.append("Access-Control-Allow-Origin: *\r\n");
+        hdr.append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
+        hdr.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n");
+        hdr.append("Cache-Control: no-store\r\n");
+        if (query != null && query.contains("download=1")) {
+            String safeName = fileName.replaceAll("[\"\\\\/]", "_");
+            hdr.append("Content-Disposition: attachment; filename=\"").append(safeName).append("\"\r\n");
+        }
+        hdr.append("Connection: close\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+
+        if (!isHead) {
+            RandomAccessFile raf = null;
+            try {
+                raf = new RandomAccessFile(cached, "r");
+                raf.seek(start);
+                byte[] buf = new byte[16384];
+                long remaining = chunkLen;
+                while (remaining > 0L) {
+                    int toRead = (int) Math.min(buf.length, remaining);
+                    int n = raf.read(buf, 0, toRead);
+                    if (n < 0) break;
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+            } finally {
+                if (raf != null) {
+                    try {
+                        raf.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+        out.flush();
+        return true;
+    }
+
+    private void cacheDriveTrackAsync(final String fileId, final String resourceKey, final String bearerToken) {
+        if (!streamCacheEnabled || appContext == null || fileId == null) return;
+        final File target = getCachedDriveFile(fileId);
+        if (target == null || (target.exists() && target.length() > 0L)) return;
+        if (cachingInFlight.putIfAbsent(fileId, Boolean.TRUE) != null) return;
+
+        pool.execute(new Runnable() {
+            @Override
+            public void run() {
+                File tmp = new File(target.getParentFile(), target.getName() + "." + UUID.randomUUID().toString() + ".tmp");
+                HttpURLConnection conn = null;
+                FileOutputStream fos = null;
+                try {
+                    DriveFetchResult fetched = null;
+                    if (bearerToken != null && !bearerToken.isEmpty()) {
+                        Map<String, String> authHeaders = new HashMap<String, String>();
+                        authHeaders.put("Authorization", "Bearer " + bearerToken);
+                        String apiUrl = "https://www.googleapis.com/drive/v3/files/" + URLEncoder.encode(fileId, "UTF-8") + "?alt=media";
+                        fetched = openFollowedUrl(apiUrl, null, authHeaders, "GET", null);
+                    }
+                    if (fetched == null) {
+                        fetched = resolvePublicDriveUpstream(fileId, resourceKey, null, "GET");
+                    }
+                    if (fetched == null) return;
+
+                    conn = fetched.conn;
+                    int code = conn.getResponseCode();
+                    String ct = conn.getContentType();
+                    if (code < 200 || code >= 300 || (ct != null && (ct.contains("text/html") || ct.contains("application/json")))) {
+                        return;
+                    }
+                    long declaredLen = -1L;
+                    try {
+                        String clh = conn.getHeaderField("Content-Length");
+                        if (clh != null && !clh.trim().isEmpty()) {
+                            declaredLen = Long.parseLong(clh.trim());
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                    if (declaredLen > streamCacheLimitBytes) {
+                        return;
+                    }
+
+                    InputStream is = new BufferedInputStream(conn.getInputStream());
+                    fos = new FileOutputStream(tmp, false);
+                    byte[] buf = new byte[16384];
+                    long written = 0L;
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        written += n;
+                        if (written > streamCacheLimitBytes) {
+                            return;
+                        }
+                        fos.write(buf, 0, n);
+                    }
+                    fos.flush();
+                    fos.close();
+                    fos = null;
+
+                    if (written > 0L) {
+                        synchronized (diskCacheLock) {
+                            if (target.exists()) target.delete();
+                            if (tmp.renameTo(target)) {
+                                target.setLastModified(System.currentTimeMillis());
+                            }
+                        }
+                        trimDiskStreamCache(streamCacheLimitBytes);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (fos != null) {
+                        try {
+                            fos.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    if (tmp.exists()) {
+                        tmp.delete();
+                    }
+                    if (conn != null) conn.disconnect();
+                    cachingInFlight.remove(fileId);
+                }
+            }
+        });
+    }
+
+    private void serveNativeDownloadSave(OutputStream out, byte[] body) throws IOException {
+        if (appContext == null) {
+            sendJson(out, 500, "{\"ok\":false,\"error\":\"App context unavailable\"}", false);
+            return;
+        }
+        HttpURLConnection conn = null;
+        try {
+            JSONObject json = body != null && body.length > 0
+                    ? new JSONObject(new String(body, StandardCharsets.UTF_8))
+                    : new JSONObject();
+            String rawUrl = json.optString("url", "").trim();
+            String rawFileName = json.optString("fileName", "skytunes-track.mp3").trim();
+            String rawMime = json.optString("mimeType", "").trim();
+            if (rawUrl.isEmpty()) {
+                sendJson(out, 400, "{\"ok\":false,\"error\":\"Missing url\"}", false);
+                return;
+            }
+
+            String safeName = rawFileName.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1f]", "_").trim();
+            if (safeName.isEmpty()) safeName = "skytunes-track.mp3";
+            String resolvedUrl = (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"))
+                    ? rawUrl
+                    : ("http://127.0.0.1:" + getPort() + (rawUrl.startsWith("/") ? "" : "/") + rawUrl);
+
+            conn = (HttpURLConnection) new URL(resolvedUrl).openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(60000);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                sendJson(out, 502, "{\"ok\":false,\"error\":\"HTTP " + code + "\"}", false);
+                return;
+            }
+            String headerMime = conn.getContentType();
+            String effMime = (headerMime != null && headerMime.startsWith("audio/"))
+                    ? headerMime.split(";")[0].trim()
+                    : (!rawMime.isEmpty() ? rawMime : guessAudioMime(safeName));
+
+            InputStream in = new BufferedInputStream(conn.getInputStream());
+            long savedBytes = -1L;
+
+            Uri customDocUri = SkytunesAutoSaveHelper.createDocumentUriInCustomFolder(
+                    appContext, safeName, effMime);
+            if (customDocUri != null) {
+                savedBytes = SkytunesAutoSaveHelper.writeStreamToDocumentUri(appContext, customDocUri, in);
+            }
+            if (savedBytes < 0L && Build.VERSION.SDK_INT >= 29) {
+                savedBytes = writeStreamViaMediaStoreDownloads(in, safeName, effMime);
+            }
+            if (savedBytes < 0L) {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                File targetDir = new File(dir, "Skytunes");
+                if (!targetDir.exists()) targetDir.mkdirs();
+                File outFile = new File(targetDir, safeName);
+                if (!targetDir.canWrite()) {
+                    File appDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (appDir != null) {
+                        if (!appDir.exists()) appDir.mkdirs();
+                        outFile = new File(appDir, safeName);
+                    }
+                }
+                FileOutputStream fos = null;
+                try {
+                    fos = new FileOutputStream(outFile, false);
+                    byte[] buf = new byte[16384];
+                    long total = 0L;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                        total += n;
+                    }
+                    fos.flush();
+                    savedBytes = total;
+                    MediaScannerConnection.scanFile(
+                            appContext,
+                            new String[]{outFile.getAbsolutePath()},
+                            new String[]{effMime},
+                            null);
+                } finally {
+                    if (fos != null) fos.close();
+                }
+            }
+
+            if (savedBytes > 0L) {
+                JSONObject okObj = new JSONObject();
+                okObj.put("ok", true);
+                okObj.put("fileName", safeName);
+                okObj.put("byteSize", savedBytes);
+                sendJson(out, 200, okObj.toString(), false);
+            } else {
+                sendJson(out, 500, "{\"ok\":false,\"error\":\"Unable to save audio to Downloads/Skytunes\"}", false);
+            }
+        } catch (Throwable err) {
+            try {
+                JSONObject errObj = new JSONObject();
+                errObj.put("ok", false);
+                errObj.put("error", err.getMessage() != null ? err.getMessage() : "Save error");
+                sendJson(out, 500, errObj.toString(), false);
+            } catch (Throwable ignored) {
+                sendJson(out, 500, "{\"ok\":false}", false);
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private long writeStreamViaMediaStoreDownloads(InputStream in, String fileName, String mimeType) {
+        try {
+            Class<?> downloadsClass = Class.forName("android.provider.MediaStore$Downloads");
+            Field uriField = downloadsClass.getField("EXTERNAL_CONTENT_URI");
+            Uri collection = (Uri) uriField.get(null);
+
+            ContentValues values = new ContentValues();
+            values.put("_display_name", fileName);
+            values.put("mime_type", mimeType);
+            values.put("relative_path", Environment.DIRECTORY_DOWNLOADS + "/Skytunes");
+            values.put("is_pending", 1);
+
+            ContentResolver resolver = appContext.getContentResolver();
+            Uri itemUri = resolver.insert(collection, values);
+            if (itemUri == null) return -1L;
+
+            OutputStream os = resolver.openOutputStream(itemUri);
+            if (os == null) return -1L;
+            long total = 0L;
+            try {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    os.write(buf, 0, n);
+                    total += n;
+                }
+                os.flush();
+            } finally {
+                os.close();
+            }
+
+            ContentValues finishValues = new ContentValues();
+            finishValues.put("is_pending", 0);
+            resolver.update(itemUri, finishValues, null, null);
+            return total;
+        } catch (Throwable ignored) {
+            return -1L;
+        }
     }
 }

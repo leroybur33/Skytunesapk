@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -26,7 +26,7 @@ interface ActivityViewProps {
   onRemoveTrackIds: (ids: string[]) => void;
 }
 
-export const ActivityView: React.FC<ActivityViewProps> = ({
+const ActivityViewComponent: React.FC<ActivityViewProps> = ({
   tracks,
   favoriteTrackIds,
   history,
@@ -100,25 +100,25 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
 
         {/* Summary Metrics Row */}
         <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="rounded-xl bg-slate-50/80 p-3.5 dark:bg-slate-950/60">
             <p className="text-xs text-slate-500 dark:text-slate-400">Total Listening Time</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums neon-text">
               {formatListeningDuration(stats.totalListeningSec)}
             </p>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="rounded-xl bg-slate-50/80 p-3.5 dark:bg-slate-950/60">
             <p className="text-xs text-slate-500 dark:text-slate-400">Tracks Streamed</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-50">
               {totalPlaysCount}
             </p>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="rounded-xl bg-slate-50/80 p-3.5 dark:bg-slate-950/60">
             <p className="text-xs text-slate-500 dark:text-slate-400">Favorites Liked</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-50">
               {favoriteTrackIds.length}
             </p>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="rounded-xl bg-slate-50/80 p-3.5 dark:bg-slate-950/60">
             <p className="text-xs text-slate-500 dark:text-slate-400">Library Duplicates</p>
             <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-50">
               {duplicateRemoveIds.length}
@@ -129,7 +129,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
         {/* Top Artists & Top Songs Columns */}
         <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
           {/* Top Artists */}
-          <div className="rounded-xl border border-slate-200/80 p-4 dark:border-slate-800/80">
+          <div className="border-t border-slate-200/80 pt-4 lg:border-t-0 lg:pt-0 dark:border-slate-800/80">
             <h2 className="flex items-center gap-1.5 font-display text-sm font-bold text-slate-900 dark:text-slate-50">
               <Sparkles className="h-4 w-4 neon-text" />
               <span>Top Artists</span>
@@ -152,8 +152,8 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                     </div>
                     <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
-                        className="neon-bg h-full rounded-full transition-all"
-                        style={{ width: `${item.pct}%` }}
+                        className="neon-bg h-full w-full origin-left rounded-full will-change-transform transition-transform duration-300"
+                        style={{ transform: `scaleX(${Math.max(0.06, item.pct / 100)})` }}
                       />
                     </div>
                   </div>
@@ -163,7 +163,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
           </div>
 
           {/* Top Songs */}
-          <div className="rounded-xl border border-slate-200/80 p-4 dark:border-slate-800/80">
+          <div className="border-t border-slate-200/80 pt-4 lg:border-t-0 lg:border-l lg:pl-5 lg:pt-0 dark:border-slate-800/80">
             <h2 className="flex items-center gap-1.5 font-display text-sm font-bold text-slate-900 dark:text-slate-50">
               <Activity className="h-4 w-4 neon-text" />
               <span>Top Songs</span>
@@ -236,13 +236,13 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
               No playback history yet. Start listening to log your sessions here.
             </p>
           ) : (
-            <div className="mt-3 max-h-96 divide-y divide-slate-200/70 overflow-y-auto dark:divide-slate-800/70">
+            <div className="skytunes-scroll mt-3 max-h-96 divide-y divide-slate-200/70 overflow-y-auto dark:divide-slate-800/70">
               {history.map((entry) => {
                 const liveTrack = trackById.get(entry.trackId);
                 return (
                   <div
                     key={entry.id}
-                    className="flex items-center justify-between gap-3 py-2.5"
+                    className="skytunes-fast-row flex items-center justify-between gap-3 py-2.5"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-3">
                       <img
@@ -289,6 +289,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                 {duplicateGroups.length === 0
                   ? 'Library is clean — no duplicate songs detected.'
                   : `${duplicateGroups.length} duplicate song group(s) found`}
+                {' · On-Device music and Cloud Storage music are kept strictly separate.'}
               </p>
             </div>
             {duplicateRemoveIds.length > 0 && (
@@ -313,7 +314,7 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
               <Clock className="h-7 w-7 text-slate-400" />
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Every track across your mounted folders has a unique title/artist signature.
+                Every track across your mounted folders has a unique title/artist signature within its storage scope.
               </p>
             </div>
           ) : (
@@ -323,9 +324,14 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
                   key={group.key}
                   className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50"
                 >
-                  <p className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
-                    {group.label} · {group.tracks.length} copies
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {group.label} · {group.tracks.length} copies
+                    </p>
+                    <span className="font-mono text-[10px] font-semibold text-cyan-600 dark:text-cyan-400 shrink-0">
+                      {group.storageBucket === 'device' ? 'On-Device Folder' : 'Cloud Storage'}
+                    </span>
+                  </div>
                   <div className="mt-2 divide-y divide-slate-200/70 dark:divide-slate-800/70">
                     {group.tracks.map((copy, copyIdx) => (
                       <div
@@ -360,3 +366,6 @@ export const ActivityView: React.FC<ActivityViewProps> = ({
     </div>
   );
 };
+
+export const ActivityView = memo(ActivityViewComponent);
+

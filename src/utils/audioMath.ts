@@ -1,4 +1,13 @@
-import type { EqPreset, NeonPreset, SkytunesSettings } from '../types/skytunes';
+import type {
+  AudioOutputProfile,
+  AudioOutputRoute,
+  AudioOutputTarget,
+  DetectedAudioOutputType,
+  EqPreset,
+  NeonPreset,
+  SkytunesSettings,
+  TrackAudioSpecs,
+} from '../types/skytunes';
 
 export const EQ_BANDS = [
   { freq: 32, label: '32' },
@@ -14,16 +23,19 @@ export const EQ_BANDS = [
 ] as const;
 
 export const DEFAULT_EQ_PRESETS: EqPreset[] = [
-  { id: 'flat', name: 'Flat Reference', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { id: 'flat', name: 'Flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
   { id: 'bass-boost', name: 'Bass Boost', gains: [7, 6, 4.5, 2, 0.5, 0, 0, 0, 0, 0] },
   { id: 'rock', name: 'Rock', gains: [4.5, 3.5, 1.5, -1, -2, 0, 2.5, 4, 5, 4.5] },
+  { id: 'vocal-clarity', name: 'Vocal', gains: [-2, -1.5, 0, 2, 4, 4.5, 3.5, 2, 1, 0] },
+  { id: 'treble', name: 'Treble', gains: [-1, -0.5, 0, 0, 0.5, 1.5, 3, 5, 6.5, 7] },
+  { id: 'edm-club', name: 'EDM / Club', gains: [7.5, 6, 3.5, 0, -1.5, 0.5, 2.5, 4.5, 5.5, 4] },
   { id: 'hip-hop', name: 'Hip-Hop', gains: [6.5, 5.5, 3.5, 1, -1, -0.5, 1, 2.5, 3.5, 3] },
-  { id: 'vocal-clarity', name: 'Vocal Clarity', gains: [-2, -1.5, 0, 2, 4, 4.5, 3.5, 2, 1, 0] },
-  { id: 'alien-sub', name: 'Alien Sub-Bass', gains: [6.5, 5.5, 3.5, 1.5, 0, 0, 1, 2, 3, 2.5] },
-  { id: 'hyperdrive', name: 'Hyperdrive', gains: [4.5, 3.5, 1.5, -1, -1.5, 1, 3, 4.5, 5, 4] },
-  { id: 'nebula-warmth', name: 'Nebula Warmth', gains: [3.5, 4, 3, 1.5, 0.5, -0.5, -1, -1.5, -2, -2.5] },
-  { id: 'cockpit-crisp', name: 'Cockpit Crisp', gains: [2, 1.5, 0, -0.5, 0, 1.5, 3, 4.5, 5.5, 5] },
+  { id: 'acoustic', name: 'Acoustic Studio', gains: [2.5, 2, 1, 0, 1.5, 2, 2.5, 3, 2.5, 1.5] },
+  { id: 'late-night', name: 'Late Night', gains: [3, 2, 0.5, -0.5, 0, 1, 1.5, 0.5, -1, -2] },
+  { id: 'podcast-voice', name: 'Spoken / Podcast', gains: [-6, -4, -1.5, 1, 3.5, 4.5, 4, 2, 0, -2] },
 ];
+
+export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
 export const NEON_PRESETS: NeonPreset[] = [
   { id: 'ion-cyan', name: 'Ion Cyan', hex: '#00F0FF' },
@@ -33,23 +45,193 @@ export const NEON_PRESETS: NeonPreset[] = [
   { id: 'crimson-warp', name: 'Crimson Warp', hex: '#FF3366' },
 ];
 
+export const DEFAULT_OUTPUT_PROFILES: Record<AudioOutputRoute, AudioOutputProfile> = {
+  speaker: {
+    eqEnabled: true,
+    activeEqPresetId: 'flat',
+    eqGains: [...DEFAULT_EQ_PRESETS[0].gains],
+    eqPreampDb: 0,
+    bassBoostStrength: 0,
+    virtualizerStrength: 0,
+    volumeNormalization: true,
+    spatializerEnabled: false,
+    headTrackingEnabled: false,
+  },
+  bluetooth: {
+    eqEnabled: true,
+    activeEqPresetId: 'bass-boost',
+    eqGains: [...DEFAULT_EQ_PRESETS[1].gains],
+    eqPreampDb: 0,
+    bassBoostStrength: 350,
+    virtualizerStrength: 250,
+    volumeNormalization: true,
+    spatializerEnabled: true,
+    headTrackingEnabled: false,
+  },
+  headphones: {
+    eqEnabled: true,
+    activeEqPresetId: 'flat',
+    eqGains: [...DEFAULT_EQ_PRESETS[0].gains],
+    eqPreampDb: 0,
+    bassBoostStrength: 200,
+    virtualizerStrength: 450,
+    volumeNormalization: true,
+    spatializerEnabled: true,
+    headTrackingEnabled: true,
+  },
+};
+
 export const DEFAULT_SETTINGS: SkytunesSettings = {
   themeMode: 'auto',
   neonColorHex: '#00F0FF',
   pulseSpeed: 1.0,
-  crossfadeSeconds: 4,
+  crossfadeSeconds: 0, // 0 = Gapless
   streamQuality: 'lossless',
   lowPowerBackground: true,
   volumeNormalization: true,
+  streamCacheEnabled: true,
+  streamCacheLimitMb: 500,
   eqEnabled: true,
-  activeEqPresetId: 'bass-boost',
-  eqGains: [...DEFAULT_EQ_PRESETS[1].gains],
+  activeEqPresetId: 'flat',
+  eqGains: [...DEFAULT_EQ_PRESETS[0].gains],
+  eqPreampDb: 0,
+  stereoBalance: 0,
+  playbackRate: 1,
+  visualizerStyle: 'bars',
   customEqPresets: [],
+  firestickMode: false,
+  bassBoostStrength: 0,
+  virtualizerStrength: 0,
+  spatializerEnabled: false,
+  headTrackingEnabled: false,
+  perOutputMemoryEnabled: true,
+  audioOutputTarget: 'auto',
+  perOutputProfiles: {
+    speaker: { ...DEFAULT_OUTPUT_PROFILES.speaker, eqGains: [...DEFAULT_OUTPUT_PROFILES.speaker.eqGains] },
+    bluetooth: { ...DEFAULT_OUTPUT_PROFILES.bluetooth, eqGains: [...DEFAULT_OUTPUT_PROFILES.bluetooth.eqGains] },
+    headphones: { ...DEFAULT_OUTPUT_PROFILES.headphones, eqGains: [...DEFAULT_OUTPUT_PROFILES.headphones.eqGains] },
+  },
 };
 
 export function clampEqGain(db: number): number {
   if (!Number.isFinite(db)) return 0;
   return Math.max(-12, Math.min(12, Math.round(db * 2) / 2));
+}
+
+export function clampAudioFxStrength(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(1000, Math.round(val)));
+}
+
+export function clampPercent(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+export function clampCrossfadeSeconds(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
+  return Math.max(0, Math.min(12, Math.round(seconds)));
+}
+
+export function clampStereoBalance(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(-1, Math.min(1, Math.round(val * 20) / 20));
+}
+
+export function clampPlaybackRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1;
+  return Math.max(0.5, Math.min(2, Math.round(rate * 100) / 100));
+}
+
+export function dbToLinearGain(db: number): number {
+  const clamped = clampEqGain(db);
+  return Number(Math.pow(10, clamped / 20).toFixed(4));
+}
+
+export interface EqCurvePoint {
+  bandIndex: number;
+  freqLabel: string;
+  gainDb: number;
+  x: number;
+  y: number;
+}
+
+export function computeEqCurvePoints(
+  gains: number[],
+  width = 560,
+  height = 140,
+  padX = 20,
+  padY = 14
+): EqCurvePoint[] {
+  const usableW = Math.max(1, width - padX * 2);
+  const usableH = Math.max(1, height - padY * 2);
+  return EQ_BANDS.map((band, idx) => {
+    const gainDb = clampEqGain(gains[idx] ?? 0);
+    const x = (idx / (EQ_BANDS.length - 1)) * usableW + padX;
+    const normalized = (12 - gainDb) / 24;
+    const y = normalized * usableH + padY;
+    return {
+      bandIndex: idx,
+      freqLabel: band.label,
+      gainDb,
+      x: Number(x.toFixed(1)),
+      y: Number(y.toFixed(1)),
+    };
+  });
+}
+
+export function svgYToEqGain(
+  y: number,
+  height = 140,
+  padY = 14
+): number {
+  const usableH = Math.max(1, height - padY * 2);
+  const ratio = Math.max(0, Math.min(1, (y - padY) / usableH));
+  return clampEqGain(12 - ratio * 24);
+}
+
+/**
+ * Interpolate 10-band EQ dB gains onto an arbitrary hardware Equalizer band layout
+ * (e.g., 5-band Android Qualcomm/MediaTek DSP: 60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz).
+ * Uses log-frequency linear interpolation and clamps cleanly to device min/max dB range.
+ */
+export function mapEqBandsToHardware(
+  gains10: number[],
+  centerFreqsHz: number[],
+  minDb = -15,
+  maxDb = 15,
+  preampDb = 0
+): number[] {
+  if (!Array.isArray(centerFreqsHz) || centerFreqsHz.length === 0) {
+    return [];
+  }
+  const safeGains = Array.from({ length: EQ_BANDS.length }, (_, i) => clampEqGain(gains10[i] ?? 0));
+  const safePreamp = clampEqGain(preampDb);
+  const bandLogs = EQ_BANDS.map((b) => Math.log2(b.freq));
+
+  return centerFreqsHz.map((rawHz) => {
+    const hz = Math.max(20, Math.min(20000, Number(rawHz) || 1000));
+    const logHz = Math.log2(hz);
+
+    let interpolated = 0;
+    if (logHz <= bandLogs[0]) {
+      interpolated = safeGains[0];
+    } else if (logHz >= bandLogs[bandLogs.length - 1]) {
+      interpolated = safeGains[safeGains.length - 1];
+    } else {
+      for (let i = 0; i < bandLogs.length - 1; i++) {
+        if (logHz >= bandLogs[i] && logHz <= bandLogs[i + 1]) {
+          const span = bandLogs[i + 1] - bandLogs[i];
+          const t = span > 0 ? (logHz - bandLogs[i]) / span : 0;
+          interpolated = safeGains[i] * (1 - t) + safeGains[i + 1] * t;
+          break;
+        }
+      }
+    }
+
+    const combined = interpolated + safePreamp;
+    return Number(Math.max(minDb, Math.min(maxDb, combined)).toFixed(2));
+  });
 }
 
 const BASS_INDICES = [0, 1, 2];
@@ -108,6 +290,131 @@ export function calculateCrossfadeGains(
   };
 }
 
+export interface CrossfadeSchedule {
+  mode: 'gapless' | 'crossfade';
+  effectiveSeconds: number;
+  triggerAtRemainingSec: number;
+  preloadLeadSec: number;
+}
+
+export function computeCrossfadeSchedule(
+  requestedSec: number,
+  trackDurationSec: number
+): CrossfadeSchedule {
+  const clamped = clampCrossfadeSeconds(requestedSec);
+  const dur = Number.isFinite(trackDurationSec) ? Math.max(0, trackDurationSec) : 0;
+
+  if (clamped === 0 || (dur > 0 && dur <= clamped + 2)) {
+    return {
+      mode: 'gapless',
+      effectiveSeconds: 0,
+      triggerAtRemainingSec: 0,
+      preloadLeadSec: dur > 0 ? Math.min(5, Math.max(1, dur * 0.25)) : 4,
+    };
+  }
+
+  return {
+    mode: 'crossfade',
+    effectiveSeconds: clamped,
+    triggerAtRemainingSec: clamped,
+    preloadLeadSec: Math.min(dur * 0.5, clamped + 4),
+  };
+}
+
+export interface NormalizationGainResult {
+  appliedGainDb: number;
+  linearGain: number;
+  loudnessEnhancerMb: number;
+  limiterCeilingDb: number;
+  clippedLimited: boolean;
+}
+
+/**
+ * ReplayGain-style normalization gain calculation with hard peak-safety ceiling.
+ * Uses track ReplayGain tags when present, otherwise applies gentle -14 LUFS loudness compensation
+ * for LoudnessEnhancer (Android) and DynamicsCompressor + Gain (Web Audio).
+ */
+export function calculateNormalizationGainDb(input: {
+  enabled: boolean;
+  trackGainDb?: number;
+  trackPeak?: number;
+  measuredIntegratedLufs?: number;
+  targetLufs?: number;
+  preampDb?: number;
+  maxBoostDb?: number;
+  maxCutDb?: number;
+}): NormalizationGainResult {
+  if (!input.enabled) {
+    return {
+      appliedGainDb: 0,
+      linearGain: 1,
+      loudnessEnhancerMb: 0,
+      limiterCeilingDb: 0,
+      clippedLimited: false,
+    };
+  }
+
+  const targetLufs = Number.isFinite(input.targetLufs) ? Number(input.targetLufs) : -14;
+  const maxBoostDb = Number.isFinite(input.maxBoostDb) ? Math.max(0, Number(input.maxBoostDb)) : 6;
+  const maxCutDb = Number.isFinite(input.maxCutDb) ? Math.min(0, Number(input.maxCutDb)) : -12;
+  const preampDb = clampEqGain(input.preampDb ?? 0);
+
+  let desiredDb = 3.0; // Default conservative LoudnessEnhancer boost when track lacks RG metadata
+  if (Number.isFinite(input.trackGainDb)) {
+    desiredDb = Number(input.trackGainDb) + preampDb;
+  } else if (Number.isFinite(input.measuredIntegratedLufs)) {
+    desiredDb = targetLufs - Number(input.measuredIntegratedLufs) + preampDb;
+  } else {
+    desiredDb = 3.0 + preampDb * 0.5;
+  }
+
+  let boundedDb = Math.max(maxCutDb, Math.min(maxBoostDb, desiredDb));
+  let clippedLimited = false;
+
+  if (Number.isFinite(input.trackPeak) && Number(input.trackPeak) > 0) {
+    const peak = Number(input.trackPeak);
+    const maxSafeDbBeforeClip = -20 * Math.log10(peak) - 0.5; // keep -0.5 dBFS headroom
+    if (boundedDb > maxSafeDbBeforeClip) {
+      boundedDb = Math.max(maxCutDb, maxSafeDbBeforeClip);
+      clippedLimited = true;
+    }
+  }
+
+  const appliedGainDb = Number(boundedDb.toFixed(2));
+  const linearGain = Number(Math.pow(10, appliedGainDb / 20).toFixed(4));
+  const loudnessEnhancerMb = Math.max(0, Math.min(800, Math.round(Math.max(0, appliedGainDb) * 100)));
+
+  return {
+    appliedGainDb,
+    linearGain,
+    loudnessEnhancerMb,
+    limiterCeilingDb: -1.0,
+    clippedLimited,
+  };
+}
+
+export function dbGainToLoudnessEnhancerMb(gainDb: number): number {
+  if (!Number.isFinite(gainDb) || gainDb <= 0) return 0;
+  return Math.max(0, Math.min(800, Math.round(gainDb * 100)));
+}
+
+export function computeSleepTimerFadeFactor(
+  remainingMs: number,
+  fadeWindowMs = 15000,
+  fadeOutEnabled = true
+): number {
+  if (!fadeOutEnabled) return 1;
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return 0;
+  if (fadeWindowMs <= 0 || remainingMs >= fadeWindowMs) return 1;
+  return Number(Math.max(0, Math.min(1, remainingMs / fadeWindowMs)).toFixed(4));
+}
+
+export function computeRemainingSleepSec(endsAtMs: number | null, nowMs: number): number | null {
+  if (endsAtMs == null || !Number.isFinite(endsAtMs)) return null;
+  const rem = Math.ceil((endsAtMs - nowMs) / 1000);
+  return Math.max(0, rem);
+}
+
 export function hexToRgbTriplet(hex: string): string {
   const clean = hex.replace('#', '').trim();
   if (!/^[0-9a-fA-F]{6}$/.test(clean)) {
@@ -151,4 +458,291 @@ export function formatDuration(seconds: number): string {
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function formatTotalRuntime(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) {
+    return '';
+  }
+  const minsTotal = Math.round(totalSeconds / 60);
+  if (minsTotal < 60) {
+    return `${Math.max(1, minsTotal)}m`;
+  }
+  const hrs = Math.floor(minsTotal / 60);
+  const mins = minsTotal % 60;
+  return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+}
+
+export interface EqHeadroomStatus {
+  peakBandDb: number;
+  combinedPeakDb: number;
+  recommendedPreampDb: number;
+  isClippingRisk: boolean;
+  summaryText: string;
+}
+
+export function computeEqHeadroomStatus(
+  eqEnabled: boolean,
+  gains: number[],
+  preampDb: number
+): EqHeadroomStatus {
+  if (!eqEnabled) {
+    return {
+      peakBandDb: 0,
+      combinedPeakDb: 0,
+      recommendedPreampDb: 0,
+      isClippingRisk: false,
+      summaryText: 'Bypassed · Flat signal',
+    };
+  }
+  const clampedGains = Array.from({ length: EQ_BANDS.length }, (_, i) => clampEqGain(gains[i] ?? 0));
+  const clampedPreamp = clampEqGain(preampDb);
+  const peakBandDb = Math.max(0, ...clampedGains);
+  const minBandDb = Math.min(0, ...clampedGains);
+  const combinedPeakDb = Number((peakBandDb + clampedPreamp).toFixed(1));
+  const recommendedPreampDb = clampEqGain(-peakBandDb * 0.65);
+  const isClippingRisk = combinedPeakDb > 9;
+  const maxAbs = Math.max(Math.abs(peakBandDb), Math.abs(minBandDb));
+
+  let summaryText = 'Flat curve';
+  if (maxAbs > 0) {
+    const bassAvg = clampEqGain((clampedGains[0] + clampedGains[1] + clampedGains[2]) / 3);
+    const trebleAvg = clampEqGain((clampedGains[7] + clampedGains[8] + clampedGains[9]) / 3);
+    const parts: string[] = [];
+    if (Math.abs(bassAvg) >= 1) parts.push(`Bass ${bassAvg > 0 ? `+${bassAvg}` : bassAvg} dB`);
+    if (Math.abs(trebleAvg) >= 1) parts.push(`Treble ${trebleAvg > 0 ? `+${trebleAvg}` : trebleAvg} dB`);
+    if (parts.length === 0) parts.push(`Peak ${peakBandDb > 0 ? `+${peakBandDb}` : minBandDb} dB`);
+    if (clampedPreamp !== 0) parts.push(`Preamp ${clampedPreamp > 0 ? `+${clampedPreamp}` : clampedPreamp} dB`);
+    summaryText = parts.join(' · ');
+  } else if (clampedPreamp !== 0) {
+    summaryText = `Preamp ${clampedPreamp > 0 ? `+${clampedPreamp}` : clampedPreamp} dB`;
+  }
+
+  return {
+    peakBandDb,
+    combinedPeakDb,
+    recommendedPreampDb,
+    isClippingRisk,
+    summaryText,
+  };
+}
+
+export function getEqPresetDisplayName(
+  activePresetId: string,
+  presets: EqPreset[]
+): string {
+  const match = presets.find((p) => p.id === activePresetId);
+  return match ? match.name : 'Custom Curve';
+}
+
+export interface AudioOutputTargetDef {
+  id: AudioOutputTarget;
+  name: string;
+  hint: string;
+}
+
+export const AUDIO_OUTPUT_TARGET_DEFS: AudioOutputTargetDef[] = [
+  { id: 'auto', name: 'Auto Detect', hint: 'Automatically switches profile based on connected output' },
+  { id: 'headphones', name: 'Wired Headphones', hint: 'Profile remembered for wired headsets & DACs' },
+  { id: 'bluetooth', name: 'Bluetooth Audio', hint: 'Profile remembered for Bluetooth headphones & speakers' },
+  { id: 'speaker', name: 'Device Speaker', hint: 'Profile remembered for built-in device speakers' },
+];
+
+export function resolveEffectiveOutputTarget(
+  target: AudioOutputTarget,
+  detected: DetectedAudioOutputType = 'speaker'
+): DetectedAudioOutputType {
+  if (target === 'headphones' || target === 'bluetooth' || target === 'speaker') {
+    return target;
+  }
+  return detected;
+}
+
+export interface ComputedAudioFxDspParams {
+  effectiveOutput: DetectedAudioOutputType;
+  bassBoostStrength: number; // 0..1000
+  virtualizerStrength: number; // 0..1000
+  subBassDb: number; // 0..6 dB for Web Audio lowshelf
+  stereoWidth: number; // 1.0..1.65 for Web Audio M/S matrix
+  crossfeedGain: number;
+  levelerThresholdDb: number;
+  levelerRatio: number;
+  makeupGain: number;
+  loudnessTargetMb: number; // 0..800 for Android LoudnessEnhancer
+  spatializerEnabled: boolean;
+  headTrackingEnabled: boolean;
+  stereoBalance: number;
+  summaryLabel: string;
+}
+
+export function computeAudioFxDspParams(
+  settings: Pick<
+    SkytunesSettings,
+    | 'bassBoostStrength'
+    | 'virtualizerStrength'
+    | 'volumeNormalization'
+    | 'spatializerEnabled'
+    | 'headTrackingEnabled'
+    | 'audioOutputTarget'
+    | 'stereoBalance'
+  >,
+  detectedOutput: DetectedAudioOutputType = 'speaker'
+): ComputedAudioFxDspParams {
+  const effectiveOutput = resolveEffectiveOutputTarget(settings.audioOutputTarget, detectedOutput);
+  const bassBoostStrength = clampAudioFxStrength(settings.bassBoostStrength);
+  const virtualizerStrength = clampAudioFxStrength(settings.virtualizerStrength);
+  const bassFrac = bassBoostStrength / 1000;
+  const virtFrac = virtualizerStrength / 1000;
+
+  const subBassDb = Number((bassFrac * 6.0).toFixed(2));
+  const stereoWidth = Number((1.0 + virtFrac * 0.55).toFixed(3));
+  const crossfeedGain =
+    effectiveOutput === 'speaker'
+      ? Number((virtFrac * 0.04).toFixed(3))
+      : Number((virtFrac * 0.14).toFixed(3));
+
+  const norm = calculateNormalizationGainDb({ enabled: Boolean(settings.volumeNormalization) });
+
+  const outputLabel =
+    effectiveOutput === 'bluetooth'
+      ? 'Bluetooth'
+      : effectiveOutput === 'headphones'
+        ? 'Wired'
+        : 'Speaker';
+
+  const activeParts: string[] = [outputLabel];
+  if (bassBoostStrength > 0) activeParts.push(`Bass ${Math.round(bassFrac * 100)}%`);
+  if (virtualizerStrength > 0) activeParts.push(`Virtualizer ${Math.round(virtFrac * 100)}%`);
+  if (settings.volumeNormalization) activeParts.push('Normalized');
+
+  return {
+    effectiveOutput,
+    bassBoostStrength,
+    virtualizerStrength,
+    subBassDb,
+    stereoWidth,
+    crossfeedGain,
+    levelerThresholdDb: settings.volumeNormalization ? -18 : 0,
+    levelerRatio: settings.volumeNormalization ? 4 : 1,
+    makeupGain: norm.linearGain,
+    loudnessTargetMb: norm.loudnessEnhancerMb,
+    spatializerEnabled: Boolean(settings.spatializerEnabled),
+    headTrackingEnabled: Boolean(settings.headTrackingEnabled),
+    stereoBalance: clampStereoBalance(settings.stereoBalance),
+    summaryLabel: activeParts.join(' · '),
+  };
+}
+
+export function extractOutputProfileFromSettings(settings: SkytunesSettings): AudioOutputProfile {
+  return {
+    eqEnabled: settings.eqEnabled,
+    activeEqPresetId: settings.activeEqPresetId,
+    eqGains: [...settings.eqGains],
+    eqPreampDb: settings.eqPreampDb,
+    bassBoostStrength: clampAudioFxStrength(settings.bassBoostStrength),
+    virtualizerStrength: clampAudioFxStrength(settings.virtualizerStrength),
+    volumeNormalization: settings.volumeNormalization,
+    spatializerEnabled: settings.spatializerEnabled,
+    headTrackingEnabled: settings.headTrackingEnabled,
+  };
+}
+
+export function switchOutputProfileInSettings(
+  current: SkytunesSettings,
+  previousRoute: AudioOutputRoute,
+  nextRoute: AudioOutputRoute
+): SkytunesSettings {
+  const savedPrevious = extractOutputProfileFromSettings(current);
+  const existingProfiles = current.perOutputProfiles || {};
+  const nextProfile = existingProfiles[nextRoute] || DEFAULT_OUTPUT_PROFILES[nextRoute];
+
+  return {
+    ...current,
+    eqEnabled: nextProfile.eqEnabled,
+    activeEqPresetId: nextProfile.activeEqPresetId,
+    eqGains: [...nextProfile.eqGains],
+    eqPreampDb: nextProfile.eqPreampDb,
+    bassBoostStrength: clampAudioFxStrength(nextProfile.bassBoostStrength),
+    virtualizerStrength: clampAudioFxStrength(nextProfile.virtualizerStrength),
+    volumeNormalization: nextProfile.volumeNormalization,
+    spatializerEnabled: nextProfile.spatializerEnabled,
+    headTrackingEnabled: nextProfile.headTrackingEnabled,
+    perOutputProfiles: {
+      ...existingProfiles,
+      [previousRoute]: savedPrevious,
+    },
+  };
+}
+
+export function computeSpatialMatrixWeights(stereoWidth: number): {
+  directW: number;
+  crossW: number;
+} {
+  const w = Number.isFinite(stereoWidth)
+    ? Math.max(1.0, Math.min(1.55, stereoWidth))
+    : 1.0;
+  return {
+    directW: Number((0.5 * (1 + w)).toFixed(4)),
+    crossW: Number((0.5 * (1 - w)).toFixed(4)),
+  };
+}
+
+export function formatTrackAudioSpecs(specs?: TrackAudioSpecs | null, mimeType?: string): string {
+  const parts: string[] = [];
+  if (specs?.codec) {
+    parts.push(specs.codec.toUpperCase());
+  } else if (mimeType) {
+    const clean = mimeType.split('/')[1]?.replace('mpeg', 'MP3').replace('mp4', 'AAC/M4A').replace('x-', '');
+    if (clean) parts.push(clean.toUpperCase());
+  }
+  if (specs?.bitrateKbps && specs.bitrateKbps > 0) {
+    parts.push(`${Math.round(specs.bitrateKbps)} kbps`);
+  }
+  if (specs?.sampleRateHz && specs.sampleRateHz > 0) {
+    const khz = specs.sampleRateHz / 1000;
+    parts.push(`${Number.isInteger(khz) ? khz : khz.toFixed(1)} kHz`);
+  }
+  if (specs?.channels && specs.channels > 0) {
+    parts.push(specs.channels === 1 ? 'Mono' : specs.channels === 2 ? 'Stereo' : `${specs.channels}ch`);
+  }
+  return parts.join(' · ');
+}
+
+export interface FailureSkipDecision {
+  shouldSkip: boolean;
+  nextConsecutiveFailures: number;
+  nextIndex: number;
+  statusMessage: string;
+}
+
+export function evaluateTrackFailureSkip(input: {
+  queueLength: number;
+  currentIndex: number;
+  consecutiveFailures: number;
+  maxConsecutiveFailures?: number;
+  trackTitle?: string;
+}): FailureSkipDecision {
+  const maxFailures = Math.max(
+    1,
+    Math.min(input.queueLength || 1, input.maxConsecutiveFailures ?? 5)
+  );
+  const nextFailures = input.consecutiveFailures + 1;
+  const label = input.trackTitle?.trim() || 'Track';
+
+  if (input.queueLength <= 1 || nextFailures >= maxFailures) {
+    return {
+      shouldSkip: false,
+      nextConsecutiveFailures: nextFailures,
+      nextIndex: -1,
+      statusMessage: `Playback stopped: "${label}" failed or is missing (${nextFailures} consecutive errors).`,
+    };
+  }
+
+  const nextIndex = (Math.max(0, input.currentIndex) + 1) % input.queueLength;
+  return {
+    shouldSkip: true,
+    nextConsecutiveFailures: nextFailures,
+    nextIndex,
+    statusMessage: `Skipped unavailable or corrupt track: "${label}"`,
+  };
 }

@@ -10,14 +10,21 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaDescription;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
+import android.media.audiofx.AudioEffect;
+import android.media.audiofx.BassBoost;
 import android.media.audiofx.Equalizer;
+import android.media.audiofx.Virtualizer;
+import android.media.audiofx.Visualizer;
 import android.media.browse.MediaBrowser;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -32,6 +39,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.service.media.MediaBrowserService;
 import android.util.Log;
+import android.util.LruCache;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -71,17 +79,24 @@ public class PlaybackService extends MediaBrowserService {
     public static final String ACTION_NATIVE_CONTROL = "app.skytunes.android.ACTION_NATIVE_CONTROL";
     public static final String ACTION_UPDATE_SETTINGS = "app.skytunes.android.ACTION_UPDATE_SETTINGS";
     public static final String ACTION_SET_NORMALIZATION = "app.skytunes.android.ACTION_SET_NORMALIZATION";
+    public static final String ACTION_SET_DOLBY_CONFIG = "app.skytunes.android.ACTION_SET_DOLBY_CONFIG";
+    public static final String ACTION_SET_AUDIO_FX_CONFIG = "app.skytunes.android.ACTION_SET_AUDIO_FX_CONFIG";
     public static final String ACTION_SET_SLEEP_TIMER = "app.skytunes.android.ACTION_SET_SLEEP_TIMER";
     public static final String ACTION_UPDATE_FAVORITE = "app.skytunes.android.ACTION_UPDATE_FAVORITE";
     public static final String ACTION_TOGGLE_FAVORITE = "app.skytunes.android.ACTION_TOGGLE_FAVORITE";
     public static final String ACTION_SYNC_WEB_STATE = "app.skytunes.android.ACTION_SYNC_WEB_STATE";
     public static final String ACTION_REQUEST_SYNC = "app.skytunes.android.ACTION_REQUEST_SYNC";
+    public static final String ACTION_REFRESH_VISUALIZER = "app.skytunes.android.ACTION_REFRESH_VISUALIZER";
+    public static final String ACTION_SET_VISUALIZER_ACTIVE = "app.skytunes.android.ACTION_SET_VISUALIZER_ACTIVE";
 
     public static final String BROADCAST_NATIVE_SNAPSHOT = "app.skytunes.android.BROADCAST_NATIVE_SNAPSHOT";
     public static final String BROADCAST_MEDIA_ACTION = "app.skytunes.android.BROADCAST_MEDIA_ACTION";
+    public static final String BROADCAST_FFT_DATA = "app.skytunes.android.BROADCAST_FFT_DATA";
     public static final String EXTRA_SNAPSHOT_JSON = "snapshotJson";
     public static final String EXTRA_ACTION_NAME = "actionName";
     public static final String EXTRA_ACTION_VALUE_MS = "valueMs";
+    public static final String EXTRA_FFT_BINS_JSON = "fftBinsJson";
+    public static final String EXTRA_VISUALIZER_ACTIVE = "visualizerActive";
     public static final String EXTRA_CONTROL_ACTION = "controlAction";
     public static final String EXTRA_CONTROL_VALUE_MS = "controlValueMs";
     public static final String EXTRA_QUEUE_FILE = "queueFile";
@@ -92,6 +107,8 @@ public class PlaybackService extends MediaBrowserService {
     public static final String EXTRA_EQ_ENABLED = "eqEnabled";
     public static final String EXTRA_EQ_GAINS_JSON = "eqGainsJson";
     public static final String EXTRA_NORMALIZATION_ENABLED = "normalizationEnabled";
+    public static final String EXTRA_DOLBY_CONFIG_JSON = "dolbyConfigJson";
+    public static final String EXTRA_AUDIO_FX_CONFIG_JSON = "audioFxConfigJson";
     public static final String EXTRA_SLEEP_MODE = "sleepMode";
     public static final String EXTRA_SLEEP_DURATION_MS = "sleepDurationMs";
     public static final String EXTRA_SLEEP_FADE_OUT = "sleepFadeOut";
@@ -103,8 +120,14 @@ public class PlaybackService extends MediaBrowserService {
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "skytunes_playback_v2";
     private static final String AUDIO_STATE_FILE = "skytunes_native_audio_state.json";
+    private static final String PLAYBACK_PREFS_NAME = "skytunes_prefs";
+    private static final String PREF_SHUFFLE_MODE = "shuffle_mode";
+    private static final String PREF_REPEAT_MODE = "repeat_mode";
+    private static final String PREF_AUDIO_FX_CONFIG_JSON = "audio_fx_config_json";
+    private static final String PREF_DOLBY_CONFIG_JSON = "dolby_config_json";
     private static final int[] EQ_BAND_FREQS = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
-    private static final long[] RETRY_BACKOFF_MS = {500L, 1000L, 1800L, 3000L, 4500L, 6000L, 8000L, 10000L, 12000L, 15000L, 15000L, 15000L};
+    private static final long[] RETRY_BACKOFF_MS = {450L, 900L, 1600L};
+    private static final int MAX_CONSECUTIVE_TRACK_FAILURES = 5;
 
     public interface MediaActionListener {
         void onMediaAction(String action, long valueMs);
@@ -132,6 +155,12 @@ public class PlaybackService extends MediaBrowserService {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService stateIoPool = Executors.newSingleThreadExecutor();
     private final Random random = new Random();
+    private final LruCache<String, Bitmap> artworkLruCache = new LruCache<String, Bitmap>(6 * 1024 * 1024) {
+        @Override
+        protected int sizeOf(String key, Bitmap value) {
+            return value == null ? 0 : value.getByteCount();
+        }
+    };
 
     private SkytunesLocalServer localServer;
     private PowerManager.WakeLock wakeLock;
@@ -142,25 +171,39 @@ public class PlaybackService extends MediaBrowserService {
     private Bitmap currentArtwork;
     private String currentArtworkUrl = "";
 
-    // Native dual-deck MediaPlayer engine
+    // Native dual-deck MediaPlayer engine + gapless chaining + AudioFX
     private final List<NativeTrackItem> queue = new ArrayList<NativeTrackItem>();
     private int queueIndex = -1;
     private MediaPlayer playerA;
     private MediaPlayer playerB;
     private Equalizer equalizer;
+    private BassBoost bassBoost;
+    private Virtualizer virtualizer;
     private Object loudnessEnhancer;
+    private Visualizer audioVisualizer;
     private int equalizerSessionId = -1;
     private int loudnessSessionId = -1;
+    private int bassBoostSessionId = -1;
+    private int virtualizerSessionId = -1;
+    private int visualizerSessionId = -1;
+    private boolean visualizerScreenOpen = false;
+    private boolean visualizerInitFailed = false;
+    private String visualizerError = "";
+    private long lastFftEmitElapsedMs = 0L;
     private char activeDeck = 'A';
     private boolean playerAPrepared = false;
     private boolean playerBPrepared = false;
+    private char gaplessNextDeck = 0;
+    private int gaplessNextTrackIndex = -1;
+    private String gaplessNextTrackId = "";
     private long playSessionSeq = 0L;
     private int streamRetryCount = 0;
     private int midStreamDropRetries = 0;
+    private int consecutiveErrorCount = 0;
     private boolean pendingNetworkRecovery = false;
     private long pendingSeekAfterPrepareMs = 0L;
 
-    // Crossfade, EQ, Normalization & Sleep Timer settings
+    // Crossfade, EQ, AudioFX (BassBoost, Virtualizer, LoudnessEnhancer, Spatializer) & Sleep Timer
     private boolean isCrossfading = false;
     private long crossfadeStartedAtMs = 0L;
     private long crossfadeDurationMs = 0L;
@@ -172,6 +215,20 @@ public class PlaybackService extends MediaBrowserService {
     private boolean eqEnabled = false;
     private boolean normalizationEnabled = true;
     private final float[] eqGains = new float[10];
+    private float eqPreampDb = 0.0f;
+    private int fxBassBoostStrength = 0;
+    private int fxVirtualizerStrength = 0;
+    private int fxLoudnessTargetMb = 300;
+    private boolean fxSpatializerEnabled = false;
+    private boolean fxHeadTrackingEnabled = false;
+    private float fxStereoBalance = 0.0f;
+    private String lastAudioFxConfigJson = "";
+
+    // Real Spatializer & audio hardware telemetry
+    private volatile String currentTrackSpecsTrackId = "";
+    private volatile JSONObject currentTrackSpecsJson = null;
+    private Object spatializerObj = null;
+
     private final Set<String> playedIdsInCycle = new HashSet<String>();
     private final List<String> recentTrackIds = new ArrayList<String>();
     private final List<Integer> shuffleHistoryIndices = new ArrayList<Integer>();
@@ -412,8 +469,43 @@ public class PlaybackService extends MediaBrowserService {
         registerSystemReceiverCompat(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         registerSystemReceiverCompat(connectivityReceiver, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
 
+        restorePlaybackModePrefs();
         restorePersistedAudioState();
         mainHandler.postDelayed(watchdogRunnable, 2500L);
+    }
+
+    private void restorePlaybackModePrefs() {
+        try {
+            android.content.SharedPreferences prefs = getSharedPreferences(PLAYBACK_PREFS_NAME, Context.MODE_PRIVATE);
+            String savedShuf = prefs.getString(PREF_SHUFFLE_MODE, "");
+            if ("off".equals(savedShuf) || "shuffle".equals(savedShuf) || "smart".equals(savedShuf)) {
+                shuffleMode = savedShuf;
+                shuffleEnabled = !"off".equals(savedShuf);
+            }
+            String savedRep = prefs.getString(PREF_REPEAT_MODE, "");
+            if ("off".equals(savedRep) || "all".equals(savedRep) || "one".equals(savedRep)) {
+                repeatMode = savedRep;
+            }
+            String savedFx = prefs.getString(PREF_AUDIO_FX_CONFIG_JSON, "");
+            if (savedFx == null || savedFx.isEmpty()) {
+                savedFx = prefs.getString(PREF_DOLBY_CONFIG_JSON, "");
+            }
+            if (savedFx != null && !savedFx.isEmpty()) {
+                applyAudioFxConfigJson(savedFx);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistPlaybackModePrefs() {
+        try {
+            getSharedPreferences(PLAYBACK_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_SHUFFLE_MODE, shuffleMode)
+                    .putString(PREF_REPEAT_MODE, repeatMode)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void registerSystemReceiverCompat(BroadcastReceiver receiver, IntentFilter filter) {
@@ -665,6 +757,13 @@ public class PlaybackService extends MediaBrowserService {
                 normalizationEnabled = intent.getBooleanExtra(EXTRA_NORMALIZATION_ENABLED, true);
                 applyLoudnessToActiveSession();
                 persistAudioStateAsync();
+            } else if (ACTION_SET_AUDIO_FX_CONFIG.equals(act) || ACTION_SET_DOLBY_CONFIG.equals(act)) {
+                String fxJson = intent.getStringExtra(EXTRA_AUDIO_FX_CONFIG_JSON);
+                if (fxJson == null || fxJson.isEmpty()) {
+                    fxJson = intent.getStringExtra(EXTRA_DOLBY_CONFIG_JSON);
+                }
+                applyAudioFxConfigJson(fxJson);
+                persistAudioStateAsync();
             } else if (ACTION_SET_SLEEP_TIMER.equals(act)) {
                 String mode = intent.getStringExtra(EXTRA_SLEEP_MODE);
                 long durMs = intent.getLongExtra(EXTRA_SLEEP_DURATION_MS, 0L);
@@ -723,11 +822,7 @@ public class PlaybackService extends MediaBrowserService {
                 }
             } else if (ACTION_UPDATE_SETTINGS.equals(act)) {
                 int cf = intent.getIntExtra(EXTRA_CROSSFADE_SEC, crossfadeSeconds);
-                boolean shuf = intent.getBooleanExtra(EXTRA_SHUFFLE, shuffleEnabled);
                 String shufMode = intent.getStringExtra(EXTRA_SHUFFLE_MODE);
-                if (shufMode == null || shufMode.isEmpty()) {
-                    shufMode = shuf ? ("smart".equals(shuffleMode) ? "smart" : "shuffle") : "off";
-                }
                 String rep = intent.getStringExtra(EXTRA_REPEAT);
                 boolean eqOn = intent.getBooleanExtra(EXTRA_EQ_ENABLED, eqEnabled);
                 String eqJson = intent.getStringExtra(EXTRA_EQ_GAINS_JSON);
@@ -745,6 +840,29 @@ public class PlaybackService extends MediaBrowserService {
                     );
                 }
             } else if (ACTION_REQUEST_SYNC.equals(act)) {
+                emitNativeSnapshot();
+            } else if (ACTION_SET_VISUALIZER_ACTIVE.equals(act)) {
+                visualizerScreenOpen = intent.getBooleanExtra(EXTRA_VISUALIZER_ACTIVE, false);
+                if (!visualizerScreenOpen) {
+                    releaseAudioVisualizer();
+                    visualizerInitFailed = false;
+                    visualizerError = "";
+                } else if (currentIsPlaying && hasRecordAudioPermission()) {
+                    MediaPlayer active = getPlayer(activeDeck);
+                    if (active != null && isDeckPrepared(activeDeck)) {
+                        attachAudioVisualizerIfPermitted(active.getAudioSessionId());
+                    }
+                }
+                emitNativeSnapshot();
+            } else if (ACTION_REFRESH_VISUALIZER.equals(act)) {
+                if (visualizerScreenOpen && currentIsPlaying && hasRecordAudioPermission()) {
+                    MediaPlayer active = getPlayer(activeDeck);
+                    if (active != null && isDeckPrepared(activeDeck)) {
+                        attachAudioVisualizerIfPermitted(active.getAudioSessionId());
+                    }
+                } else if (!hasRecordAudioPermission() || !visualizerScreenOpen) {
+                    releaseAudioVisualizer();
+                }
                 emitNativeSnapshot();
             } else if (ACTION_WATCHDOG_PING.equals(act)) {
                 if (nativeEngineActive && !explicitlyStopped && (currentIsPlaying || currentIsBuffering)) {
@@ -863,8 +981,9 @@ public class PlaybackService extends MediaBrowserService {
         pausedByTransientFocusLoss = false;
         playSessionSeq++;
         clearCrossfadeState();
+        cancelGaplessNextPlayer();
         mainHandler.removeCallbacks(tickerRunnable);
-        releaseEqualizer();
+        releaseAudioEffects();
         releasePlayer('A');
         releasePlayer('B');
         clearPersistedPlayingFlag();
@@ -906,9 +1025,13 @@ public class PlaybackService extends MediaBrowserService {
         boolean shouldResurrect = nativeEngineActive && !explicitlyStopped && (currentIsPlaying || currentIsBuffering);
         instance = null;
         mainHandler.removeCallbacksAndMessages(null);
-        releaseEqualizer();
+        releaseAudioEffects();
         releasePlayer('A');
         releasePlayer('B');
+        try {
+            artworkLruCache.evictAll();
+        } catch (Throwable ignored) {
+        }
         try {
             unregisterReceiver(noisyReceiver);
         } catch (Throwable ignored) {
@@ -1083,10 +1206,18 @@ public class PlaybackService extends MediaBrowserService {
     private void applySettings(int crossfadeSec, String shufMode, String repeat,
                                boolean eqOn, String eqGainsJson) {
         this.crossfadeSeconds = Math.max(0, Math.min(12, crossfadeSec));
-        this.shuffleMode = normalizeShuffleMode(shufMode);
-        this.shuffleEnabled = !"off".equals(this.shuffleMode);
+        boolean modeChanged = false;
+        if ("off".equals(shufMode) || "shuffle".equals(shufMode) || "smart".equals(shufMode)) {
+            this.shuffleMode = shufMode;
+            this.shuffleEnabled = !"off".equals(shufMode);
+            modeChanged = true;
+        }
         if ("off".equals(repeat) || "all".equals(repeat) || "one".equals(repeat)) {
             this.repeatMode = repeat;
+            modeChanged = true;
+        }
+        if (modeChanged) {
+            persistPlaybackModePrefs();
         }
         this.eqEnabled = eqOn;
         parseEqGainsJson(eqGainsJson);
@@ -1192,7 +1323,10 @@ public class PlaybackService extends MediaBrowserService {
         if (index < 0 || index >= queue.size()) return;
         explicitlyStopped = false;
         final NativeTrackItem track = queue.get(index);
-        if (track.streamUrl == null || track.streamUrl.isEmpty()) return;
+        if (track.streamUrl == null || track.streamUrl.isEmpty()) {
+            handleCorruptOrMissingTrackError(index, "Track stream URL missing");
+            return;
+        }
 
         if (!isBackNavigation && queueIndex >= 0 && queueIndex < queue.size() && queueIndex != index) {
             shuffleHistoryIndices.add(queueIndex);
@@ -1207,6 +1341,7 @@ public class PlaybackService extends MediaBrowserService {
             recentTrackIds.remove(recentTrackIds.size() - 1);
         }
 
+        cancelGaplessNextPlayer();
         streamRetryCount = 0;
         midStreamDropRetries = 0;
         pendingNetworkRecovery = false;
@@ -1233,8 +1368,10 @@ public class PlaybackService extends MediaBrowserService {
         releasePlayer(targetDeck);
 
         currentTrackId = track.id;
+        currentTrackSpecsTrackId = "";
+        currentTrackSpecsJson = null;
         currentTitle = track.title != null && !track.title.isEmpty() ? track.title : "Skytunes Audio Deck";
-        currentArtist = track.artist != null && !track.artist.isEmpty() ? track.artist : "Drive Stream";
+        currentArtist = track.artist != null && !track.artist.isEmpty() ? track.artist : "Unknown Artist";
         currentAlbum = track.album != null && !track.album.isEmpty() ? track.album : "Skytunes";
         currentIsBuffering = true;
         currentIsPlaying = false;
@@ -1251,6 +1388,7 @@ public class PlaybackService extends MediaBrowserService {
             currentArtwork = loadArtworkFromAsset(artUrl);
         }
 
+        probeAudioSpecsAsync(track.id, resolveLocalStreamUrl(track.streamUrl));
         refreshNotificationAndSession();
         emitNativeSnapshot();
         persistAudioStateAsync();
@@ -1274,7 +1412,6 @@ public class PlaybackService extends MediaBrowserService {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build();
             mp.setAudioAttributes(attrs);
-            mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
 
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
@@ -1282,6 +1419,7 @@ public class PlaybackService extends MediaBrowserService {
                     if (seq != playSessionSeq) return;
                     setDeckPrepared(targetDeck, true);
                     streamRetryCount = 0;
+                    consecutiveErrorCount = 0;
                     pendingNetworkRecovery = false;
 
                     int dur = readyPlayer.getDuration();
@@ -1297,8 +1435,7 @@ public class PlaybackService extends MediaBrowserService {
                     }
 
                     requestAudioFocus();
-                    if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
-                    if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+                    acquirePowerAndWifiLocks();
 
                     activeDeck = targetDeck;
                     if (willCrossfade) {
@@ -1312,14 +1449,18 @@ public class PlaybackService extends MediaBrowserService {
                         readyPlayer.setVolume(v, v);
                     }
 
-                    attachEqualizerToPlayer(readyPlayer);
                     readyPlayer.start();
+                    attachAudioEffectsToPlayer(readyPlayer);
+                    if (!willCrossfade) {
+                        applyDeckVolumes();
+                    }
                     currentIsBuffering = false;
                     currentIsPlaying = true;
                     playbackError = "";
                     lastSyncElapsedMs = SystemClock.elapsedRealtime();
                     lastProgressAdvancedAtMs = lastSyncElapsedMs;
 
+                    scheduleGaplessNextPlayer();
                     refreshNotificationAndSession();
                     emitNativeSnapshot();
                     restartTicker();
@@ -1331,7 +1472,7 @@ public class PlaybackService extends MediaBrowserService {
                 @Override
                 public void onCompletion(MediaPlayer donePlayer) {
                     if (seq != playSessionSeq || activeDeck != targetDeck) return;
-                    onTrackCompleted();
+                    onTrackCompleted(targetDeck);
                 }
             });
 
@@ -1355,16 +1496,13 @@ public class PlaybackService extends MediaBrowserService {
                 @Override
                 public boolean onError(MediaPlayer errPlayer, int what, int extra) {
                     if (seq != playSessionSeq) return true;
-                    if (streamRetryCount < RETRY_BACKOFF_MS.length && track.streamUrl != null && !track.streamUrl.isEmpty()) {
+                    if (streamRetryCount < RETRY_BACKOFF_MS.length && track.streamUrl != null && !track.streamUrl.isEmpty() && isNetworkConnected()) {
                         long backoff = RETRY_BACKOFF_MS[streamRetryCount];
                         streamRetryCount++;
                         currentIsBuffering = true;
                         playbackError = "Reconnecting stream (" + streamRetryCount + "/" + RETRY_BACKOFF_MS.length + ")...";
                         emitNativeSnapshot();
                         final long resumePos = currentPositionMs;
-                        if (!isNetworkConnected()) {
-                            pendingNetworkRecovery = true;
-                        }
                         mainHandler.postDelayed(new Runnable() {
                             @Override
                             public void run() {
@@ -1377,13 +1515,8 @@ public class PlaybackService extends MediaBrowserService {
                     }
                     releasePlayer(targetDeck);
                     clearCrossfadeState();
-                    currentIsBuffering = false;
-                    currentIsPlaying = false;
-                    pendingNetworkRecovery = !explicitlyStopped;
-                    playbackError = "Unable to stream track from Google Drive (" + what + "/" + extra + "). Waiting for network to resume.";
-                    refreshNotificationAndSession();
-                    emitNativeSnapshot();
-                    persistAudioStateAsync();
+                    cancelGaplessNextPlayer();
+                    handleCorruptOrMissingTrackError(queueIndex, "Audio error (" + what + "/" + extra + ")");
                     return true;
                 }
             });
@@ -1393,11 +1526,143 @@ public class PlaybackService extends MediaBrowserService {
         } catch (Throwable err) {
             releasePlayer(targetDeck);
             clearCrossfadeState();
+            cancelGaplessNextPlayer();
+            handleCorruptOrMissingTrackError(queueIndex, err.getMessage() != null ? err.getMessage() : "Unable to load audio track");
+        }
+    }
+
+    private void handleCorruptOrMissingTrackError(int failedIndex, String reason) {
+        consecutiveErrorCount++;
+        String label = currentTitle != null && !currentTitle.isEmpty() ? currentTitle : "Track";
+        int maxAllowed = Math.min(Math.max(1, queue.size()), MAX_CONSECUTIVE_TRACK_FAILURES);
+
+        if (queue.size() > 1 && consecutiveErrorCount < maxAllowed && !explicitlyStopped) {
+            final int skipIdx = (Math.max(0, failedIndex) + 1) % queue.size();
+            playbackError = "Skipped unavailable or corrupt track: \"" + label + "\"";
             currentIsBuffering = false;
             currentIsPlaying = false;
-            playbackError = err.getMessage() != null ? err.getMessage() : "Unable to start native audio stream.";
-            refreshNotificationAndSession();
             emitNativeSnapshot();
+            final long snapshotSeq = playSessionSeq;
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (snapshotSeq == playSessionSeq && !explicitlyStopped && skipIdx < queue.size()) {
+                        startNativeTrackAt(skipIdx, false, 0L);
+                    }
+                }
+            }, 220L);
+            return;
+        }
+
+        consecutiveErrorCount = 0;
+        currentIsBuffering = false;
+        currentIsPlaying = false;
+        releasePowerAndWifiLocks();
+        releaseAudioVisualizer();
+        pendingNetworkRecovery = !explicitlyStopped && !isNetworkConnected();
+        playbackError = "Playback stopped: \"" + label + "\" failed or is missing (" + (reason != null ? reason : "error") + ").";
+        refreshNotificationAndSession();
+        emitNativeSnapshot();
+        persistAudioStateAsync();
+    }
+
+    private void cancelGaplessNextPlayer() {
+        char gDeck = gaplessNextDeck;
+        gaplessNextDeck = 0;
+        gaplessNextTrackIndex = -1;
+        gaplessNextTrackId = "";
+        MediaPlayer active = getPlayer(activeDeck);
+        if (active != null && isDeckPrepared(activeDeck)) {
+            try {
+                active.setNextMediaPlayer(null);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (gDeck != 0 && gDeck != activeDeck) {
+            releasePlayer(gDeck);
+        }
+    }
+
+    private void scheduleGaplessNextPlayer() {
+        if (crossfadeSeconds > 0 || isCrossfading || "one".equals(repeatMode) || "end-of-song".equals(sleepMode)) {
+            cancelGaplessNextPlayer();
+            return;
+        }
+        final int nextIdx = getNextIndex(false);
+        if (nextIdx < 0 || nextIdx >= queue.size() || nextIdx == queueIndex) {
+            cancelGaplessNextPlayer();
+            return;
+        }
+        final NativeTrackItem nextTrack = queue.get(nextIdx);
+        if (nextTrack.streamUrl == null || nextTrack.streamUrl.isEmpty()) return;
+        if (gaplessNextTrackIndex == nextIdx && nextTrack.id.equals(gaplessNextTrackId) && gaplessNextDeck != 0) {
+            return;
+        }
+
+        final char nextDeck = activeDeck == 'A' ? 'B' : 'A';
+        final MediaPlayer currentActive = getPlayer(activeDeck);
+        if (currentActive == null || !isDeckPrepared(activeDeck)) return;
+
+        releasePlayer(nextDeck);
+        gaplessNextDeck = nextDeck;
+        gaplessNextTrackIndex = nextIdx;
+        gaplessNextTrackId = nextTrack.id;
+
+        final long seq = playSessionSeq;
+        final MediaPlayer nextMp = new MediaPlayer();
+        setPlayer(nextDeck, nextMp);
+        setDeckPrepared(nextDeck, false);
+
+        try {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            nextMp.setAudioAttributes(attrs);
+            nextMp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override
+                public void onPrepared(MediaPlayer readyNext) {
+                    if (seq != playSessionSeq || gaplessNextDeck != nextDeck || !nextTrack.id.equals(gaplessNextTrackId)) {
+                        releasePlayer(nextDeck);
+                        return;
+                    }
+                    setDeckPrepared(nextDeck, true);
+                    MediaPlayer currentA = getPlayer(activeDeck);
+                    if (currentA != null && isDeckPrepared(activeDeck) && currentA != readyNext) {
+                        try {
+                            float v = effectiveVolume();
+                            readyNext.setVolume(v, v);
+                            currentA.setNextMediaPlayer(readyNext);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            });
+            nextMp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer donePlayer) {
+                    if (seq != playSessionSeq || activeDeck != nextDeck) return;
+                    onTrackCompleted(nextDeck);
+                }
+            });
+            nextMp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer mp, int what, int extra) {
+                    // Wait to report/skip only when that track actually becomes active
+                    if (gaplessNextDeck == nextDeck && activeDeck != nextDeck) {
+                        gaplessNextDeck = 0;
+                        releasePlayer(nextDeck);
+                    }
+                    return true;
+                }
+            });
+            nextMp.setDataSource(resolveLocalStreamUrl(nextTrack.streamUrl));
+            nextMp.prepareAsync();
+        } catch (Throwable ignored) {
+            gaplessNextDeck = 0;
+            gaplessNextTrackIndex = -1;
+            gaplessNextTrackId = "";
+            releasePlayer(nextDeck);
         }
     }
 
@@ -1408,13 +1673,13 @@ public class PlaybackService extends MediaBrowserService {
         prepareDeckPlayer(targetDeck, track, seq, false, targetDeck, resumePos);
     }
 
-    private void onTrackCompleted() {
+    private void onTrackCompleted(char finishedDeck) {
         if (isCrossfading) {
             finishCrossfade();
         }
         if (!isCrossfading
                 && !explicitlyStopped
-                && midStreamDropRetries < 3
+                && midStreamDropRetries < 2
                 && currentDurationMs > 15000L
                 && currentPositionMs > 1000L
                 && currentPositionMs < currentDurationMs - 6000L
@@ -1424,7 +1689,7 @@ public class PlaybackService extends MediaBrowserService {
             final long resumePos = currentPositionMs;
             final long seq = playSessionSeq;
             currentIsBuffering = true;
-            playbackError = "Resuming interrupted stream (" + midStreamDropRetries + "/3)...";
+            playbackError = "Resuming interrupted stream (" + midStreamDropRetries + "/2)...";
             emitNativeSnapshot();
             mainHandler.postDelayed(new Runnable() {
                 @Override
@@ -1447,6 +1712,8 @@ public class PlaybackService extends MediaBrowserService {
             applyDeckVolumes();
             currentIsPlaying = false;
             currentIsBuffering = false;
+            cancelGaplessNextPlayer();
+            pauseAudioVisualizer();
             releasePowerAndWifiLocks();
             refreshNotificationAndSession();
             emitNativeSnapshot();
@@ -1474,12 +1741,71 @@ public class PlaybackService extends MediaBrowserService {
             return;
         }
 
+        // Check if MediaPlayer.setNextMediaPlayer handed off seamlessly to gaplessNextDeck!
+        char gDeck = gaplessNextDeck;
+        int gIdx = gaplessNextTrackIndex;
+        if (crossfadeSeconds == 0 && gDeck != 0 && gDeck != finishedDeck
+                && gIdx >= 0 && gIdx < queue.size() && isDeckPrepared(gDeck)) {
+            MediaPlayer gPlayer = getPlayer(gDeck);
+            if (gPlayer != null) {
+                gaplessNextDeck = 0;
+                gaplessNextTrackIndex = -1;
+                gaplessNextTrackId = "";
+
+                if (queueIndex >= 0 && queueIndex < queue.size() && queueIndex != gIdx) {
+                    shuffleHistoryIndices.add(queueIndex);
+                    if (shuffleHistoryIndices.size() > 60) shuffleHistoryIndices.remove(0);
+                }
+
+                activeDeck = gDeck;
+                queueIndex = gIdx;
+                releasePlayer(finishedDeck);
+
+                NativeTrackItem track = queue.get(gIdx);
+                playedIdsInCycle.add(track.id);
+                recentTrackIds.remove(track.id);
+                recentTrackIds.add(0, track.id);
+                while (recentTrackIds.size() > 16) recentTrackIds.remove(recentTrackIds.size() - 1);
+
+                consecutiveErrorCount = 0;
+                currentTrackId = track.id;
+                currentTrackSpecsTrackId = "";
+                currentTrackSpecsJson = null;
+                currentTitle = track.title != null && !track.title.isEmpty() ? track.title : "Skytunes Audio Deck";
+                currentArtist = track.artist != null && !track.artist.isEmpty() ? track.artist : "Unknown Artist";
+                currentAlbum = track.album != null && !track.album.isEmpty() ? track.album : "Skytunes";
+                currentIsPlaying = true;
+                currentIsBuffering = false;
+                playbackError = "";
+                currentPositionMs = 0L;
+                int dur = 0;
+                try { dur = gPlayer.getDuration(); } catch (Throwable ignored) {}
+                currentDurationMs = dur > 0 ? dur : (track.durationSec > 0 ? Math.round(track.durationSec * 1000.0) : 0L);
+                String artUrl = track.artworkUrl == null ? "" : track.artworkUrl.trim();
+                if (!artUrl.equals(currentArtworkUrl)) {
+                    currentArtworkUrl = artUrl;
+                    currentArtwork = loadArtworkFromAsset(artUrl);
+                }
+
+                attachAudioEffectsToPlayer(gPlayer);
+                applyDeckVolumes();
+                probeAudioSpecsAsync(track.id, resolveLocalStreamUrl(track.streamUrl));
+                scheduleGaplessNextPlayer();
+                refreshNotificationAndSession();
+                emitNativeSnapshot();
+                persistAudioStateAsync();
+                return;
+            }
+        }
+
         int nextIdx = getNextIndex(false);
         if (nextIdx >= 0) {
             startNativeTrackAt(nextIdx, false, 0L);
         } else {
             currentIsPlaying = false;
             currentPositionMs = 0L;
+            releaseAudioVisualizer();
+            releasePowerAndWifiLocks();
             refreshNotificationAndSession();
             emitNativeSnapshot();
             persistAudioStateAsync();
@@ -1499,6 +1825,7 @@ public class PlaybackService extends MediaBrowserService {
                 currentIsPlaying = true;
                 playbackError = "";
                 lastProgressAdvancedAtMs = SystemClock.elapsedRealtime();
+                attachAudioEffectsToPlayer(active);
                 refreshNotificationAndSession();
                 emitNativeSnapshot();
                 restartTicker();
@@ -1520,6 +1847,7 @@ public class PlaybackService extends MediaBrowserService {
             }
             currentIsPlaying = false;
             currentIsBuffering = false;
+            pauseAudioVisualizer();
             releasePowerAndWifiLocks();
             if (notificationPosted) {
                 refreshNotificationAndSession();
@@ -1537,11 +1865,13 @@ public class PlaybackService extends MediaBrowserService {
                 handleNativeControl("play", 0);
             }
         } else if ("next".equals(action)) {
+            consecutiveErrorCount = 0;
             int nextIdx = getNextIndex(true);
             if (nextIdx >= 0) {
                 startNativeTrackAt(nextIdx, currentIsPlaying && crossfadeSeconds > 0, 0L);
             }
         } else if ("prev".equals(action)) {
+            consecutiveErrorCount = 0;
             MediaPlayer active = getPlayer(activeDeck);
             if (active != null && isDeckPrepared(activeDeck)) {
                 try {
@@ -1600,17 +1930,20 @@ public class PlaybackService extends MediaBrowserService {
                 shuffleMode = "off";
             }
             shuffleEnabled = !"off".equals(shuffleMode);
+            persistPlaybackModePrefs();
             emitNativeSnapshot();
             persistAudioStateAsync();
         } else if ("smart_shuffle".equals(action)) {
             shuffleMode = "smart";
             shuffleEnabled = true;
+            persistPlaybackModePrefs();
             emitNativeSnapshot();
             persistAudioStateAsync();
         } else if ("repeat".equals(action)) {
             if ("off".equals(repeatMode)) repeatMode = "all";
             else if ("all".equals(repeatMode)) repeatMode = "one";
             else repeatMode = "off";
+            persistPlaybackModePrefs();
             emitNativeSnapshot();
             persistAudioStateAsync();
         }
@@ -1760,13 +2093,13 @@ public class PlaybackService extends MediaBrowserService {
 
             MediaPlayer outP = outgoingDeck != 0 ? getPlayer(outgoingDeck) : null;
             if (outP != null && isDeckPrepared(outgoingDeck)) {
-                float ov = outGain * mv;
+                float ov = Math.max(0.0f, Math.min(1.0f, outGain * mv));
                 try {
                     outP.setVolume(ov, ov);
                 } catch (Throwable ignored) {
                 }
             }
-            float iv = inGain * mv;
+            float iv = Math.max(0.0f, Math.min(1.0f, inGain * mv));
             try {
                 active.setVolume(iv, iv);
             } catch (Throwable ignored) {
@@ -1910,7 +2243,10 @@ public class PlaybackService extends MediaBrowserService {
     }
 
     private float effectiveVolume() {
-        return isMuted ? 0.0f : (masterVolume * focusDuckFactor * sleepFadeFactor);
+        if (isMuted) return 0.0f;
+        float raw = masterVolume * focusDuckFactor * sleepFadeFactor;
+        if (Float.isNaN(raw) || Float.isInfinite(raw)) return 0.85f;
+        return Math.max(0.0f, Math.min(1.0f, raw));
     }
 
     private void applyDeckVolumes() {
@@ -1918,24 +2254,94 @@ public class PlaybackService extends MediaBrowserService {
         MediaPlayer active = getPlayer(activeDeck);
         if (active != null && isDeckPrepared(activeDeck)) {
             float v = effectiveVolume();
+            float bal = (Float.isNaN(fxStereoBalance) || Float.isInfinite(fxStereoBalance))
+                    ? 0.0f
+                    : Math.max(-1.0f, Math.min(1.0f, fxStereoBalance));
+            float left = Math.max(0.0f, Math.min(1.0f, v * Math.min(1.0f, 1.0f - bal)));
+            float right = Math.max(0.0f, Math.min(1.0f, v * Math.min(1.0f, 1.0f + bal)));
             try {
-                active.setVolume(v, v);
+                active.setVolume(left, right);
             } catch (Throwable ignored) {
             }
         }
     }
 
-    private void attachEqualizerToPlayer(MediaPlayer mp) {
+    private static double safeJsonDouble(JSONObject o, String key, double fallback) {
+        double val = o.optDouble(key, fallback);
+        return (Double.isNaN(val) || Double.isInfinite(val)) ? fallback : val;
+    }
+
+    private void applyAudioFxConfigJson(String fxJson) {
+        if (fxJson == null || fxJson.trim().isEmpty()) return;
+        try {
+            JSONObject o = new JSONObject(fxJson);
+            lastAudioFxConfigJson = fxJson;
+            fxBassBoostStrength = Math.max(0, Math.min(1000, o.optInt("bassBoostStrength", 0)));
+            fxVirtualizerStrength = Math.max(0, Math.min(1000, o.optInt("virtualizerStrength", 0)));
+            fxLoudnessTargetMb = Math.max(0, Math.min(800, o.optInt("loudnessTargetMb", 300)));
+            fxSpatializerEnabled = o.optBoolean("spatializerEnabled", false);
+            fxHeadTrackingEnabled = o.optBoolean("headTrackingEnabled", false);
+            eqPreampDb = (float) Math.max(-12.0, Math.min(12.0, safeJsonDouble(o, "eqPreampDb", 0.0)));
+            fxStereoBalance = (float) Math.max(-1.0, Math.min(1.0, safeJsonDouble(o, "stereoBalance", 0.0)));
+            try {
+                getSharedPreferences(PLAYBACK_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(PREF_AUDIO_FX_CONFIG_JSON, fxJson)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+        applyEqualizerToActiveSession();
+        applyBassBoostToActiveSession();
+        applyVirtualizerToActiveSession();
+        applyLoudnessToActiveSession();
+        applySpatializerConfig();
+        applyDeckVolumes();
+    }
+
+    private void attachAudioEffectsToPlayer(MediaPlayer mp) {
         if (mp == null) return;
         try {
             int sid = mp.getAudioSessionId();
             if (sid <= 0) return;
+
             if (equalizer == null || equalizerSessionId != sid) {
-                releaseEqualizer();
-                equalizer = new Equalizer(0, sid);
+                releaseEqualizerOnly();
+                try {
+                    equalizer = new Equalizer(0, sid);
+                } catch (Throwable ignored) {
+                    equalizer = null;
+                }
                 equalizerSessionId = sid;
             }
             applyEqualizerToActiveSession();
+
+            if (bassBoost == null || bassBoostSessionId != sid) {
+                releaseBassBoost();
+                try {
+                    bassBoost = new BassBoost(0, sid);
+                    bassBoostSessionId = sid;
+                } catch (Throwable ignored) {
+                    bassBoost = null;
+                    bassBoostSessionId = -1;
+                }
+            }
+            applyBassBoostToActiveSession();
+
+            if (virtualizer == null || virtualizerSessionId != sid) {
+                releaseVirtualizer();
+                try {
+                    virtualizer = new Virtualizer(0, sid);
+                    virtualizerSessionId = sid;
+                } catch (Throwable ignored) {
+                    virtualizer = null;
+                    virtualizerSessionId = -1;
+                }
+            }
+            applyVirtualizerToActiveSession();
+
             if (loudnessEnhancer == null || loudnessSessionId != sid) {
                 releaseLoudnessEnhancer();
                 try {
@@ -1949,7 +2355,70 @@ public class PlaybackService extends MediaBrowserService {
                 }
             }
             applyLoudnessToActiveSession();
+
+            applySpatializerConfig();
+            attachAudioVisualizerIfPermitted(sid);
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyBassBoostToActiveSession() {
+        if (bassBoost == null) return;
+        try {
+            boolean supported = true;
+            try {
+                supported = bassBoost.getStrengthSupported();
+            } catch (Throwable ignored) {
+            }
+            boolean enable = fxBassBoostStrength > 0 && supported;
+            bassBoost.setEnabled(enable);
+            if (enable) {
+                short s = (short) Math.max(0, Math.min(1000, fxBassBoostStrength));
+                bassBoost.setStrength(s);
+            }
+        } catch (Throwable ignored) {
+            releaseBassBoost();
+        }
+    }
+
+    private void releaseBassBoost() {
+        if (bassBoost != null) {
+            try {
+                bassBoost.release();
+            } catch (Throwable ignored) {
+            }
+            bassBoost = null;
+            bassBoostSessionId = -1;
+        }
+    }
+
+    private void applyVirtualizerToActiveSession() {
+        if (virtualizer == null) return;
+        try {
+            boolean supported = true;
+            try {
+                supported = virtualizer.getStrengthSupported();
+            } catch (Throwable ignored) {
+            }
+            boolean enable = fxVirtualizerStrength > 0 && supported;
+            virtualizer.setEnabled(enable);
+            if (enable) {
+                short s = (short) Math.max(0, Math.min(1000, fxVirtualizerStrength));
+                virtualizer.setStrength(s);
+            }
+        } catch (Throwable ignored) {
+            releaseVirtualizer();
+        }
+    }
+
+    private void releaseVirtualizer() {
+        if (virtualizer != null) {
+            try {
+                virtualizer.release();
+            } catch (Throwable ignored) {
+            }
+            virtualizer = null;
+            virtualizerSessionId = -1;
         }
     }
 
@@ -1959,9 +2428,15 @@ public class PlaybackService extends MediaBrowserService {
             Class<?> leClass = loudnessEnhancer.getClass();
             Method setTarget = leClass.getMethod("setTargetGain", int.class);
             Method setEnabled = leClass.getMethod("setEnabled", boolean.class);
-            setTarget.invoke(loudnessEnhancer, normalizationEnabled ? 450 : 0);
-            setEnabled.invoke(loudnessEnhancer, normalizationEnabled);
-        } catch (Throwable ignored) {
+            int targetMb = normalizationEnabled ? Math.min(800, Math.max(0, fxLoudnessTargetMb)) : 0;
+            boolean enabled = targetMb > 0;
+            setTarget.invoke(loudnessEnhancer, targetMb);
+            Object res = setEnabled.invoke(loudnessEnhancer, enabled);
+            if (res instanceof Integer && ((Integer) res) != AudioEffect.SUCCESS) {
+                setEnabled.invoke(loudnessEnhancer, false);
+            }
+        } catch (Throwable err) {
+            releaseLoudnessEnhancer();
         }
     }
 
@@ -1976,10 +2451,243 @@ public class PlaybackService extends MediaBrowserService {
         }
     }
 
+    private void applySpatializerConfig() {
+        if (Build.VERSION.SDK_INT < 32 || audioManager == null) return;
+        try {
+            if (spatializerObj == null) {
+                Method getSpat = AudioManager.class.getMethod("getSpatializer");
+                spatializerObj = getSpat.invoke(audioManager);
+            }
+            if (spatializerObj != null && Build.VERSION.SDK_INT >= 33) {
+                try {
+                    Method isHtAvail = spatializerObj.getClass().getMethod("isHeadTrackerAvailable");
+                    boolean htAvail = Boolean.TRUE.equals(isHtAvail.invoke(spatializerObj));
+                    if (htAvail) {
+                        Method setHt = spatializerObj.getClass().getMethod("setHeadTrackerEnabled", boolean.class);
+                        setHt.invoke(spatializerObj, fxSpatializerEnabled && fxHeadTrackingEnabled);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private JSONObject buildSpatializerStatusJson() {
+        JSONObject obj = new JSONObject();
+        try {
+            if (Build.VERSION.SDK_INT < 33 || audioManager == null) {
+                obj.put("apiAvailable", false);
+                obj.put("available", false);
+                obj.put("enabled", false);
+                obj.put("headTrackerAvailable", false);
+                obj.put("headTrackingEnabled", false);
+                obj.put("immersiveLevel", "none");
+                obj.put("reason", "Android Spatializer API requires Android 13 (API 33) or newer.");
+                return obj;
+            }
+            if (spatializerObj == null) {
+                Method getSpat = AudioManager.class.getMethod("getSpatializer");
+                spatializerObj = getSpat.invoke(audioManager);
+            }
+            if (spatializerObj == null) {
+                obj.put("apiAvailable", true);
+                obj.put("available", false);
+                obj.put("enabled", false);
+                obj.put("headTrackerAvailable", false);
+                obj.put("headTrackingEnabled", false);
+                obj.put("immersiveLevel", "none");
+                obj.put("reason", "This device audio HAL does not expose an Android Spatializer instance.");
+                return obj;
+            }
+            Class<?> sc = spatializerObj.getClass();
+            boolean avail = Boolean.TRUE.equals(sc.getMethod("isAvailable").invoke(spatializerObj));
+            boolean enabled = Boolean.TRUE.equals(sc.getMethod("isEnabled").invoke(spatializerObj));
+            int levelInt = 0;
+            try {
+                Object lv = sc.getMethod("getImmersiveAudioLevel").invoke(spatializerObj);
+                if (lv instanceof Integer) levelInt = (Integer) lv;
+            } catch (Throwable ignored) {}
+            boolean htAvail = false;
+            boolean htEnabled = false;
+            try {
+                htAvail = Boolean.TRUE.equals(sc.getMethod("isHeadTrackerAvailable").invoke(spatializerObj));
+                htEnabled = Boolean.TRUE.equals(sc.getMethod("isHeadTrackerEnabled").invoke(spatializerObj));
+            } catch (Throwable ignored) {}
+
+            String levelStr = levelInt == 1 ? "multichannel" : (levelInt == 2 ? "binaural" : "none");
+            String reason;
+            if (!avail || levelInt == 0) {
+                reason = "Hardware spatializer is unsupported for the current device or audio output.";
+            } else if (!enabled) {
+                reason = "Spatial audio is supported by Android & this output, but currently off in Android Sound settings.";
+            } else if (htAvail) {
+                reason = "Hardware Spatializer active with head-tracking sensor support.";
+            } else {
+                reason = "Hardware Spatializer supported on this output (head-tracking IMU sensor unavailable).";
+            }
+
+            obj.put("apiAvailable", true);
+            obj.put("available", avail && levelInt > 0);
+            obj.put("enabled", enabled);
+            obj.put("headTrackerAvailable", htAvail);
+            obj.put("headTrackingEnabled", htEnabled);
+            obj.put("immersiveLevel", levelStr);
+            obj.put("reason", reason);
+        } catch (Throwable err) {
+            try {
+                obj.put("apiAvailable", false);
+                obj.put("available", false);
+                obj.put("enabled", false);
+                obj.put("headTrackerAvailable", false);
+                obj.put("headTrackingEnabled", false);
+                obj.put("immersiveLevel", "none");
+                obj.put("reason", "Spatializer capability unavailable on this ROM.");
+            } catch (Throwable ignored) {}
+        }
+        return obj;
+    }
+
+    private boolean hasRecordAudioPermission() {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        try {
+            Method m = Context.class.getMethod("checkSelfPermission", String.class);
+            Object res = m.invoke(this, "android.permission.RECORD_AUDIO");
+            return (res instanceof Integer) && ((Integer) res) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static int pickValidCaptureSize(int minRange, int maxRange, int preferred) {
+        int safeMin = Math.max(1, minRange);
+        int safeMax = Math.max(safeMin, maxRange);
+        int target = Math.max(safeMin, Math.min(safeMax, preferred));
+        int best = -1;
+        int p = 1;
+        while (p <= safeMax && p <= 65536) {
+            if (p >= safeMin) {
+                if (best < 0 || p <= target) {
+                    best = p;
+                } else {
+                    break;
+                }
+            }
+            p *= 2;
+        }
+        return best > 0 ? best : target;
+    }
+
+    private void attachAudioVisualizerIfPermitted(int sid) {
+        if (!visualizerScreenOpen || !hasRecordAudioPermission()) {
+            releaseAudioVisualizer();
+            return;
+        }
+        if (!currentIsPlaying || sid <= 0) {
+            pauseAudioVisualizer();
+            return;
+        }
+        try {
+            if (audioVisualizer == null || visualizerSessionId != sid) {
+                releaseAudioVisualizer();
+                audioVisualizer = new Visualizer(sid);
+                int[] range = Visualizer.getCaptureSizeRange();
+                int minCap = (range != null && range.length >= 1) ? Math.max(1, range[0]) : 128;
+                int maxCap = (range != null && range.length >= 2) ? Math.max(minCap, range[1]) : 1024;
+                int capSize = pickValidCaptureSize(minCap, maxCap, 256);
+                audioVisualizer.setCaptureSize(capSize);
+                int maxRate = Visualizer.getMaxCaptureRate();
+                int captureRate = Math.max(1000, Math.min(maxRate > 0 ? maxRate : 15000, 15000));
+                audioVisualizer.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
+                    @Override
+                    public void onWaveFormDataCapture(Visualizer v, byte[] waveform, int samplingRate) {}
+
+                    @Override
+                    public void onFftDataCapture(Visualizer v, byte[] fft, int samplingRate) {
+                        if (!currentIsPlaying || !visualizerScreenOpen || fft == null || fft.length < 4) return;
+                        long now = SystemClock.elapsedRealtime();
+                        if (now - lastFftEmitElapsedMs < 68L) return;
+                        lastFftEmitElapsedMs = now;
+                        emitRealFftBins(fft);
+                    }
+                }, captureRate, false, true);
+                visualizerSessionId = sid;
+            }
+            audioVisualizer.setEnabled(true);
+            visualizerInitFailed = false;
+            visualizerError = "";
+        } catch (Throwable err) {
+            releaseAudioVisualizer();
+            visualizerInitFailed = true;
+            String msg = err.getMessage() != null && !err.getMessage().trim().isEmpty()
+                    ? err.getMessage().trim()
+                    : err.getClass().getSimpleName();
+            visualizerError = "Live hardware visualizer could not attach to audio session " + sid + " (" + msg + ").";
+            emitNativeSnapshot();
+        }
+    }
+
+    private void emitRealFftBins(byte[] fft) {
+        try {
+            int numBins = 24;
+            int complexPairs = Math.max(1, (fft.length - 2) / 2);
+            JSONArray arr = new JSONArray();
+            for (int b = 0; b < numBins; b++) {
+                int startIdx = (b * complexPairs) / numBins;
+                int endIdx = Math.max(startIdx + 1, ((b + 1) * complexPairs) / numBins);
+                double peakMag = 0.0;
+                for (int k = startIdx; k < endIdx && (2 + k * 2 + 1) < fft.length; k++) {
+                    byte re = fft[2 + k * 2];
+                    byte im = fft[2 + k * 2 + 1];
+                    double mag = Math.hypot(re, im);
+                    if (mag > peakMag) peakMag = mag;
+                }
+                // Log-scale FFT magnitude honestly to [0..255]
+                int scaled = peakMag <= 0.5 ? 0 : (int) Math.min(255, Math.round(52.0 * Math.log1p(peakMag)));
+                arr.put(scaled);
+            }
+            Intent b = new Intent(BROADCAST_FFT_DATA);
+            b.setPackage(getPackageName());
+            b.putExtra(EXTRA_FFT_BINS_JSON, arr.toString());
+            sendBroadcast(b);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void pauseAudioVisualizer() {
+        if (audioVisualizer != null) {
+            try {
+                if (audioVisualizer.getEnabled()) {
+                    audioVisualizer.setEnabled(false);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void releaseAudioVisualizer() {
+        if (audioVisualizer != null) {
+            try {
+                audioVisualizer.setEnabled(false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                audioVisualizer.release();
+            } catch (Throwable ignored) {
+            }
+            audioVisualizer = null;
+            visualizerSessionId = -1;
+        }
+    }
+
     private void applyEqualizerToActiveSession() {
         if (equalizer == null) return;
         try {
-            equalizer.setEnabled(eqEnabled);
+            int status = equalizer.setEnabled(eqEnabled);
+            if (status != AudioEffect.SUCCESS) {
+                Log.w(TAG, "Equalizer setEnabled returned status=" + status);
+                return;
+            }
             if (!eqEnabled) return;
             short bands = equalizer.getNumberOfBands();
             short[] range = equalizer.getBandLevelRange();
@@ -1988,7 +2696,7 @@ public class PlaybackService extends MediaBrowserService {
 
             for (short b = 0; b < bands; b++) {
                 int centerHz = equalizer.getCenterFreq(b) / 1000;
-                float bestGainDb = interpolateEqGain(centerHz);
+                float bestGainDb = interpolateEqGain(centerHz) + eqPreampDb;
                 short mb = (short) Math.max(minMb, Math.min(maxMb, Math.round(bestGainDb * 100.0f)));
                 equalizer.setBandLevel(b, mb);
             }
@@ -1997,28 +2705,129 @@ public class PlaybackService extends MediaBrowserService {
     }
 
     private float interpolateEqGain(int freqHz) {
-        int closestIdx = 0;
-        int bestDiff = Integer.MAX_VALUE;
-        for (int i = 0; i < EQ_BAND_FREQS.length; i++) {
-            int diff = Math.abs(EQ_BAND_FREQS[i] - freqHz);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                closestIdx = i;
+        double safeHz = Math.max(20.0, Math.min(20000.0, freqHz));
+        double logHz = Math.log(safeHz) / Math.log(2.0);
+        double firstLog = Math.log(EQ_BAND_FREQS[0]) / Math.log(2.0);
+        double lastLog = Math.log(EQ_BAND_FREQS[EQ_BAND_FREQS.length - 1]) / Math.log(2.0);
+        if (logHz <= firstLog) return eqGains[0];
+        if (logHz >= lastLog) return eqGains[EQ_BAND_FREQS.length - 1];
+        for (int i = 0; i < EQ_BAND_FREQS.length - 1; i++) {
+            double a = Math.log(EQ_BAND_FREQS[i]) / Math.log(2.0);
+            double b = Math.log(EQ_BAND_FREQS[i + 1]) / Math.log(2.0);
+            if (logHz >= a && logHz <= b && b > a) {
+                float t = (float) ((logHz - a) / (b - a));
+                return eqGains[i] * (1.0f - t) + eqGains[i + 1] * t;
             }
         }
-        return eqGains[closestIdx];
+        return eqGains[0];
     }
 
-    private void releaseEqualizer() {
+    private JSONObject buildNativeEqHardwareJson() {
+        if (equalizer == null) return null;
+        try {
+            short bands = equalizer.getNumberOfBands();
+            if (bands <= 0) return null;
+            short[] range = equalizer.getBandLevelRange();
+            float minDb = range != null && range.length >= 2 ? range[0] / 100.0f : -15.0f;
+            float maxDb = range != null && range.length >= 2 ? range[1] / 100.0f : 15.0f;
+            JSONArray freqs = new JSONArray();
+            JSONArray levels = new JSONArray();
+            for (short b = 0; b < bands; b++) {
+                freqs.put(equalizer.getCenterFreq(b) / 1000);
+                levels.put(equalizer.getBandLevel(b) / 100.0);
+            }
+            JSONObject obj = new JSONObject();
+            obj.put("bandCount", bands);
+            obj.put("minDb", minDb);
+            obj.put("maxDb", maxDb);
+            obj.put("centerFreqsHz", freqs);
+            obj.put("bandLevelsDb", levels);
+            return obj;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void releaseEqualizerOnly() {
         if (equalizer != null) {
             try {
                 equalizer.release();
             } catch (Throwable ignored) {
             }
             equalizer = null;
-            equalizerSessionId = -1;
         }
+        equalizerSessionId = -1;
+    }
+
+    private void releaseAudioEffects() {
+        releaseEqualizerOnly();
+        releaseBassBoost();
+        releaseVirtualizer();
         releaseLoudnessEnhancer();
+        releaseAudioVisualizer();
+    }
+
+    private void probeAudioSpecsAsync(final String trackId, final String url) {
+        if (trackId == null || url == null || url.isEmpty()) return;
+        stateIoPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                MediaExtractor extractor = null;
+                try {
+                    extractor = new MediaExtractor();
+                    extractor.setDataSource(url);
+                    int numTracks = extractor.getTrackCount();
+                    for (int i = 0; i < numTracks; i++) {
+                        MediaFormat fmt = extractor.getTrackFormat(i);
+                        String mime = fmt.getString(MediaFormat.KEY_MIME);
+                        if (mime != null && mime.startsWith("audio/")) {
+                            JSONObject specs = new JSONObject();
+                            String codec = mapMimeToCodec(mime);
+                            if (!codec.isEmpty()) specs.put("codec", codec);
+                            if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                specs.put("sampleRateHz", fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE));
+                            }
+                            if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                                int br = fmt.getInteger(MediaFormat.KEY_BIT_RATE);
+                                if (br > 0) specs.put("bitrateKbps", Math.round(br / 1000.0f));
+                            }
+                            if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                specs.put("channels", fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
+                            }
+                            currentTrackSpecsTrackId = trackId;
+                            currentTrackSpecsJson = specs;
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    emitNativeSnapshot();
+                                }
+                            });
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (extractor != null) {
+                        try {
+                            extractor.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static String mapMimeToCodec(String mime) {
+        if (mime == null) return "";
+        String m = mime.toLowerCase(Locale.US);
+        if (m.contains("mpeg")) return "MP3";
+        if (m.contains("mp4a") || m.contains("aac")) return "AAC";
+        if (m.contains("flac")) return "FLAC";
+        if (m.contains("opus")) return "OPUS";
+        if (m.contains("vorbis")) return "VORBIS";
+        if (m.contains("raw") || m.contains("pcm")) return "PCM";
+        return mime.replace("audio/", "").toUpperCase(Locale.US);
     }
 
     private MediaPlayer getPlayer(char deck) {
@@ -2083,6 +2892,14 @@ public class PlaybackService extends MediaBrowserService {
             obj.put("sleepDurationMin", sleepDurationMin > 0 ? sleepDurationMin : JSONObject.NULL);
             obj.put("sleepFadeOut", sleepFadeOut);
             obj.put("playbackError", playbackError.isEmpty() ? JSONObject.NULL : playbackError);
+            obj.put("visualizerPermissionGranted", hasRecordAudioPermission());
+            obj.put("visualizerInitFailed", visualizerInitFailed);
+            obj.put("visualizerError", visualizerError);
+            obj.put("spatializer", buildSpatializerStatusJson());
+            JSONObject hwEq = buildNativeEqHardwareJson();
+            obj.put("nativeEqHardware", hwEq != null ? hwEq : JSONObject.NULL);
+            obj.put("audioSpecs", (currentTrackId.equals(currentTrackSpecsTrackId) && currentTrackSpecsJson != null)
+                    ? currentTrackSpecsJson : JSONObject.NULL);
             String json = obj.toString();
 
             NativeSyncListener listener = nativeSyncListener;
@@ -2111,6 +2928,9 @@ public class PlaybackService extends MediaBrowserService {
         state.put("normalizationEnabled", normalizationEnabled);
         state.put("masterVolume", masterVolume);
         state.put("isMuted", isMuted);
+        if (lastAudioFxConfigJson != null && !lastAudioFxConfigJson.isEmpty()) {
+            state.put("audioFxConfigJson", lastAudioFxConfigJson);
+        }
 
         JSONArray eqArr = new JSONArray();
         for (int i = 0; i < eqGains.length; i++) {
@@ -2183,13 +3003,18 @@ public class PlaybackService extends MediaBrowserService {
             boolean shuf = obj.optBoolean("shuffleEnabled", false);
             String shufMode = obj.optString("shuffleMode", "");
             if (shufMode == null || shufMode.isEmpty()) {
-                shufMode = shuf ? "shuffle" : "off";
+                shufMode = shuf ? "shuffle" : shuffleMode;
             }
-            String rep = obj.optString("repeatMode", "all");
+            String rep = obj.optString("repeatMode", repeatMode);
             boolean eqOn = obj.optBoolean("eqEnabled", false);
             normalizationEnabled = obj.optBoolean("normalizationEnabled", true);
             masterVolume = (float) Math.max(0.0, Math.min(1.0, obj.optDouble("masterVolume", 0.85)));
             isMuted = obj.optBoolean("isMuted", false);
+            String savedFx = obj.optString("audioFxConfigJson", "");
+            if (savedFx.isEmpty()) savedFx = obj.optString("dolbyConfigJson", "");
+            if (!savedFx.isEmpty()) {
+                applyAudioFxConfigJson(savedFx);
+            }
             JSONArray eqArr = obj.optJSONArray("eqGains");
             String eqJson = eqArr != null ? eqArr.toString() : "[]";
 
@@ -2307,14 +3132,36 @@ public class PlaybackService extends MediaBrowserService {
     }
 
     private Bitmap loadArtworkFromAsset(String artworkUrl) {
-        if (artworkUrl != null && artworkUrl.startsWith("/")) {
-            String assetPath = "www" + artworkUrl;
-            try {
-                InputStream is = getAssets().open(assetPath);
-                Bitmap bmp = BitmapFactory.decodeStream(is);
-                is.close();
-                if (bmp != null) return bmp;
-            } catch (Throwable ignored) {
+        if (artworkUrl != null && !artworkUrl.isEmpty()) {
+            Bitmap cached = artworkLruCache.get(artworkUrl);
+            if (cached != null && !cached.isRecycled()) {
+                return cached;
+            }
+            if (artworkUrl.startsWith("/")) {
+                String assetPath = "www" + artworkUrl;
+                try {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    InputStream bs = getAssets().open(assetPath);
+                    BitmapFactory.decodeStream(bs, null, bounds);
+                    bs.close();
+
+                    int sample = 1;
+                    while ((bounds.outWidth / sample) > 512 || (bounds.outHeight / sample) > 512) {
+                        sample *= 2;
+                    }
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                    InputStream is = getAssets().open(assetPath);
+                    Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
+                    is.close();
+                    if (bmp != null) {
+                        artworkLruCache.put(artworkUrl, bmp);
+                        return bmp;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
         }
         return defaultArtwork;

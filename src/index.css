@@ -44,6 +44,10 @@
 .hull-panel {
   background: rgba(255, 255, 255, 0.9);
   border: 1px solid rgba(15, 23, 42, 0.1);
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  contain: layout style;
 }
 
 .dark .hull-panel {
@@ -77,16 +81,17 @@
 
 @keyframes skytunes-pulse {
   0%, 100% {
-    box-shadow: 0 0 10px rgb(var(--neon-rgb) / 0.22);
-    opacity: 0.92;
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.9;
   }
   50% {
-    box-shadow: 0 0 24px rgb(var(--neon-rgb) / 0.45);
+    transform: translate3d(0, 0, 0) scale(1.015);
     opacity: 1;
   }
 }
 
 .neon-pulse {
+  will-change: transform, opacity;
   animation: skytunes-pulse var(--pulse-duration) ease-in-out infinite;
   animation-play-state: var(--pulse-play-state);
 }
@@ -123,7 +128,103 @@ input[type='range'].skytunes-range::-webkit-slider-thumb {
   box-shadow: 0 0 10px rgb(var(--neon-rgb) / 0.55);
 }
 
-/* Safe area bottom padding for iOS notch/home indicator */
-.pb-safe {
-  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+/* Safe area insets for notched displays, cutouts, and Android gesture/nav bars */
+@layer utilities {
+  .pt-safe {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .px-safe {
+    padding-left: max(1rem, env(safe-area-inset-left));
+    padding-right: max(1rem, env(safe-area-inset-right));
+  }
+
+  .pb-safe {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* Clean custom thin scrollbars for bounded Library & Playlist song boxes */
+.skytunes-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  transform: translate3d(0, 0, 0);
+}
+
+.skytunes-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.skytunes-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.skytunes-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.38);
+  border-radius: 9999px;
+}
+
+.skytunes-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--neon-rgb) / 0.65);
+}
+
+/* Firestick 4K Plus / Fire TV fast-rendering UI mode */
+[data-ui-mode='firestick'] .hull-surface {
+  background: #070b14 !important;
+  color: #f8fafc;
+}
+
+[data-ui-mode='firestick'] .hull-panel {
+  background: #0f172a !important;
+  border: 1px solid rgba(148, 163, 184, 0.24) !important;
+  box-shadow: none !important;
+}
+
+[data-ui-mode='firestick'] .neon-border-active {
+  box-shadow: none !important;
+}
+
+[data-ui-mode='firestick'] .neon-pulse {
+  animation: none !important;
+}
+
+[data-ui-mode='firestick'] *,
+[data-ui-mode='firestick'] *::before,
+[data-ui-mode='firestick'] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-ui-mode='firestick'] :focus-visible {
+  outline: 3px solid rgb(var(--neon-rgb)) !important;
+  outline-offset: 2px;
+}
+
+.skytunes-gpu-layer {
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.skytunes-fast-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 68px;
+  contain: layout style;
+}
+
+.skytunes-select option,
+.skytunes-select optgroup {
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+.dark .skytunes-select option,
+.dark .skytunes-select optgroup,
+[data-ui-mode='firestick'] .skytunes-select option,
+[data-ui-mode='firestick'] .skytunes-select optgroup {
+  background-color: #0f172a;
+  color: #f1f5f9;
 }

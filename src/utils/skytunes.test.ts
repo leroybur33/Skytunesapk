@@ -17,28 +17,68 @@ import {
 import {
   applyToneTripletToGains,
   calculateCrossfadeGains,
+  calculateNormalizationGainDb,
+  clampAudioFxStrength,
+  clampCrossfadeSeconds,
   clampEqGain,
+  clampPercent,
+  clampPlaybackRate,
+  clampStereoBalance,
+  computeAudioFxDspParams,
+  computeCrossfadeSchedule,
+  computeEqCurvePoints,
+  computeEqHeadroomStatus,
   computePulseDurationMs,
+  computeRemainingSleepSec,
+  computeSleepTimerFadeFactor,
+  computeSpatialMatrixWeights,
   computeToneTripletFromGains,
+  dbGainToLoudnessEnhancerMb,
+  dbToLinearGain,
   DEFAULT_EQ_PRESETS,
+  DEFAULT_SETTINGS,
+  evaluateTrackFailureSkip,
   formatDuration,
+  formatTotalRuntime,
+  formatTrackAudioSpecs,
   getContrastTextHex,
+  getEqPresetDisplayName,
   hexToRgbTriplet,
+  mapEqBandsToHardware,
+  resolveEffectiveOutputTarget,
+  svgYToEqGain,
+  switchOutputProfileInSettings,
 } from './audioMath';
+import {
+  BoundedLruCache,
+  hydrateTracksFromMetadataCache,
+  trimMetadataEntriesToLimits,
+} from './libraryCache';
 import {
   parseLrcLyrics,
   findActiveLyricIndex,
+  cleanLyricsTrackTitle,
+  cleanLyricsArtistName,
+  splitEmbeddedArtistTitle,
+  buildLyricsSearchFallbacks,
+  pickBestLrcLibMatch,
 } from './lyricsParser';
 import {
   buildSmartPlaylists,
   collectDuplicateIdsToRemove,
+  filterTracksByScope,
   findDuplicateTracks,
   formatListeningDuration,
   getAlphaIndexChar,
+  getTrackStorageScope,
   pushRecentSearchQuery,
   searchLibraryTracks,
   sortLibraryTracks,
 } from './libraryInsights';
+import {
+  parseAndroidAutoSaveFolderJson,
+  resolveAutoSaveDestinationInfo,
+} from './autoSaveStorage';
 import {
   MAX_PLAYLIST_TRACKS,
   buildFfmpegConversionArgs,
@@ -67,6 +107,7 @@ import {
   pickNextShuffledIndex,
   stripSmartDiscoveryTracks,
 } from './smartShuffle';
+import type { Track } from '../types/skytunes';
 
 test('extractDriveFolderId handles full URLs, query ids, resourcekeys, and raw IDs', () => {
   assert.equal(
@@ -1026,3 +1067,1110 @@ test('playlistUtils normalizes activity tab, sort modes, recent searches, and re
   assert.equal(norm.lastPositionSec, 84.5);
   assert.deepEqual(norm.lastQueueTrackIds, ['track-99', 'track-100']);
 });
+
+test('filterOutBuiltinSamples preserves persistent Android local-folder tracks while dropping session-only folders and blob URLs', async () => {
+  const { filterOutBuiltinSamples } = await import('./playlistUtils');
+
+  const cleaned = filterOutBuiltinSamples(
+    [
+      {
+        id: 'android-saf-folder',
+        name: 'Cloud Music (Device)',
+        url: 'content://com.android.externalstorage.documents/tree/primary%3AMusic',
+        localTreeUri: 'content://com.android.externalstorage.documents/tree/primary%3AMusic',
+        addedAt: '2026-12-01',
+        trackCount: 1,
+      },
+      {
+        id: 'web-session-folder',
+        name: 'Temp Browser Folder',
+        url: 'local://Temp Browser Folder',
+        isSessionOnly: true,
+        addedAt: '2026-12-01',
+        trackCount: 1,
+      },
+    ],
+    [
+      {
+        id: 'saf-track-1',
+        title: 'Persistent Song',
+        artist: 'Artist A',
+        album: 'Cloud Music (Device)',
+        durationSec: 210,
+        fileName: 'persistent.mp3',
+        sizeLabel: '5 MB',
+        mimeType: 'audio/mpeg',
+        folderId: 'android-saf-folder',
+        folderName: 'Cloud Music (Device)',
+        streamUrl: '/api/local-folder/stream?uri=content%3A%2F%2Ftrack1&name=persistent.mp3',
+        downloadUrl: '/api/local-folder/stream?uri=content%3A%2F%2Ftrack1&name=persistent.mp3&download=1',
+        artworkUrl: '',
+        sourceType: 'local-folder',
+      },
+      {
+        id: 'blob-track-1',
+        title: 'Expired Blob Song',
+        artist: 'Artist B',
+        album: 'Temp Browser Folder',
+        durationSec: 180,
+        fileName: 'temp.mp3',
+        sizeLabel: '3 MB',
+        mimeType: 'audio/mpeg',
+        folderId: 'web-session-folder',
+        folderName: 'Temp Browser Folder',
+        streamUrl: 'blob:http://localhost:3000/1234',
+        downloadUrl: 'blob:http://localhost:3000/1234',
+        artworkUrl: '',
+        sourceType: 'local-folder',
+      },
+    ],
+    []
+  );
+
+  assert.equal(cleaned.folders.length, 1);
+  assert.equal(cleaned.folders[0].id, 'android-saf-folder');
+  assert.equal(cleaned.tracks.length, 1);
+  assert.equal(cleaned.tracks[0].id, 'saf-track-1');
+});
+
+test('cleanTrackMetadata strips Public Drive Folder boilerplate and video tags cleanly', () => {
+  assert.deepEqual(
+    cleanTrackMetadata('04. Public Drive Folder - Blinding Lights [Official Video].mp3'),
+    {
+      artist: 'Unknown Artist',
+      title: 'Blinding Lights',
+    }
+  );
+  assert.deepEqual(
+    cleanTrackMetadata('The_Weeknd - Starboy (320kbps) [y2mate.com].mp3'),
+    {
+      artist: 'The Weeknd',
+      title: 'Starboy',
+    }
+  );
+  assert.deepEqual(cleanTrackMetadata('Midnight City.m4a'), {
+    artist: 'Unknown Artist',
+    title: 'Midnight City',
+  });
+});
+
+test('lyricsParser strips folder/drive words and picks closest LRCLIB match by title, artist, and duration', () => {
+  assert.equal(
+    cleanLyricsTrackTitle('01 - Public Drive Archive Blinding Lights (Official Audio).mp3'),
+    'Blinding Lights'
+  );
+  assert.equal(cleanLyricsArtistName('Public Drive Archive', 'Public Drive Archive'), '');
+  assert.equal(cleanLyricsArtistName('Google Drive Picker', 'My Music'), '');
+  assert.equal(cleanLyricsArtistName('Daft Punk', 'Homework'), 'Daft Punk');
+
+  assert.deepEqual(
+    splitEmbeddedArtistTitle(
+      'Public Drive Folder - The Weeknd - Blinding Lights [Official Video].mp3',
+      'Public Drive Archive',
+      'Public Drive Folder'
+    ),
+    {
+      artist: 'The Weeknd',
+      title: 'Blinding Lights',
+    }
+  );
+
+  const fallbacks = buildLyricsSearchFallbacks('Blinding Lights (Radio Edit)', 'The Weeknd');
+  assert.equal(fallbacks[0], 'The Weeknd Blinding Lights (Radio Edit)');
+  assert.ok(fallbacks.includes('Blinding Lights (Radio Edit)'));
+  assert.ok(fallbacks.includes('blinding lights'));
+
+  const best = pickBestLrcLibMatch(
+    [
+      {
+        id: 1,
+        trackName: 'Blinding Lights (Acoustic Cover)',
+        artistName: 'Random Cover Band',
+        duration: 140,
+        plainLyrics: 'Cover plain lyrics',
+      },
+      {
+        id: 2,
+        trackName: 'Blinding Lights',
+        artistName: 'The Weeknd',
+        duration: 200,
+        syncedLyrics: '[00:13.00] I been tryna call',
+      },
+      {
+        id: 3,
+        trackName: 'Completely Different Song',
+        artistName: 'The Weeknd',
+        duration: 200,
+        syncedLyrics: '[00:05.00] Unrelated words',
+      },
+    ],
+    'Blinding Lights',
+    'The Weeknd',
+    201
+  );
+  assert.equal(best?.id, 2);
+});
+
+test('apiKeyPool parses keys, rotates round-robin, cools down quota/invalid keys, and fails over cleanly', async () => {
+  const {
+    ApiKeyPool,
+    classifyApiKeyError,
+    createDriveApiKeyPoolFromEnv,
+    createYouTubeApiKeyPoolFromEnv,
+    isQuotaOrRateLimitResponse,
+    parseApiKeyList,
+  } = await import('../server/apiKeyPool');
+
+  assert.deepEqual(
+    parseApiKeyList('MY_PLACEHOLDER, short, AIzaTestKeyOne12345; "AIzaTestKeyTwo67890" AIzaTestKeyOne12345'),
+    ['AIzaTestKeyOne12345', 'AIzaTestKeyTwo67890']
+  );
+
+  assert.equal(classifyApiKeyError(429, 'Too many requests').rateLimited, true);
+  assert.equal(classifyApiKeyError(403, '{"error":{"errors":[{"reason":"quotaExceeded"}]}}').rateLimited, true);
+  assert.equal(classifyApiKeyError(400, '{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}').invalidKey, true);
+  assert.equal(isQuotaOrRateLimitResponse(403, 'userRateLimitExceeded'), true);
+  assert.equal(isQuotaOrRateLimitResponse(404, 'File not found'), false);
+
+  const pool = new ApiKeyPool(['AIzaKeyAlpha123456', 'AIzaKeyBeta789012', 'AIzaKeyGamma345678']);
+  assert.equal(pool.size, 3);
+  assert.equal(pool.getStats(1000).healthyKeys, 3);
+
+  const attempted: string[] = [];
+  const res = await pool.runWithFallback(async (key) => {
+    attempted.push(key);
+    if (key === 'AIzaKeyAlpha123456') {
+      return { ok: false, status: 403, errorText: 'quotaExceeded' };
+    }
+    return { ok: true, value: `ok-via-${key}` };
+  }, 10_000);
+
+  assert.equal(res.ok, true);
+  assert.equal(res.value, 'ok-via-AIzaKeyBeta789012');
+  assert.deepEqual(attempted, ['AIzaKeyAlpha123456', 'AIzaKeyBeta789012']);
+  assert.equal(pool.getStats().cooledDownKeys, 1);
+
+  const nextOrder = pool.getOrderedKeys();
+  assert.equal(nextOrder[nextOrder.length - 1], 'AIzaKeyAlpha123456');
+
+  const envDrivePool = createDriveApiKeyPoolFromEnv({
+    GOOGLE_DRIVE_API_KEYS: 'AIzaDrivePrimary1111, AIzaDriveBackup2222',
+    GOOGLE_API_KEYS: 'AIzaSharedBackup3333',
+  });
+  assert.equal(envDrivePool.size, 3);
+
+  const envYtPool = createYouTubeApiKeyPoolFromEnv({
+    YOUTUBE_API_KEYS: 'AIzaYtPrimary111111',
+    GOOGLE_API_KEY: 'AIzaSharedBackup3333',
+  });
+  assert.equal(envYtPool.size, 2);
+});
+
+test('lyricsParser parses artist typed after song name and preserves overrides/cached lyrics across reloads', async () => {
+  const {
+    applyTrackOverridesToList,
+    getCachedTrackLyrics,
+    parseManualLyricsQuery,
+    saveCachedTrackLyrics,
+    upsertTrackOverride,
+  } = await import('./lyricsParser');
+
+  const appended = parseManualLyricsQuery(
+    'Blinding Lights The Weeknd',
+    'Blinding Lights',
+    'Unknown Artist',
+    'Public Drive Folder'
+  );
+  assert.equal(appended.trackName, 'Blinding Lights');
+  assert.equal(appended.artistName, 'The Weeknd');
+  assert.equal(appended.artistFromInput, 'The Weeknd');
+
+  const dashed = parseManualLyricsQuery(
+    'Midnight City - M83',
+    'Midnight City.mp3',
+    'Unknown Artist'
+  );
+  assert.equal(dashed.trackName, 'Midnight City');
+  assert.equal(dashed.artistName, 'M83');
+  assert.equal(dashed.artistFromInput, 'M83');
+
+  const byPattern = parseManualLyricsQuery(
+    'Starboy by The Weeknd',
+    'Starboy',
+    'Unknown Artist'
+  );
+  assert.equal(byPattern.trackName, 'Starboy');
+  assert.equal(byPattern.artistName, 'The Weeknd');
+  assert.equal(byPattern.artistFromInput, 'The Weeknd');
+
+  const track = {
+    id: 'drive-folder-file1',
+    title: 'Blinding Lights',
+    artist: 'Unknown Artist',
+    album: 'Public Drive Folder',
+    durationSec: 200,
+    fileName: 'Blinding Lights.mp3',
+    sizeLabel: '4 MB',
+    mimeType: 'audio/mpeg',
+    folderId: 'folder-1',
+    folderName: 'Public Drive Folder',
+    streamUrl: '/api/drive/stream/file1',
+    downloadUrl: '/api/drive/stream/file1?download=1',
+    artworkUrl: '/pwa-192x192.png',
+    sourceType: 'drive-public' as const,
+    driveFileId: 'file1',
+  };
+
+  const overrides = upsertTrackOverride({}, track, {
+    artist: 'The Weeknd',
+    lyricsQuery: 'Blinding Lights The Weeknd',
+    updatedAt: '2026-12-01T15:00:00.000Z',
+  });
+
+  const reSyncedTracks = applyTrackOverridesToList([track], overrides);
+  assert.equal(reSyncedTracks[0].artist, 'The Weeknd');
+  assert.equal(reSyncedTracks[0].lyricsQuery, 'Blinding Lights The Weeknd');
+
+  const savedResult = {
+    found: true,
+    trackName: 'Blinding Lights',
+    artistName: 'The Weeknd',
+    syncedLines: [{ timeSec: 13, text: 'I been tryna call' }],
+    plainLyrics: 'I been tryna call',
+    source: 'lrclib' as const,
+  };
+  const cache = saveCachedTrackLyrics({}, reSyncedTracks[0], savedResult);
+  const hit = getCachedTrackLyrics(cache, reSyncedTracks[0]);
+  assert.ok(hit);
+  assert.equal(hit?.artistName, 'The Weeknd');
+  assert.equal(hit?.syncedLines[0].text, 'I been tryna call');
+});
+
+test('streamCache enforces 500 MB cap, LRU eviction order, size limits, and touch timestamps', async () => {
+  const {
+    MAX_STREAM_CACHE_BYTES,
+    MAX_STREAM_CACHE_MB,
+    buildStreamCacheKey,
+    clampStreamCacheLimitMb,
+    computeStreamCacheEvictions,
+    enforceStreamCacheBudget,
+    formatCacheSizeMb,
+    getStreamCacheLimitBytes,
+    summarizeStreamCacheEntries,
+    touchStreamCacheEntry,
+  } = await import('./streamCache');
+
+  assert.equal(MAX_STREAM_CACHE_MB, 500);
+  assert.equal(MAX_STREAM_CACHE_BYTES, 500 * 1024 * 1024);
+  assert.equal(clampStreamCacheLimitMb(900), 500);
+  assert.equal(clampStreamCacheLimitMb(10), 50);
+  assert.equal(getStreamCacheLimitBytes(500), 500 * 1024 * 1024);
+  assert.equal(formatCacheSizeMb(0), '0 MB');
+  assert.equal(formatCacheSizeMb(12.5 * 1024 * 1024), '12.5 MB');
+  assert.ok(buildStreamCacheKey('track 1').includes('track%201'));
+
+  const mb = 1024 * 1024;
+  const initialEntries = [
+    {
+      trackId: 't-old',
+      cacheKey: buildStreamCacheKey('t-old'),
+      title: 'Oldest Song',
+      fileName: 'old.mp3',
+      mimeType: 'audio/mpeg',
+      byteSize: 200 * mb,
+      lastAccessedAt: 1000,
+      cachedAt: 1000,
+    },
+    {
+      trackId: 't-mid',
+      cacheKey: buildStreamCacheKey('t-mid'),
+      title: 'Middle Song',
+      fileName: 'mid.mp3',
+      mimeType: 'audio/mpeg',
+      byteSize: 200 * mb,
+      lastAccessedAt: 2000,
+      cachedAt: 2000,
+    },
+  ];
+
+  // Adding a 150 MB track under a 500 MB budget (400 + 150 = 550 > 500) evicts oldest accessed ('t-old') first
+  const plan = computeStreamCacheEvictions(
+    initialEntries,
+    {
+      trackId: 't-new',
+      cacheKey: buildStreamCacheKey('t-new'),
+      title: 'Newest Song',
+      fileName: 'new.mp3',
+      mimeType: 'audio/mpeg',
+      byteSize: 150 * mb,
+      lastAccessedAt: 3000,
+      cachedAt: 3000,
+    },
+    MAX_STREAM_CACHE_BYTES
+  );
+
+  assert.equal(plan.accepted, true);
+  assert.deepEqual(
+    plan.entriesToEvict.map((e) => e.trackId),
+    ['t-old']
+  );
+  assert.deepEqual(
+    plan.nextEntries.map((e) => e.trackId),
+    ['t-mid', 't-new']
+  );
+  assert.equal(plan.totalBytes, 350 * mb);
+
+  // Oversized single track (> 500 MB limit) is rejected cleanly without disturbing cache
+  const rejected = computeStreamCacheEvictions(
+    initialEntries,
+    {
+      trackId: 't-huge',
+      cacheKey: buildStreamCacheKey('t-huge'),
+      title: 'Oversized Lossless',
+      fileName: 'huge.wav',
+      mimeType: 'audio/wav',
+      byteSize: 550 * mb,
+      lastAccessedAt: 4000,
+      cachedAt: 4000,
+    },
+    MAX_STREAM_CACHE_BYTES
+  );
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.nextEntries.length, 2);
+
+  // Touching 't-old' promotes it above 't-mid' so lowering budget to 250 MB keeps 't-old'
+  const touched = touchStreamCacheEntry(initialEntries, 't-old', 9999);
+  const trimmed = enforceStreamCacheBudget(touched, 250 * mb);
+  assert.deepEqual(
+    trimmed.kept.map((e) => e.trackId),
+    ['t-old']
+  );
+  assert.deepEqual(
+    trimmed.evicted.map((e) => e.trackId),
+    ['t-mid']
+  );
+  assert.equal(summarizeStreamCacheEntries(trimmed.kept).trackCount, 1);
+});
+
+test('batchDownload resolves high-quality URLs and builds deduplicated clean filenames for library, folder, and playlist bundles', async () => {
+  const {
+    buildDownloadFilename,
+    buildSafeBundleFilename,
+    prepareBatchDownloadDescriptors,
+    resolveDirectTrackDownloadUrl,
+  } = await import('./batchDownload');
+
+  assert.equal(buildSafeBundleFilename('Road Trip Vibes / 2026'), 'Road_Trip_Vibes_2026_HQ.zip');
+
+  const used = new Set<string>();
+  const f1 = buildDownloadFilename(
+    { title: 'Midnight', artist: 'The Weeknd', fileName: 'Midnight.flac', mimeType: 'audio/flac' },
+    0,
+    used
+  );
+  const f2 = buildDownloadFilename(
+    { title: 'Midnight', artist: 'The Weeknd', fileName: 'Midnight_copy.flac', mimeType: 'audio/flac' },
+    0,
+    used
+  );
+  assert.equal(f1, '01 - The Weeknd - Midnight.flac');
+  assert.equal(f2, '01 - The Weeknd - Midnight (2).flac');
+
+  const fGeneric = buildDownloadFilename(
+    { title: 'Orbiter Horizon', artist: 'Unknown Artist', fileName: 'orbiter.mp3', mimeType: 'audio/mpeg' },
+    1
+  );
+  assert.equal(fGeneric, '02 - Orbiter Horizon.mp3');
+
+  const driveTrack = {
+    id: 'tr-1',
+    title: 'Solar Echo',
+    artist: 'Luna',
+    album: 'Space',
+    durationSec: 210,
+    fileName: 'Solar Echo.mp3',
+    sizeLabel: '5 MB',
+    mimeType: 'audio/mpeg',
+    folderId: 'f1',
+    folderName: 'Space Folder',
+    streamUrl: '/api/drive/stream/abc123?name=Solar+Echo.mp3',
+    downloadUrl: '/api/drive/stream/abc123?download=1&name=Solar+Echo.mp3',
+    artworkUrl: '',
+    sourceType: 'drive-public' as const,
+  };
+  const pickerTrack = {
+    ...driveTrack,
+    id: 'tr-2',
+    sourceType: 'drive-picker' as const,
+    driveFileId: 'pickerFileXYZ',
+    downloadUrl: '',
+    streamUrl: '',
+  };
+
+  assert.equal(
+    resolveDirectTrackDownloadUrl(driveTrack),
+    '/api/drive/stream/abc123?download=1&name=Solar+Echo.mp3'
+  );
+  assert.ok(
+    resolveDirectTrackDownloadUrl(pickerTrack, 'tkt-123').includes('/api/drive/auth-stream/pickerFileXYZ?download=1&ticket=tkt-123')
+  );
+
+  // Deduplicates repeated track IDs while keeping valid ordered descriptors
+  const descriptors = prepareBatchDownloadDescriptors([driveTrack, driveTrack, pickerTrack], 'tkt-123');
+  assert.equal(descriptors.length, 2);
+  assert.equal(descriptors[0].fileName, '01 - Luna - Solar Echo.mp3');
+  assert.equal(descriptors[1].fileName, '02 - Luna - Solar Echo.mp3');
+});
+
+test('firestickMode detects Fire TV devices, returns fast GPU-light profile, and routes D-pad navigation accurately', async () => {
+  const {
+    detectFirestickDevice,
+    getFirestickOptimizationProfile,
+    getNextDpadCandidate,
+  } = await import('./firestickMode');
+
+  // Fire TV / Firestick 4K Plus user agents & native bridge
+  assert.equal(
+    detectFirestickDevice(
+      'Mozilla/5.0 (Linux; Android 11; AFTKA Build/RS8149) AppleWebKit/537.36 Chrome/116.0.0.0 Safari/537.36',
+      false
+    ),
+    true
+  );
+  assert.equal(
+    detectFirestickDevice(
+      'Mozilla/5.0 (Linux; Android 9; AFTMM) AppleWebKit/537.36',
+      undefined
+    ),
+    true
+  );
+  assert.equal(
+    detectFirestickDevice(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
+      true
+    ),
+    true
+  );
+  assert.equal(
+    detectFirestickDevice(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
+      false
+    ),
+    false
+  );
+
+  // Optimization profile disables heavy GPU passes in Firestick mode
+  const tvProfile = getFirestickOptimizationProfile(true);
+  assert.equal(tvProfile.mode, 'firestick');
+  assert.equal(tvProfile.disableBackdropBlur, true);
+  assert.equal(tvProfile.disableAmbientPulse, true);
+  assert.equal(tvProfile.disableSpectrumRaf, true);
+  assert.equal(tvProfile.fastRowRendering, true);
+  assert.equal(tvProfile.overscanPaddingPx, 24);
+
+  const stdProfile = getFirestickOptimizationProfile(false);
+  assert.equal(stdProfile.mode, 'standard');
+  assert.equal(stdProfile.disableBackdropBlur, false);
+  assert.equal(stdProfile.disableSpectrumRaf, false);
+
+  // 2D spatial D-pad movement across a TV grid
+  const grid = [
+    { id: 'nav-lib', rect: { left: 24, top: 24, right: 200, bottom: 72 } },
+    { id: 'nav-pl', rect: { left: 24, top: 84, right: 200, bottom: 132 } },
+    { id: 'row-1', rect: { left: 240, top: 24, right: 880, bottom: 84 } },
+    { id: 'row-2', rect: { left: 240, top: 94, right: 880, bottom: 154 } },
+    { id: 'fav-1', rect: { left: 900, top: 24, right: 960, bottom: 84 } },
+  ];
+
+  assert.equal(getNextDpadCandidate(grid, 'nav-lib', 'down'), 'nav-pl');
+  assert.equal(getNextDpadCandidate(grid, 'nav-pl', 'up'), 'nav-lib');
+  assert.equal(getNextDpadCandidate(grid, 'nav-lib', 'right'), 'row-1');
+  assert.equal(getNextDpadCandidate(grid, 'row-1', 'right'), 'fav-1');
+  assert.equal(getNextDpadCandidate(grid, 'row-1', 'left'), 'nav-lib');
+  assert.equal(getNextDpadCandidate(grid, 'row-1', 'down'), 'row-2');
+  assert.equal(getNextDpadCandidate(grid, 'row-2', 'up'), 'row-1');
+});
+
+test('libraryInsights separates on-device music from cloud storage in duplicate detection and scope filtering', () => {
+  const sampleTracks: Track[] = [
+    {
+      id: 'dev-1',
+      driveFileId: 'local:1',
+      folderId: 'local-1',
+      folderName: 'Phone Music',
+      title: 'Midnight City',
+      artist: 'M83',
+      album: 'Hurry Up',
+      fileName: 'Midnight City.mp3',
+      mimeType: 'audio/mpeg',
+      sizeLabel: '5.0 MB',
+      durationSec: 243,
+      streamUrl: 'blob:1',
+      downloadUrl: 'blob:1',
+      artworkUrl: '',
+      sourceType: 'local-folder' as const,
+      addedAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'cloud-1',
+      driveFileId: 'drive-1',
+      folderId: 'drive-folder-1',
+      folderName: 'Cloud Drive',
+      title: 'Midnight City',
+      artist: 'M83',
+      album: 'Hurry Up',
+      fileName: 'Midnight City.mp3',
+      mimeType: 'audio/mpeg',
+      sizeLabel: '6.2 MB',
+      durationSec: 243,
+      streamUrl: '/api/drive/stream/drive-1',
+      downloadUrl: '/api/drive/stream/drive-1',
+      artworkUrl: '',
+      sourceType: 'drive-public' as const,
+      addedAt: '2026-01-01T00:00:01.000Z',
+    },
+    {
+      id: 'cloud-2',
+      driveFileId: 'drive-2',
+      folderId: 'drive-folder-2',
+      folderName: 'Backup Drive',
+      title: 'Midnight City',
+      artist: 'M83',
+      album: 'Hurry Up',
+      fileName: 'Midnight City (Copy).mp3',
+      mimeType: 'audio/mpeg',
+      sizeLabel: '4.8 MB',
+      durationSec: 243,
+      streamUrl: '/api/drive/stream/drive-2',
+      downloadUrl: '/api/drive/stream/drive-2',
+      artworkUrl: '',
+      sourceType: 'drive-picker' as const,
+      addedAt: '2026-01-01T00:00:02.000Z',
+    },
+  ];
+
+  assert.equal(getTrackStorageScope(sampleTracks[0]), 'device');
+  assert.equal(getTrackStorageScope(sampleTracks[1]), 'cloud');
+  assert.equal(getTrackStorageScope(sampleTracks[2]), 'cloud');
+
+  assert.equal(filterTracksByScope(sampleTracks, 'all').length, 3);
+  assert.deepEqual(
+    filterTracksByScope(sampleTracks, 'device').map((t) => t.id),
+    ['dev-1']
+  );
+  assert.deepEqual(
+    filterTracksByScope(sampleTracks, 'cloud').map((t) => t.id),
+    ['cloud-1', 'cloud-2']
+  );
+
+  // Device track and Cloud track must NEVER appear together in a duplicate group
+  const duplicates = findDuplicateTracks(sampleTracks);
+  assert.equal(duplicates.length, 1);
+  assert.equal(duplicates[0].storageBucket, 'cloud');
+  assert.deepEqual(
+    duplicates[0].tracks.map((t) => t.id),
+    ['cloud-1', 'cloud-2']
+  );
+  assert.equal(
+    duplicates.some((g) => g.tracks.some((t) => t.id === 'dev-1')),
+    false
+  );
+  assert.deepEqual(collectDuplicateIdsToRemove(sampleTracks), ['cloud-2']);
+
+  // Search respects storage scope
+  assert.equal(searchLibraryTracks(sampleTracks, 'midnight', 'all', 'device').length, 1);
+  assert.equal(searchLibraryTracks(sampleTracks, 'midnight', 'all', 'cloud').length, 2);
+});
+
+test('audioMath studio EQ curve, balance, preamp dB-to-gain, and playback rate clamping work accurately', () => {
+  assert.equal(clampStereoBalance(-2), -1);
+  assert.equal(clampStereoBalance(2), 1);
+  assert.equal(clampStereoBalance(0.35), 0.35);
+
+  assert.equal(clampPlaybackRate(0.2), 0.5);
+  assert.equal(clampPlaybackRate(5), 2);
+  assert.equal(clampPlaybackRate(1.25), 1.25);
+
+  assert.ok(Math.abs(dbToLinearGain(0) - 1) < 1e-6);
+  assert.ok(Math.abs(dbToLinearGain(6) - 1.99526) < 0.01);
+  assert.ok(Math.abs(dbToLinearGain(-6) - 0.50118) < 0.01);
+
+  assert.ok(DEFAULT_EQ_PRESETS.some((p) => p.id === 'edm-club'));
+  assert.ok(DEFAULT_EQ_PRESETS.some((p) => p.id === 'late-night'));
+
+  const pts = computeEqCurvePoints([12, 0, -12, 0, 0, 0, 0, 0, 0, 6], 560, 140, 20, 20);
+  assert.equal(pts.length, 10);
+  assert.equal(pts[0].y, 20); // +12 dB -> top
+  assert.equal(pts[1].y, 70); // 0 dB -> center
+  assert.equal(pts[2].y, 120); // -12 dB -> bottom
+
+  assert.equal(svgYToEqGain(20, 140, 20), 12);
+  assert.equal(svgYToEqGain(70, 140, 20), 0);
+  assert.equal(svgYToEqGain(120, 140, 20), -12);
+});
+
+test('autoSaveStorage parses Android SAF folder info and resolves storage destination modes', () => {
+  assert.deepEqual(parseAndroidAutoSaveFolderJson(null), {
+    isCustom: false,
+    label: 'Downloads/Skytunes',
+    treeUri: '',
+  });
+  assert.deepEqual(
+    parseAndroidAutoSaveFolderJson(
+      JSON.stringify({
+        isCustom: true,
+        label: 'Music / Studio Exports',
+        treeUri: 'content://com.android.externalstorage.documents/tree/primary%3AMusic',
+      })
+    ),
+    {
+      isCustom: true,
+      label: 'Music / Studio Exports',
+      treeUri: 'content://com.android.externalstorage.documents/tree/primary%3AMusic',
+    }
+  );
+
+  const webCustom = resolveAutoSaveDestinationInfo({
+    isAndroidNative: false,
+    webCustomFolderName: 'My Rips',
+    webPickerSupported: true,
+  });
+  assert.equal(webCustom.mode, 'web-custom-folder');
+  assert.equal(webCustom.isCustom, true);
+  assert.equal(webCustom.label, 'My Rips');
+
+  const androidDefault = resolveAutoSaveDestinationInfo({
+    isAndroidNative: true,
+    androidFolderRaw: '{}',
+  });
+  assert.equal(androidDefault.mode, 'android-downloads');
+  assert.equal(androidDefault.isCustom, false);
+  assert.equal(androidDefault.canPickFolder, true);
+});
+
+test('audioMath EQ headroom safety monitor, preset names, and total runtime formatter', () => {
+  assert.equal(formatTotalRuntime(0), '');
+  assert.equal(formatTotalRuntime(185), '3m');
+  assert.equal(formatTotalRuntime(5280), '1h 28m');
+
+  assert.equal(getEqPresetDisplayName('bass-boost', DEFAULT_EQ_PRESETS), 'Bass Boost');
+  assert.equal(getEqPresetDisplayName('custom', DEFAULT_EQ_PRESETS), 'Custom Curve');
+
+  const safeStatus = computeEqHeadroomStatus(true, [2, 1, 0, 0, 0, 0, 0, 0, 1, 2], 0);
+  assert.equal(safeStatus.isClippingRisk, false);
+  assert.equal(safeStatus.peakBandDb, 2);
+  assert.equal(safeStatus.combinedPeakDb, 2);
+
+  const clippedStatus = computeEqHeadroomStatus(true, [9, 6, 2, 0, 0, 0, 0, 0, 0, 0], 4);
+  assert.equal(clippedStatus.isClippingRisk, true);
+  assert.equal(clippedStatus.peakBandDb, 9);
+  assert.equal(clippedStatus.combinedPeakDb, 13);
+  assert.equal(clippedStatus.recommendedPreampDb, -6);
+
+  const bypassedStatus = computeEqHeadroomStatus(false, [12, 12, 0, 0, 0, 0, 0, 0, 0, 0], 12);
+  assert.equal(bypassedStatus.isClippingRisk, false);
+  assert.equal(bypassedStatus.summaryText, 'Bypassed · Flat signal');
+});
+
+test('EQ presets and mapEqBandsToHardware log-frequency interpolation + dB clamping', () => {
+  const requiredNames = ['Flat', 'Bass Boost', 'Rock', 'Vocal', 'Treble'];
+  for (const name of requiredNames) {
+    assert.ok(
+      DEFAULT_EQ_PRESETS.some((p) => p.name === name),
+      `Expected EQ preset "${name}" to exist`
+    );
+  }
+
+  // Simulate typical 5-band Android hardware EQ (60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz)
+  const bassPreset = DEFAULT_EQ_PRESETS.find((p) => p.name === 'Bass Boost')!;
+  const mapped5 = mapEqBandsToHardware(bassPreset.gains, [60, 230, 910, 3600, 14000], -15, 15, 0);
+  assert.equal(mapped5.length, 5);
+  assert.ok(mapped5[0] > 5, '60 Hz hardware band should reflect Bass Boost');
+  assert.ok(mapped5[2] < 0.2, '910 Hz band should remain near flat for Bass Boost');
+  assert.equal(mapped5[4], 0, '14 kHz band should stay flat for Bass Boost');
+
+  // Verify preamp addition and clamping to hardware [-12, +12] dB ceiling
+  const clamped = mapEqBandsToHardware([12, 12, 12, 0, 0, 0, 0, 0, 0, 0], [60, 1000], -12, 12, 6);
+  assert.equal(clamped[0], 12);
+  assert.equal(clamped[1], 6);
+
+  assert.deepEqual(mapEqBandsToHardware(bassPreset.gains, []), []);
+});
+
+test('ReplayGain normalization gain calculation and peak safety ceiling + LoudnessEnhancer mB', () => {
+  const off = calculateNormalizationGainDb({ enabled: false, trackGainDb: -4 });
+  assert.equal(off.appliedGainDb, 0);
+  assert.equal(off.linearGain, 1);
+  assert.equal(off.loudnessEnhancerMb, 0);
+
+  // Track has +4 dB ReplayGain tag, but peak is 0.9 -> -20*log10(0.9) - 0.5 ≈ +0.42 dB max safe boost
+  const peakLimited = calculateNormalizationGainDb({
+    enabled: true,
+    trackGainDb: 4,
+    trackPeak: 0.9,
+  });
+  assert.equal(peakLimited.clippedLimited, true);
+  assert.ok(peakLimited.appliedGainDb < 1.0 && peakLimited.appliedGainDb > 0);
+  assert.equal(peakLimited.loudnessEnhancerMb, Math.round(peakLimited.appliedGainDb * 100));
+
+  // Loud track with -5.5 dB ReplayGain cut
+  const loudCut = calculateNormalizationGainDb({
+    enabled: true,
+    trackGainDb: -5.5,
+    trackPeak: 0.98,
+  });
+  assert.equal(loudCut.appliedGainDb, -5.5);
+  assert.equal(loudCut.loudnessEnhancerMb, 0);
+  assert.ok(loudCut.linearGain < 0.6);
+
+  // Fallback LUFS measurement compensation
+  const quietMeasured = calculateNormalizationGainDb({
+    enabled: true,
+    measuredIntegratedLufs: -18,
+    targetLufs: -14,
+  });
+  assert.equal(quietMeasured.appliedGainDb, 4);
+  assert.equal(quietMeasured.loudnessEnhancerMb, 400);
+
+  assert.equal(dbGainToLoudnessEnhancerMb(-3), 0);
+  assert.equal(dbGainToLoudnessEnhancerMb(4.5), 450);
+  assert.equal(dbGainToLoudnessEnhancerMb(20), 800);
+});
+
+test('crossfade timing schedule (0s gapless vs 1-12s crossfade vs short tracks)', () => {
+  assert.equal(clampCrossfadeSeconds(-5), 0);
+  assert.equal(clampCrossfadeSeconds(25), 12);
+  assert.equal(clampCrossfadeSeconds(6), 6);
+
+  const gapless = computeCrossfadeSchedule(0, 210);
+  assert.equal(gapless.mode, 'gapless');
+  assert.equal(gapless.effectiveSeconds, 0);
+  assert.equal(gapless.triggerAtRemainingSec, 0);
+  assert.ok(gapless.preloadLeadSec >= 1);
+
+  const xfade = computeCrossfadeSchedule(8, 200);
+  assert.equal(xfade.mode, 'crossfade');
+  assert.equal(xfade.effectiveSeconds, 8);
+  assert.equal(xfade.triggerAtRemainingSec, 8);
+  assert.equal(xfade.preloadLeadSec, 12);
+
+  // Short 7s intro track cannot sustain an 8s crossfade -> safely falls back to gapless
+  const shortFallback = computeCrossfadeSchedule(8, 7);
+  assert.equal(shortFallback.mode, 'gapless');
+  assert.equal(shortFallback.effectiveSeconds, 0);
+});
+
+test('sleep timer fade-out factor and remaining countdown calculation', () => {
+  assert.equal(computeRemainingSleepSec(null, 1000), null);
+  assert.equal(computeRemainingSleepSec(65000, 5000), 60);
+  assert.equal(computeRemainingSleepSec(4000, 5000), 0);
+
+  // Outside 15s fade window -> full gain (1)
+  assert.equal(computeSleepTimerFadeFactor(25000, 15000, true), 1);
+  // Halfway through 15s fade window -> 0.5 gain
+  assert.equal(computeSleepTimerFadeFactor(7500, 15000, true), 0.5);
+  // At 0ms -> 0 gain
+  assert.equal(computeSleepTimerFadeFactor(0, 15000, true), 0);
+  // When fadeOut disabled -> always 1 while >0ms
+  assert.equal(computeSleepTimerFadeFactor(3000, 15000, false), 1);
+});
+
+test('audioFx DSP computation, spatial M/S unity preservation, and per-output memory switching', () => {
+  assert.equal(clampAudioFxStrength(-50), 0);
+  assert.equal(clampAudioFxStrength(1500), 1000);
+  assert.equal(resolveEffectiveOutputTarget('auto', 'bluetooth'), 'bluetooth');
+
+  const dsp = computeAudioFxDspParams(
+    {
+      ...DEFAULT_SETTINGS,
+      bassBoostStrength: 600,
+      virtualizerStrength: 800,
+      volumeNormalization: true,
+      audioOutputTarget: 'headphones',
+    },
+    'speaker'
+  );
+  assert.equal(dsp.effectiveOutput, 'headphones');
+  assert.equal(dsp.bassBoostStrength, 600);
+  assert.equal(dsp.virtualizerStrength, 800);
+  assert.ok(dsp.subBassDb > 3);
+  assert.ok(dsp.stereoWidth > 1.3);
+  assert.match(dsp.summaryLabel, /Wired · Bass 60% · Virtualizer 80% · Normalized/);
+
+  const { directW, crossW } = computeSpatialMatrixWeights(dsp.stereoWidth);
+  assert.ok(Math.abs(directW + crossW - 1.0) < 0.002);
+  assert.deepEqual(computeSpatialMatrixWeights(Number.NaN), { directW: 1, crossW: 0 });
+
+  // Per-output profile isolation: tweak speaker, switch to bluetooth, tweak, switch back
+  const editedSpeaker = {
+    ...DEFAULT_SETTINGS,
+    bassBoostStrength: 900,
+    activeEqPresetId: 'vocal-clarity',
+  };
+  const onBluetooth = switchOutputProfileInSettings(editedSpeaker, 'speaker', 'bluetooth');
+  assert.equal(onBluetooth.activeEqPresetId, 'bass-boost');
+  assert.equal(onBluetooth.perOutputProfiles.speaker?.bassBoostStrength, 900);
+
+  const backToSpeaker = switchOutputProfileInSettings(onBluetooth, 'bluetooth', 'speaker');
+  assert.equal(backToSpeaker.bassBoostStrength, 900);
+  assert.equal(backToSpeaker.activeEqPresetId, 'vocal-clarity');
+});
+
+test('library LRU metadata cache, audio spec formatting, and corrupt-track skip guard', () => {
+  const lru = new BoundedLruCache<string, number>({ maxEntries: 2 });
+  lru.set('a', 1);
+  lru.set('b', 2);
+  assert.equal(lru.get('a'), 1); // 'a' refreshed as MRU, 'b' is LRU
+  lru.set('c', 3); // evicts 'b'
+  assert.equal(lru.get('b'), undefined);
+  assert.equal(lru.get('a'), 1);
+  assert.equal(lru.get('c'), 3);
+
+  const trimmed = trimMetadataEntriesToLimits(
+    [
+      { id: '1', updatedAtMs: 10 },
+      { id: '2', updatedAtMs: 30 },
+      { id: '3', updatedAtMs: 20 },
+    ],
+    2
+  );
+  assert.deepEqual(
+    trimmed.map((e) => e.id),
+    ['2', '3']
+  );
+
+  const hydrated = hydrateTracksFromMetadataCache(
+    [
+      {
+        id: 't1',
+        title: 'Demo',
+        artist: 'Artist',
+        album: 'Album',
+        durationSec: 0,
+        fileName: 'demo.flac',
+        sizeLabel: '12 MB',
+        mimeType: 'audio/flac',
+        folderId: 'f1',
+        folderName: 'F1',
+        streamUrl: '/api/demo-audio/t1',
+        downloadUrl: '/api/demo-audio/t1',
+        artworkUrl: '',
+        sourceType: 'drive-public',
+      },
+    ],
+    new Map([
+      [
+        't1',
+        {
+          id: 't1',
+          durationSec: 215,
+          artworkUrl: '/cached.png',
+          audioSpecs: { codec: 'FLAC', sampleRateHz: 96000, bitrateKbps: 2800, channels: 2 },
+          updatedAtMs: 100,
+        },
+      ],
+    ])
+  );
+  assert.equal(hydrated[0].durationSec, 215);
+  assert.equal(hydrated[0].artworkUrl, '/cached.png');
+  assert.equal(formatTrackAudioSpecs(hydrated[0].audioSpecs), 'FLAC · 2800 kbps · 96 kHz · Stereo');
+
+  // Corrupt track skip guard skips while under cap, stops safely at cap
+  const skip1 = evaluateTrackFailureSkip({
+    queueLength: 10,
+    currentIndex: 2,
+    consecutiveFailures: 0,
+    maxConsecutiveFailures: 5,
+    trackTitle: 'Broken File',
+  });
+  assert.equal(skip1.shouldSkip, true);
+  assert.equal(skip1.nextIndex, 3);
+  assert.equal(skip1.nextConsecutiveFailures, 1);
+
+  const stop = evaluateTrackFailureSkip({
+    queueLength: 10,
+    currentIndex: 6,
+    consecutiveFailures: 4,
+    maxConsecutiveFailures: 5,
+    trackTitle: 'Broken File 5',
+  });
+  assert.equal(stop.shouldSkip, false);
+  assert.equal(stop.nextIndex, -1);
+});
+
+test('visualizerPermission resolves grant, denial, permanent denial, Settings return, lifecycle, capture size, and decorative fallback', async () => {
+  const {
+    VISUALIZER_PERMISSION_RATIONALE,
+    handleVisualizerPrePromptConfirm,
+    pickValidVisualizerCaptureSize,
+    resolveResumePermissionTransition,
+    resolveVisualizerPermissionStatus,
+    resolveVisualizerRenderState,
+    resolveVisualizerSessionLifecycle,
+  } = await import('./visualizerPermission');
+
+  // Exact plain-English pre-prompt rationale before system permission dialog
+  assert.equal(
+    VISUALIZER_PERMISSION_RATIONALE,
+    'SkyTunes needs microphone permission only to read the audio waveform for the visualizer — it does not record or send audio'
+  );
+
+  // 1. Permission resolution states on native Android
+  assert.equal(
+    resolveVisualizerPermissionStatus({
+      isNativeAndroid: true,
+      granted: true,
+      askedBefore: true,
+      shouldShowRationale: false,
+    }),
+    'granted'
+  );
+  assert.equal(
+    resolveVisualizerPermissionStatus({
+      isNativeAndroid: true,
+      granted: false,
+      askedBefore: false,
+      shouldShowRationale: false,
+    }),
+    'prompt_required'
+  );
+  assert.equal(
+    resolveVisualizerPermissionStatus({
+      isNativeAndroid: true,
+      granted: false,
+      askedBefore: true,
+      shouldShowRationale: true,
+    }),
+    'denied'
+  );
+  assert.equal(
+    resolveVisualizerPermissionStatus({
+      isNativeAndroid: true,
+      granted: false,
+      askedBefore: true,
+      shouldShowRationale: false,
+    }),
+    'permanently_denied'
+  );
+  assert.equal(
+    resolveVisualizerPermissionStatus({
+      isNativeAndroid: false,
+      granted: false,
+      askedBefore: false,
+      shouldShowRationale: false,
+    }),
+    'granted'
+  );
+
+  // 2. Pre-prompt confirmation action
+  assert.equal(
+    handleVisualizerPrePromptConfirm({ isNativeAndroid: true, status: 'prompt_required' }),
+    'request_system'
+  );
+  assert.equal(
+    handleVisualizerPrePromptConfirm({ isNativeAndroid: true, status: 'denied' }),
+    'request_system'
+  );
+  assert.equal(
+    handleVisualizerPrePromptConfirm({ isNativeAndroid: true, status: 'permanently_denied' }),
+    'open_settings'
+  );
+  assert.equal(
+    handleVisualizerPrePromptConfirm({ isNativeAndroid: true, status: 'granted' }),
+    'already_granted'
+  );
+
+  // 3. Return from Android App Settings (onResume) re-checks and auto-starts visualizer when granted
+  const resumedGranted = resolveResumePermissionTransition({
+    wasOpenOnSettings: true,
+    prevStatus: 'permanently_denied',
+    nextStatus: 'granted',
+    isPlaying: true,
+  });
+  assert.equal(resumedGranted.nextStatus, 'granted');
+  assert.equal(resumedGranted.resumedFromSettings, true);
+  assert.equal(resumedGranted.shouldAutoStartVisualizer, true);
+
+  const resumedStillDenied = resolveResumePermissionTransition({
+    wasOpenOnSettings: true,
+    prevStatus: 'permanently_denied',
+    nextStatus: 'permanently_denied',
+    isPlaying: true,
+  });
+  assert.equal(resumedStillDenied.shouldAutoStartVisualizer, false);
+  assert.equal(resumedStillDenied.resumedFromSettings, false);
+
+  // 4. Visualizer session start/stop/release lifecycle
+  assert.deepEqual(
+    resolveVisualizerSessionLifecycle({
+      isNativeAndroid: true,
+      permissionStatus: 'granted',
+      isPlaying: true,
+      isVisualizerScreenOpen: true,
+      audioSessionId: 42,
+    }),
+    { shouldRunVisualizer: true, shouldReleaseVisualizer: false }
+  );
+  assert.deepEqual(
+    resolveVisualizerSessionLifecycle({
+      isNativeAndroid: true,
+      permissionStatus: 'granted',
+      isPlaying: false,
+      isVisualizerScreenOpen: true,
+      audioSessionId: 42,
+    }),
+    { shouldRunVisualizer: false, shouldReleaseVisualizer: true }
+  );
+  assert.deepEqual(
+    resolveVisualizerSessionLifecycle({
+      isNativeAndroid: true,
+      permissionStatus: 'granted',
+      isPlaying: true,
+      isVisualizerScreenOpen: false,
+      audioSessionId: 42,
+    }),
+    { shouldRunVisualizer: false, shouldReleaseVisualizer: true }
+  );
+  assert.deepEqual(
+    resolveVisualizerSessionLifecycle({
+      isNativeAndroid: true,
+      permissionStatus: 'denied',
+      isPlaying: true,
+      isVisualizerScreenOpen: true,
+      audioSessionId: 42,
+    }),
+    { shouldRunVisualizer: false, shouldReleaseVisualizer: true }
+  );
+
+  // 5. Capture size selection clamped strictly inside power-of-two hardware range
+  assert.equal(pickValidVisualizerCaptureSize(128, 1024, 256), 256);
+  assert.equal(pickValidVisualizerCaptureSize(64, 128, 256), 128);
+  assert.equal(pickValidVisualizerCaptureSize(512, 2048, 256), 512);
+  assert.equal(pickValidVisualizerCaptureSize(100, 300, 256), 256);
+
+  // 6. Hardware Visualizer failure falls back to explicitly labeled decorative animation
+  const hwFail = resolveVisualizerRenderState({
+    isNativeAndroid: true,
+    isPlaying: true,
+    permissionStatus: 'granted',
+    visualizerInitFailed: true,
+    visualizerError: 'Audio session blocked Visualizer',
+  });
+  assert.equal(hwFail.mode, 'decorative_fallback');
+  assert.equal(hwFail.isDecorativeFallback, true);
+  assert.match(hwFail.message, /Audio session blocked Visualizer/);
+
+  const live = resolveVisualizerRenderState({
+    isNativeAndroid: true,
+    isPlaying: true,
+    permissionStatus: 'granted',
+    visualizerInitFailed: false,
+  });
+  assert.equal(live.mode, 'live_fft');
+  assert.equal(live.isDecorativeFallback, false);
+});
+
+
+
+
+

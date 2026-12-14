@@ -6,6 +6,7 @@ import {
   ListMusic,
   Pause,
   Play,
+  Search,
   Settings,
   WifiOff,
 } from 'lucide-react';
@@ -17,9 +18,12 @@ import {
   QueueModal,
   SleepTimerModal,
 } from './components/DeckModals';
+import { BatchDownloadModal } from './components/BatchDownloadModal';
 import { ExtractorView } from './components/ExtractorView';
+import { FirestickShell } from './components/FirestickShell';
 import { LibraryView } from './components/LibraryView';
 import { PlaylistsView } from './components/PlaylistsView';
+import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { SpaceshipDeck } from './components/SpaceshipDeck';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -33,6 +37,8 @@ import { openGooglePicker } from './services/googlePicker';
 import { pickArtworkByIndex } from './services/seedLibrary';
 import type {
   AppTab,
+  AudioOutputRoute,
+  BatchDownloadRequest,
   DriveFolderSource,
   EqPreset,
   LibrarySortMode,
@@ -40,13 +46,19 @@ import type {
   Playlist,
   PlayHistoryEntry,
   SkytunesSettings,
+  StreamCacheStats,
   Track,
+  TrackAudioSpecs,
 } from './types/skytunes';
 import {
+  computeAudioFxDspParams,
   computePulseDurationMs,
+  DEFAULT_EQ_PRESETS,
   DEFAULT_SETTINGS,
   getContrastTextHex,
   hexToRgbTriplet,
+  resolveEffectiveOutputTarget,
+  switchOutputProfileInSettings,
 } from './utils/audioMath';
 import {
   cleanTrackMetadata,
@@ -54,6 +66,12 @@ import {
   guessAudioMimeType,
   isAudioFileName,
 } from './utils/driveParser';
+import {
+  hydrateTracksFromMetadataCache,
+  loadMetadataCache,
+  scheduleSaveMetadataCache,
+  type CachedTrackMetadata,
+} from './utils/libraryCache';
 import {
   createEmptyStats,
   pushRecentSearchQuery,
@@ -69,6 +87,22 @@ import {
   type SavedViewState,
 } from './utils/playlistUtils';
 
+import {
+  applyTrackOverridesToList,
+  getCachedTrackLyrics,
+  saveCachedTrackLyrics,
+  upsertTrackOverride,
+  type CachedLyricsEntry,
+  type TrackLyricsOverride,
+} from './utils/lyricsParser';
+import {
+  clearStreamCache,
+  getStreamCacheStats,
+  STREAM_CACHE_UPDATED_EVENT,
+  syncNativeStreamCacheConfig,
+  trimStreamCacheToLimit,
+} from './utils/streamCache';
+
 const STORAGE_KEYS = {
   folders: 'skytunes.folders.v1',
   tracks: 'skytunes.tracks.v1',
@@ -78,6 +112,8 @@ const STORAGE_KEYS = {
   favorites: 'skytunes.favorites.v1',
   history: 'skytunes.history.v1',
   stats: 'skytunes.stats.v1',
+  lyricsOverrides: 'skytunes.lyricsOverrides.v1',
+  lyricsCache: 'skytunes.lyricsCache.v1',
 };
 
 export default function App() {
@@ -87,7 +123,16 @@ export default function App() {
     const rawFolders = loadJsonStorage<DriveFolderSource[]>(STORAGE_KEYS.folders, []);
     const rawTracks = loadJsonStorage<Track[]>(STORAGE_KEYS.tracks, []);
     const rawPlaylists = loadJsonStorage<Playlist[]>(STORAGE_KEYS.playlists, []);
+    const savedOverrides = loadJsonStorage<Record<string, TrackLyricsOverride>>(
+      STORAGE_KEYS.lyricsOverrides,
+      {}
+    );
+    const metaCache = loadMetadataCache();
     const cleaned = filterOutBuiltinSamples(rawFolders, rawTracks, rawPlaylists);
+    const overriddenTracks = hydrateTracksFromMetadataCache(
+      applyTrackOverridesToList(cleaned.tracks, savedOverrides),
+      metaCache
+    );
     const rawView = loadJsonStorage<Partial<SavedViewState>>(STORAGE_KEYS.viewState, {});
     const normalizedView = normalizeSavedViewState(
       rawView,
@@ -96,14 +141,45 @@ export default function App() {
     );
     return {
       ...cleaned,
+      tracks: overriddenTracks,
+      lyricsOverrides: savedOverrides,
+      metaCache,
       viewState: normalizedView,
     };
   });
 
-  const [settings, setSettings] = useState<SkytunesSettings>(() => ({
-    ...DEFAULT_SETTINGS,
-    ...loadJsonStorage<Partial<SkytunesSettings>>(STORAGE_KEYS.settings, {}),
-  }));
+  const metaCacheRef = useRef<Map<string, CachedTrackMetadata>>(initialLibrary.metaCache);
+
+  const [settings, setSettings] = useState<SkytunesSettings>(() => {
+    const rawSaved = loadJsonStorage<Partial<SkytunesSettings>>(STORAGE_KEYS.settings, {});
+    const {
+      dolbyMode: _legacyMode,
+      dolbyProfile: _legacyProfile,
+      dolbyOutputTarget: _legacyOut,
+      dolbySpatialStrength: _legacySpat,
+      dolbyBassEnhancer: _legacyBass,
+      dolbyDialogueEnhancer: _legacyDiag,
+      dolbyHiResBtUpscale: _legacyUpscale,
+      dolbyVolumeLeveler: _legacyLeveler,
+      ...rest
+    } = rawSaved as Partial<SkytunesSettings> & Record<string, unknown>;
+    void _legacyMode;
+    void _legacyProfile;
+    void _legacyOut;
+    void _legacySpat;
+    void _legacyBass;
+    void _legacyDiag;
+    void _legacyUpscale;
+    void _legacyLeveler;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...rest,
+      perOutputProfiles: {
+        ...DEFAULT_SETTINGS.perOutputProfiles,
+        ...(rest.perOutputProfiles || {}),
+      },
+    };
+  });
 
   const [folders, setFolders] = useState<DriveFolderSource[]>(initialLibrary.folders);
   const [tracks, setTracks] = useState<Track[]>(initialLibrary.tracks);
@@ -119,12 +195,25 @@ export default function App() {
     ...createEmptyStats(),
     ...loadJsonStorage<Partial<ListeningStats>>(STORAGE_KEYS.stats, {}),
   }));
+  const [lyricsOverrides, setLyricsOverrides] = useState<Record<string, TrackLyricsOverride>>(
+    initialLibrary.lyricsOverrides
+  );
+  const [lyricsCache, setLyricsCache] = useState<Record<string, CachedLyricsEntry>>(() =>
+    loadJsonStorage<Record<string, CachedLyricsEntry>>(STORAGE_KEYS.lyricsCache, {})
+  );
+  const lyricsOverridesRef = useRef(lyricsOverrides);
+  lyricsOverridesRef.current = lyricsOverrides;
 
   const [queueModalOpen, setQueueModalOpen] = useState(false);
   const [lyricsModalOpen, setLyricsModalOpen] = useState(false);
   const [sleepModalOpen, setSleepModalOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
   const [carModeOpen, setCarModeOpen] = useState(false);
+  const [streamCacheStats, setStreamCacheStats] = useState<StreamCacheStats>(() =>
+    getStreamCacheStats()
+  );
+  const [batchDownloadRequest, setBatchDownloadRequest] =
+    useState<BatchDownloadRequest | null>(null);
 
   const activeTab = viewState.activeTab;
 
@@ -194,12 +283,60 @@ export default function App() {
     }));
   }, []);
 
+  const handleTrackAudioSpecsDiscovered = useCallback(
+    (trackId: string, specs: TrackAudioSpecs, durationSec?: number) => {
+      const existing = metaCacheRef.current.get(trackId);
+      metaCacheRef.current.set(trackId, {
+        ...existing,
+        id: trackId,
+        audioSpecs: specs,
+        durationSec:
+          typeof durationSec === 'number' && durationSec > 0
+            ? durationSec
+            : existing?.durationSec,
+        updatedAtMs: Date.now(),
+      });
+      scheduleSaveMetadataCache(metaCacheRef.current);
+
+      setTracks((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
+          if (t.id !== trackId) return t;
+          const nextDur =
+            (!t.durationSec || t.durationSec <= 0) && durationSec && durationSec > 0
+              ? durationSec
+              : t.durationSec;
+          const sameSpecs =
+            t.audioSpecs?.codec === specs.codec &&
+            t.audioSpecs?.bitrateKbps === specs.bitrateKbps &&
+            t.audioSpecs?.sampleRateHz === specs.sampleRateHz &&
+            t.audioSpecs?.channels === specs.channels;
+          if (sameSpecs && nextDur === t.durationSec) return t;
+          changed = true;
+          return { ...t, audioSpecs: specs, durationSec: nextDur };
+        });
+        return changed ? next : prev;
+      });
+    },
+    []
+  );
+
   const audio = useSkytunesAudio({
     eqEnabled: settings.eqEnabled,
     eqGains: settings.eqGains,
+    eqPreampDb: settings.eqPreampDb,
+    stereoBalance: settings.stereoBalance,
+    playbackRate: settings.playbackRate,
     crossfadeSeconds: settings.crossfadeSeconds,
     lowPowerBackground: settings.lowPowerBackground,
     volumeNormalization: settings.volumeNormalization,
+    bassBoostStrength: settings.bassBoostStrength,
+    virtualizerStrength: settings.virtualizerStrength,
+    spatializerEnabled: settings.spatializerEnabled,
+    headTrackingEnabled: settings.headTrackingEnabled,
+    audioOutputTarget: settings.audioOutputTarget,
+    streamCacheEnabled: settings.streamCacheEnabled,
+    streamCacheLimitMb: settings.streamCacheLimitMb,
     allTracks: tracks,
     initialTrack: initialTrackAndQueue.restoredTrack,
     initialQueue: initialTrackAndQueue.restoredQueue,
@@ -207,7 +344,62 @@ export default function App() {
     onTrackStarted: handleTrackStarted,
     onListeningTick: handleListeningTick,
     onFavoriteToggle: (t) => handleToggleFavorite(t.id),
+    onTrackAudioSpecsDiscovered: handleTrackAudioSpecsDiscovered,
   });
+
+  const effectiveOutputRoute: AudioOutputRoute = useMemo(
+    () => resolveEffectiveOutputTarget(settings.audioOutputTarget, audio.detectedOutput.type),
+    [settings.audioOutputTarget, audio.detectedOutput.type]
+  );
+
+  const prevOutputRouteRef = useRef<AudioOutputRoute>(effectiveOutputRoute);
+  useEffect(() => {
+    const prevRoute = prevOutputRouteRef.current;
+    if (prevRoute === effectiveOutputRoute) return;
+    prevOutputRouteRef.current = effectiveOutputRoute;
+    setSettings((prev) => {
+      if (!prev.perOutputMemoryEnabled) return prev;
+      return switchOutputProfileInSettings(prev, prevRoute, effectiveOutputRoute);
+    });
+  }, [effectiveOutputRoute]);
+
+  const audioFxSummary = useMemo(
+    () => computeAudioFxDspParams(settings, audio.detectedOutput.type).summaryLabel,
+    [settings, audio.detectedOutput.type]
+  );
+
+  useEffect(() => {
+    const refreshCache = () => {
+      setStreamCacheStats(getStreamCacheStats());
+    };
+    const onCacheEvent = (ev: Event) => {
+      const custom = ev as CustomEvent<StreamCacheStats>;
+      if (custom?.detail && typeof custom.detail.totalBytes === 'number') {
+        setStreamCacheStats(custom.detail);
+      } else {
+        refreshCache();
+      }
+    };
+    window.addEventListener(STREAM_CACHE_UPDATED_EVENT, onCacheEvent);
+    window.addEventListener('focus', refreshCache);
+    refreshCache();
+    return () => {
+      window.removeEventListener(STREAM_CACHE_UPDATED_EVENT, onCacheEvent);
+      window.removeEventListener('focus', refreshCache);
+    };
+  }, []);
+
+  useEffect(() => {
+    syncNativeStreamCacheConfig(settings.streamCacheEnabled, settings.streamCacheLimitMb);
+    void trimStreamCacheToLimit(settings.streamCacheLimitMb).then((nextStats) => {
+      setStreamCacheStats(nextStats);
+    });
+  }, [settings.streamCacheEnabled, settings.streamCacheLimitMb]);
+
+  const handleClearStreamCache = useCallback(async () => {
+    const cleared = await clearStreamCache();
+    setStreamCacheStats(cleared);
+  }, []);
 
   const viewStateRef = useRef(viewState);
   viewStateRef.current = viewState;
@@ -279,6 +471,14 @@ export default function App() {
   useEffect(() => {
     saveJsonStorage(STORAGE_KEYS.stats, stats);
   }, [stats]);
+
+  useEffect(() => {
+    saveJsonStorage(STORAGE_KEYS.lyricsOverrides, lyricsOverrides);
+  }, [lyricsOverrides]);
+
+  useEffect(() => {
+    saveJsonStorage(STORAGE_KEYS.lyricsCache, lyricsCache);
+  }, [lyricsCache]);
 
   const isCurrentFavorite = Boolean(
     audio.currentTrack && favoriteTrackIds.includes(audio.currentTrack.id)
@@ -491,43 +691,46 @@ export default function App() {
   }, []);
 
   // Apply Dark / Light / System Auto theme cleanly via .dark class on <html>
+  // Firestick 4K Plus 10-foot cinema mode always runs in high-contrast dark obsidian mode
   useEffect(() => {
     const root = document.documentElement;
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
     const applyTheme = () => {
       const shouldBeDark =
+        settings.firestickMode ||
         settings.themeMode === 'dark' ||
         (settings.themeMode === 'auto' && mediaQuery.matches);
       root.classList.toggle('dark', shouldBeDark);
       const themeMeta = document.querySelector('meta[name="theme-color"]');
       if (themeMeta) {
-        themeMeta.setAttribute('content', shouldBeDark ? '#080B12' : '#F8FAFC');
+        themeMeta.setAttribute('content', shouldBeDark ? '#070B14' : '#F8FAFC');
       }
     };
 
     applyTheme();
-    if (settings.themeMode === 'auto') {
+    if (settings.themeMode === 'auto' && !settings.firestickMode) {
       mediaQuery.addEventListener('change', applyTheme);
       return () => mediaQuery.removeEventListener('change', applyTheme);
     }
-  }, [settings.themeMode]);
+  }, [settings.themeMode, settings.firestickMode]);
 
-  // Apply dynamic neon color & animation pulse speed CSS variables
+  // Apply dynamic neon color, animation pulse speed, and Firestick TV mode CSS variables
   useEffect(() => {
     const root = document.documentElement;
+    root.dataset.uiMode = settings.firestickMode ? 'firestick' : 'standard';
     root.style.setProperty('--neon-hex', settings.neonColorHex);
     root.style.setProperty('--neon-rgb', hexToRgbTriplet(settings.neonColorHex));
     root.style.setProperty('--neon-on-bg', getContrastTextHex(settings.neonColorHex));
     const pulseMs = computePulseDurationMs(settings.pulseSpeed);
-    if (pulseMs === 0) {
+    if (pulseMs === 0 || settings.firestickMode) {
       root.style.setProperty('--pulse-duration', '3s');
       root.style.setProperty('--pulse-play-state', 'paused');
     } else {
       root.style.setProperty('--pulse-duration', `${pulseMs}ms`);
       root.style.setProperty('--pulse-play-state', 'running');
     }
-  }, [settings.neonColorHex, settings.pulseSpeed]);
+  }, [settings.neonColorHex, settings.pulseSpeed, settings.firestickMode]);
 
   const handleUpdateSettings = useCallback((patch: Partial<SkytunesSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -541,6 +744,18 @@ export default function App() {
       eqEnabled: true,
     }));
   }, []);
+
+  const handleApplyEqPresetById = useCallback(
+    (presetId: string) => {
+      const preset = [...DEFAULT_EQ_PRESETS, ...settings.customEqPresets].find(
+        (p) => p.id === presetId
+      );
+      if (preset) {
+        handleApplyEqPreset(preset);
+      }
+    },
+    [handleApplyEqPreset, settings.customEqPresets]
+  );
 
   const handleSaveCustomEqPreset = useCallback((name: string) => {
     setSettings((prev) => {
@@ -626,9 +841,27 @@ export default function App() {
           const rest = prev.filter((f) => f.id !== newFolder.id);
           return [...rest, newFolder];
         });
+        const overriddenFetched = hydrateTracksFromMetadataCache(
+          applyTrackOverridesToList(fetchedTracks, lyricsOverridesRef.current),
+          metaCacheRef.current
+        );
+        for (const item of overriddenFetched) {
+          if (item.durationSec > 0 || item.artworkUrl) {
+            const prevEntry = metaCacheRef.current.get(item.id);
+            metaCacheRef.current.set(item.id, {
+              ...prevEntry,
+              id: item.id,
+              durationSec: item.durationSec > 0 ? item.durationSec : prevEntry?.durationSec,
+              artworkUrl: item.artworkUrl || prevEntry?.artworkUrl,
+              audioSpecs: item.audioSpecs || prevEntry?.audioSpecs,
+              updatedAtMs: Date.now(),
+            });
+          }
+        }
+        scheduleSaveMetadataCache(metaCacheRef.current);
         setTracks((prev) => {
           const rest = prev.filter((t) => t.folderId !== newFolder.id);
-          return [...rest, ...fetchedTracks];
+          return [...rest, ...overriddenFetched];
         });
         return true;
       } catch {
@@ -641,19 +874,173 @@ export default function App() {
     []
   );
 
+  const handleMountAndroidFolder = useCallback(async (treeUri: string): Promise<boolean> => {
+    const trimmed = treeUri.trim();
+    if (!trimmed) return false;
+    setFolderError(null);
+    setIsAddingFolder(true);
+    try {
+      const res = await fetch(
+        `/api/local-folder/scan?treeUri=${encodeURIComponent(trimmed)}`,
+        { cache: 'no-store' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setFolderError(data.error || 'Could not scan the selected device or cloud folder.');
+        return false;
+      }
+
+      const stamp = new Date().toISOString();
+      const fetchedTracks: Track[] = (data.tracks || []).map(
+        (t: Omit<Track, 'artworkUrl'>, idx: number) => ({
+          ...t,
+          artworkUrl: pickArtworkByIndex(idx),
+          addedAt: t.addedAt || stamp,
+        })
+      );
+
+      if (fetchedTracks.length === 0) {
+        setFolderError(
+          'No supported audio files (MP3, M4A, FLAC, WAV, OGG, OPUS) were found in that folder.'
+        );
+        return false;
+      }
+
+      const newFolder: DriveFolderSource = {
+        id: data.folderId,
+        name: data.folderName || 'Device / Cloud Folder',
+        url: trimmed,
+        localTreeUri: trimmed,
+        addedAt: stamp,
+        lastSyncedAt: stamp,
+        trackCount: fetchedTracks.length,
+      };
+
+      setFolders((prev) => [...prev.filter((f) => f.id !== newFolder.id), newFolder]);
+      const hydrated = hydrateTracksFromMetadataCache(
+        applyTrackOverridesToList(fetchedTracks, lyricsOverridesRef.current),
+        metaCacheRef.current
+      );
+      setTracks((prev) => [
+        ...prev.filter((t) => t.folderId !== newFolder.id),
+        ...hydrated,
+      ]);
+      return true;
+    } catch {
+      setFolderError('Unable to scan the selected device or cloud folder.');
+      return false;
+    } finally {
+      setIsAddingFolder(false);
+      setIsPickingDrive(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    window.__skytunesLocalFolderPicked = (treeUri: string) => {
+      if (!treeUri) {
+        setIsPickingDrive(false);
+        return;
+      }
+      void handleMountAndroidFolder(treeUri);
+    };
+    return () => {
+      delete window.__skytunesLocalFolderPicked;
+    };
+  }, [handleMountAndroidFolder]);
+
+  const handlePickWebLocalFolder = useCallback(
+    async (files: FileList | null): Promise<boolean> => {
+      if (!files || files.length === 0) return false;
+      setFolderError(null);
+      setIsAddingFolder(true);
+      try {
+        const audioFiles = Array.from(files).filter(
+          (file) => file.type.startsWith('audio/') || isAudioFileName(file.name)
+        );
+        if (audioFiles.length === 0) {
+          setFolderError(
+            'No supported audio files (MP3, M4A, FLAC, WAV, OGG, OPUS) were found in that folder.'
+          );
+          return false;
+        }
+
+        const relPath = (audioFiles[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+        const folderName = relPath.includes('/')
+          ? relPath.split('/')[0] || 'Local Folder'
+          : 'Local Music Folder';
+        const folderId = `web-local-${Date.now()}`;
+        const stamp = new Date().toISOString();
+
+        const mappedTracks: Track[] = audioFiles.map((file, idx) => {
+          const { title, artist } = cleanTrackMetadata(file.name);
+          const objUrl = URL.createObjectURL(file);
+          return {
+            id: `${folderId}-${idx}-${file.name}`,
+            title,
+            artist: artist === 'Public Drive Archive' ? 'Unknown Artist' : artist,
+            album: folderName,
+            durationSec: 0,
+            fileName: file.name,
+            sizeLabel:
+              file.size > 0
+                ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+                : 'Local File',
+            mimeType: file.type || guessAudioMimeType(file.name),
+            folderId,
+            folderName,
+            streamUrl: objUrl,
+            downloadUrl: objUrl,
+            artworkUrl: pickArtworkByIndex(idx),
+            sourceType: 'local-folder',
+            addedAt: stamp,
+          };
+        });
+
+        const newFolder: DriveFolderSource = {
+          id: folderId,
+          name: folderName,
+          url: `local://${folderName}`,
+          isSessionOnly: true,
+          addedAt: stamp,
+          lastSyncedAt: stamp,
+          trackCount: mappedTracks.length,
+        };
+
+        setFolders((prev) => [...prev, newFolder]);
+        setTracks((prev) => [...prev, ...mappedTracks]);
+        return true;
+      } finally {
+        setIsAddingFolder(false);
+      }
+    },
+    []
+  );
+
   const handleRefreshFolder = useCallback(async (folderId: string) => {
     setRefreshingFolderId(folderId);
     setFolderError(null);
     try {
       const existing = folders.find((f) => f.id === folderId);
-      const res = await fetch('/api/drive/public-folder', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          folderUrlOrId: existing?.url || folderId,
-          customName: existing?.name,
-        }),
-      });
+      if (existing?.isSessionOnly) {
+        setFolderError(
+          'Browser-picked folders stay mounted for this session — re-pick the folder in Import to refresh.'
+        );
+        return;
+      }
+
+      const localUri = existing?.localTreeUri || (existing?.url?.startsWith('content://') ? existing.url : '');
+      const res = localUri
+        ? await fetch(`/api/local-folder/scan?treeUri=${encodeURIComponent(localUri)}`, {
+            cache: 'no-store',
+          })
+        : await fetch('/api/drive/public-folder', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folderUrlOrId: existing?.url || folderId,
+              customName: existing?.name,
+            }),
+          });
       const data = await res.json();
       if (!res.ok) {
         setFolderError(data.error || 'Failed to refresh folder.');
@@ -670,9 +1057,13 @@ export default function App() {
           addedAt: existingAddedMap.get(t.id) || t.addedAt || nowStamp,
         })
       );
+      const refreshed = hydrateTracksFromMetadataCache(
+        applyTrackOverridesToList(fetchedTracks, lyricsOverridesRef.current),
+        metaCacheRef.current
+      );
       setTracks((prev) => [
         ...prev.filter((t) => t.folderId !== folderId),
-        ...fetchedTracks,
+        ...refreshed,
       ]);
       setFolders((prev) =>
         prev.map((f) =>
@@ -686,7 +1077,7 @@ export default function App() {
         )
       );
     } catch {
-      setFolderError('Failed to refresh public Google Drive folder.');
+      setFolderError('Failed to refresh folder.');
     } finally {
       setRefreshingFolderId(null);
     }
@@ -717,6 +1108,18 @@ export default function App() {
   const handleOpenGooglePicker = useCallback(async () => {
     setFolderError(null);
     setIsPickingDrive(true);
+    // On Android APK (including sideloaded devices), use Android's native SAF folder/cloud picker
+    // (works with Google Drive, OneDrive, Dropbox, SD Card, Downloads with zero OAuth lock-in).
+    if (window.SkytunesAndroidBridge?.pickLocalAudioFolder) {
+      try {
+        window.SkytunesAndroidBridge.pickLocalAudioFolder();
+      } catch {
+        setIsPickingDrive(false);
+        setFolderError('Unable to open device/cloud folder picker.');
+      }
+      return;
+    }
+
     try {
       let token = getDriveAccessToken();
       if (!token) {
@@ -831,14 +1234,16 @@ export default function App() {
       });
       setTracks((prev) => {
         const byId = new Map(prev.map((t) => [t.id, t]));
-        for (const nt of newTracks) {
+        for (const nt of applyTrackOverridesToList(newTracks, lyricsOverridesRef.current)) {
           byId.set(nt.id, nt);
         }
         return Array.from(byId.values());
       });
     } catch (err: unknown) {
+      const rawMsg =
+        err instanceof Error ? err.message : 'Unable to pick files from Google Drive.';
       setFolderError(
-        err instanceof Error ? err.message : 'Unable to pick files from Google Drive.'
+        `${rawMsg} — Tip: Share any Drive folder as "Anyone with the link" or use Device / Cloud Folder so any user can mount it.`
       );
     } finally {
       setIsPickingDrive(false);
@@ -1067,7 +1472,76 @@ export default function App() {
     [audio, handleToggleFavorite, tracks]
   );
 
-  const handleHeaderAction = () => {
+  const handleUpdateTrackMetadata = useCallback(
+    (targetTrack: Track, update: { title: string; artist: string }) => {
+      const cleanTitle = update.title.trim() || targetTrack.title;
+      const cleanArtist = update.artist.trim() || targetTrack.artist;
+      const patch: Partial<Track> = { title: cleanTitle, artist: cleanArtist };
+
+      setLyricsOverrides((prev) => {
+        const next = upsertTrackOverride(prev, targetTrack, {
+          title: cleanTitle,
+          artist: cleanArtist,
+          lyricsQuery: `${cleanTitle} ${cleanArtist}`.trim(),
+          updatedAt: new Date().toISOString(),
+        });
+        saveJsonStorage(STORAGE_KEYS.lyricsOverrides, next);
+        return next;
+      });
+
+      setTracks((prev) =>
+        prev.map((t) => (t.id === targetTrack.id ? { ...t, ...patch } : t))
+      );
+      audio.updateTrackMetadata(targetTrack.id, patch);
+    },
+    [audio]
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (settings.firestickMode) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.code === 'Space') {
+        if (target?.tagName === 'BUTTON' || target?.tagName === 'A') return;
+        e.preventDefault();
+        if (audio.currentTrack) {
+          void audio.togglePlayPause();
+        } else if (tracks.length > 0) {
+          audio.playTrack(tracks[0], tracks);
+        }
+      } else if (e.code === 'ArrowRight' && audio.currentTrack) {
+        e.preventDefault();
+        audio.seekTo(audio.currentTime + 5);
+      } else if (e.code === 'ArrowLeft' && audio.currentTrack) {
+        e.preventDefault();
+        audio.seekTo(Math.max(0, audio.currentTime - 5));
+      } else if (e.code === 'ArrowUp') {
+        e.preventDefault();
+        audio.setVolume(Math.min(1, audio.volume + 0.05));
+      } else if (e.code === 'ArrowDown') {
+        e.preventDefault();
+        audio.setVolume(Math.max(0, audio.volume - 0.05));
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        audio.toggleMute();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [audio, settings.firestickMode, tracks]);
+
+  const handleHeaderAction = useCallback(() => {
     if (audio.currentTrack) {
       void audio.togglePlayPause();
     } else if (tracks.length > 0) {
@@ -1075,21 +1549,135 @@ export default function App() {
     } else {
       switchTab('extractor');
     }
-  };
+  }, [audio, switchTab, tracks]);
 
-  const navItems: { id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    { id: 'library', label: 'Library', icon: Library },
-    { id: 'playlists', label: 'Playlists', icon: ListMusic },
-    { id: 'extractor', label: 'Import', icon: DownloadCloud },
-    { id: 'activity', label: 'Activity', icon: Activity },
-    { id: 'settings', label: 'Settings', icon: Settings },
-  ];
+  const handleToggleCurrentFavorite = useCallback(() => {
+    if (audio.currentTrack) {
+      handleToggleFavorite(audio.currentTrack.id);
+    }
+  }, [audio.currentTrack, handleToggleFavorite]);
+
+  const handleTogglePlayBridge = useCallback(() => {
+    void audio.togglePlayPause();
+  }, [audio]);
+
+  const handleGoToImport = useCallback(() => switchTab('extractor'), [switchTab]);
+  const handleOpenDuplicates = useCallback(() => switchTab('activity'), [switchTab]);
+  const handleOpenLibrary = useCallback(() => switchTab('library'), [switchTab]);
+  const handleOpenQueue = useCallback(() => setQueueModalOpen(true), []);
+  const handleOpenLyrics = useCallback(() => setLyricsModalOpen(true), []);
+  const handleOpenSleepTimer = useCallback(() => setSleepModalOpen(true), []);
+  const handleOpenCast = useCallback(() => setCastModalOpen(true), []);
+  const handleOpenCarMode = useCallback(() => setCarModeOpen(true), []);
+  const handleCloseBatchDownload = useCallback(() => setBatchDownloadRequest(null), []);
+  const handleCloseQueue = useCallback(() => setQueueModalOpen(false), []);
+  const handleCloseLyrics = useCallback(() => setLyricsModalOpen(false), []);
+  const handleCloseSleep = useCallback(() => setSleepModalOpen(false), []);
+  const handleCloseCast = useCallback(() => setCastModalOpen(false), []);
+  const handleCloseCarMode = useCallback(() => setCarModeOpen(false), []);
+
+  const navItems = useMemo<{ id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[]>(
+    () => [
+      { id: 'library', label: 'Library', icon: Library },
+      { id: 'search', label: 'Search', icon: Search },
+      { id: 'playlists', label: 'Playlists', icon: ListMusic },
+      { id: 'extractor', label: 'Import', icon: DownloadCloud },
+      { id: 'activity', label: 'Activity', icon: Activity },
+      { id: 'settings', label: 'Settings', icon: Settings },
+    ],
+    []
+  );
+
+  const mobileNavItems = useMemo<{ id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[]>(
+    () => [
+      { id: 'library', label: 'Library', icon: Library },
+      { id: 'search', label: 'Search', icon: Search },
+      { id: 'playlists', label: 'Playlists', icon: ListMusic },
+      { id: 'settings', label: 'Settings', icon: Settings },
+    ],
+    []
+  );
 
   return (
     <div className="hull-surface min-h-screen text-slate-900 transition-colors dark:text-slate-100">
-      {/* 3-Zone Top Bar Contract */}
-      <header className="relative z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md md:sticky md:top-0 dark:border-slate-800/80 dark:bg-[#070A10]/85">
-        <div className="mx-auto flex h-[52px] max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 md:h-16">
+      {settings.firestickMode ? (
+        <FirestickShell
+          isOnline={isOnline}
+          activeTab={activeTab}
+          folders={folders}
+          tracks={tracks}
+          playlists={playlists}
+          favoriteTrackIds={favoriteTrackIds}
+          history={history}
+          stats={stats}
+          historyDatesByTrack={historyDatesByTrack}
+          settings={settings}
+          streamCacheStats={streamCacheStats}
+          activeFolderId={viewState.libraryFolderId}
+          searchQuery={viewState.librarySearchQuery}
+          sortMode={viewState.librarySortMode}
+          selectedPlaylistId={viewState.selectedPlaylistId}
+          isAddingFolder={isAddingFolder}
+          isPickingDrive={isPickingDrive}
+          folderError={folderError}
+          currentTrack={audio.currentTrack}
+          isPlaying={audio.isPlaying}
+          isBuffering={audio.isBuffering}
+          currentTime={audio.currentTime}
+          duration={audio.duration}
+          volume={audio.volume}
+          isMuted={audio.isMuted}
+          shuffleMode={audio.shuffleMode}
+          repeat={audio.repeat}
+          queueCount={audio.queue.length}
+          isCurrentFavorite={isCurrentFavorite}
+          onSwitchTab={switchTab}
+          onChangeFolderId={handleChangeLibraryFolder}
+          onChangeSearchQuery={handleChangeLibrarySearch}
+          onSelectPlaylistId={handleSelectPlaylistId}
+          onPlayTrack={audio.playTrack}
+          onSmartShuffle={audio.startSmartShuffle}
+          onTogglePlay={handleHeaderAction}
+          onNext={audio.nextTrack}
+          onPrev={audio.prevTrack}
+          onSeek={audio.seekTo}
+          onVolumeChange={audio.setVolume}
+          onToggleMute={audio.toggleMute}
+          onToggleShuffle={audio.toggleShuffle}
+          onCycleRepeat={audio.cycleRepeat}
+          onToggleFavorite={handleToggleFavorite}
+          onAddToQueue={audio.addToQueue}
+          onAddTrackToPlaylist={handleAddTrackToPlaylist}
+          onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+          onDownloadTrack={handleDownloadTrack}
+          onDownloadBatch={setBatchDownloadRequest}
+          onOpenQueue={() => setQueueModalOpen(true)}
+          onOpenLyrics={() => setLyricsModalOpen(true)}
+          onAddPublicFolder={handleAddPublicFolder}
+          onOpenGooglePicker={handleOpenGooglePicker}
+          onPickWebLocalFolder={handlePickWebLocalFolder}
+          onClearHistory={handleClearHistory}
+          onRemoveTrackIds={handleRemoveTrackIds}
+          detectedOutput={audio.detectedOutput}
+          spatializerStatus={audio.spatializerStatus}
+          nativeEqHardware={audio.nativeEqHardware}
+          activeTrackSpecs={audio.activeTrackSpecs}
+          visualizerPermissionGranted={audio.visualizerPermissionGranted}
+          onRequestVisualizerPermission={audio.requestNativeVisualizerPermission}
+          onRescanAudioOutput={audio.rescanAudioOutput}
+          onOpenCast={handleOpenCast}
+          onUpdateSettings={handleUpdateSettings}
+          onApplyEqPreset={handleApplyEqPreset}
+          onSaveCustomEqPreset={handleSaveCustomEqPreset}
+          onDeleteCustomEqPreset={handleDeleteCustomEqPreset}
+          onResetSettings={handleResetSettings}
+          onClearStreamCache={handleClearStreamCache}
+        />
+      ) : (
+        <>
+          {/* 3-Zone Top Bar Contract */}
+          <header className="skytunes-gpu-layer pt-safe relative z-30 border-b border-slate-200/80 bg-white/95 md:sticky md:top-0 dark:border-slate-800/80 dark:bg-[#070A10]/95">
+        <div className="px-safe mx-auto flex h-[56px] max-w-7xl items-center justify-between gap-4 px-4 sm:gap-8 sm:px-6 md:h-16">
           {/* Zone 1: Single-line Brand Wordmark */}
           <a
             href="#top"
@@ -1177,7 +1765,7 @@ export default function App() {
       )}
 
       {/* Main Content Workspace */}
-      <main className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-4 pb-36 pt-4 sm:px-6 md:gap-6 md:pb-12 md:pt-6">
+      <main className="px-safe mx-auto flex w-full max-w-7xl flex-col gap-4 px-4 pb-36 pt-3 sm:px-6 md:gap-5 md:pb-10 md:pt-5">
         <SpaceshipDeck
           currentTrack={audio.currentTrack}
           isPlaying={audio.isPlaying}
@@ -1195,12 +1783,34 @@ export default function App() {
           neonColorHex={settings.neonColorHex}
           pulseSpeed={settings.pulseSpeed}
           lowPowerBackground={settings.lowPowerBackground}
+          firestickMode={settings.firestickMode}
+          visualizerStyle={settings.visualizerStyle}
+          audioFxSummary={audioFxSummary}
+          activeTrackSpecs={audio.activeTrackSpecs}
+          visualizerPermissionGranted={audio.visualizerPermissionGranted}
+          visualizerPermissionStatus={audio.visualizerPermissionStatus}
+          visualizerPrePromptOpen={audio.visualizerPrePromptOpen}
+          visualizerInitFailed={audio.visualizerInitFailed}
+          visualizerError={audio.visualizerError}
+          onRequestVisualizerPermission={audio.openVisualizerPermissionFlow}
+          onConfirmVisualizerPrompt={audio.confirmVisualizerSystemPrompt}
+          onDismissVisualizerPrompt={audio.dismissVisualizerPrePrompt}
+          onOpenAppSettings={audio.openAppSettingsForVisualizer}
+          onRecheckVisualizerPermission={audio.recheckVisualizerPermission}
+          onVisualizerScreenOpenChange={audio.setVisualizerScreenOpen}
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          onApplyEqPreset={handleApplyEqPresetById}
+          detectedOutput={audio.detectedOutput}
+          spatializerStatus={audio.spatializerStatus}
+          onSetSleepTimer={audio.setSleepTimer}
           canPlayInitial={tracks.length > 0}
           isFavorite={isCurrentFavorite}
           queueCount={audio.queue.length}
           sleepTimer={audio.sleepTimer}
           sleepRemainingSec={audio.sleepRemainingSec}
           analyserRef={audio.analyserRef}
+          nativeFftBinsRef={audio.nativeFftBinsRef}
           onTogglePlay={handleHeaderAction}
           onNext={audio.nextTrack}
           onPrev={audio.prevTrack}
@@ -1209,14 +1819,11 @@ export default function App() {
           onToggleMute={audio.toggleMute}
           onToggleShuffle={audio.toggleShuffle}
           onCycleRepeat={audio.cycleRepeat}
-          onToggleFavorite={() => {
-            if (audio.currentTrack) handleToggleFavorite(audio.currentTrack.id);
-          }}
-          onOpenQueue={() => setQueueModalOpen(true)}
-          onOpenLyrics={() => setLyricsModalOpen(true)}
-          onOpenSleepTimer={() => setSleepModalOpen(true)}
-          onOpenCast={() => setCastModalOpen(true)}
-          onOpenCarMode={() => setCarModeOpen(true)}
+          onToggleFavorite={handleToggleCurrentFavorite}
+          onOpenQueue={handleOpenQueue}
+          onOpenLyrics={handleOpenLyrics}
+          onOpenSleepTimer={handleOpenSleepTimer}
+          onOpenCarMode={handleOpenCarMode}
         />
 
         {activeTab === 'library' && (
@@ -1239,13 +1846,14 @@ export default function App() {
             onCommitSearch={handleCommitSearch}
             onClearRecentSearches={handleClearRecentSearches}
             onChangeSortMode={handleChangeSortMode}
-            onGoToImport={() => switchTab('extractor')}
-            onOpenDuplicates={() => switchTab('activity')}
+            onGoToImport={handleGoToImport}
+            onOpenDuplicates={handleOpenDuplicates}
+            onOpenActivity={handleOpenDuplicates}
             onRefreshFolder={handleRefreshFolder}
             onRemoveFolder={handleRemoveFolder}
             onPlayTrack={audio.playTrack}
             onSmartShuffle={audio.startSmartShuffle}
-            onTogglePlay={() => void audio.togglePlayPause()}
+            onTogglePlay={handleTogglePlayBridge}
             onToggleFavorite={handleToggleFavorite}
             onPlayNext={audio.playNextInQueue}
             onAddToQueue={audio.addToQueue}
@@ -1253,6 +1861,34 @@ export default function App() {
             onAddTracksToPlaylist={handleAddTracksToPlaylist}
             onCreatePlaylistWithTracks={handleCreatePlaylistWithTracks}
             onDownloadTrack={handleDownloadTrack}
+            streamCacheStats={streamCacheStats}
+            streamCacheLimitMb={settings.streamCacheLimitMb}
+            streamCacheEnabled={settings.streamCacheEnabled}
+            onDownloadBatch={setBatchDownloadRequest}
+            onUpdateTrackMetadata={handleUpdateTrackMetadata}
+          />
+        )}
+
+        {activeTab === 'search' && (
+          <SearchView
+            tracks={tracks}
+            favoriteTrackIds={favoriteTrackIds}
+            playCounts={stats.trackPlayCounts}
+            recentSearches={viewState.recentSearches}
+            searchQuery={viewState.librarySearchQuery}
+            sortMode={viewState.librarySortMode}
+            currentTrackId={audio.currentTrack?.id || null}
+            isPlaying={audio.isPlaying}
+            onChangeSearchQuery={handleChangeLibrarySearch}
+            onCommitSearch={handleCommitSearch}
+            onClearRecentSearches={handleClearRecentSearches}
+            onChangeSortMode={handleChangeSortMode}
+            onPlayTrack={audio.playTrack}
+            onTogglePlay={handleTogglePlayBridge}
+            onToggleFavorite={handleToggleFavorite}
+            onAddToQueue={audio.addToQueue}
+            onPlayNext={audio.playNextInQueue}
+            onGoToImport={handleGoToImport}
           />
         )}
 
@@ -1277,6 +1913,7 @@ export default function App() {
             onMoveTrackInPlaylist={handleMoveTrackInPlaylist}
             onPlayTrack={audio.playTrack}
             onSmartShuffle={audio.startSmartShuffle}
+            onDownloadBatch={setBatchDownloadRequest}
           />
         )}
 
@@ -1289,7 +1926,8 @@ export default function App() {
             folderError={folderError}
             onAddPublicFolder={handleAddPublicFolder}
             onOpenGooglePicker={handleOpenGooglePicker}
-            onOpenLibrary={() => switchTab('library')}
+            onPickWebLocalFolder={handlePickWebLocalFolder}
+            onOpenLibrary={handleOpenLibrary}
           />
         )}
 
@@ -1313,19 +1951,42 @@ export default function App() {
             onSaveCustomEqPreset={handleSaveCustomEqPreset}
             onDeleteCustomEqPreset={handleDeleteCustomEqPreset}
             onResetSettings={handleResetSettings}
+            streamCacheStats={streamCacheStats}
+            onClearStreamCache={handleClearStreamCache}
+            detectedOutput={audio.detectedOutput}
+            spatializerStatus={audio.spatializerStatus}
+            nativeEqHardware={audio.nativeEqHardware}
+            activeTrackSpecs={audio.activeTrackSpecs}
+            visualizerPermissionGranted={audio.visualizerPermissionGranted}
+            visualizerPermissionStatus={audio.visualizerPermissionStatus}
+            onRequestVisualizerPermission={audio.openVisualizerPermissionFlow}
+            onOpenAppSettings={audio.openAppSettingsForVisualizer}
+            onRescanAudioOutput={audio.rescanAudioOutput}
+            onOpenCast={handleOpenCast}
+            onGoToImport={handleGoToImport}
+            onOpenActivity={handleOpenDuplicates}
           />
         )}
       </main>
+        </>
+      )}
+
+      <BatchDownloadModal
+        request={batchDownloadRequest}
+        isAndroidApk={Boolean(window.SkytunesAndroidBridge?.hasNativePlayer?.())}
+        onClose={handleCloseBatchDownload}
+      />
 
       <QueueModal
         open={queueModalOpen}
-        onClose={() => setQueueModalOpen(false)}
+        onClose={handleCloseQueue}
         queue={audio.queue}
         queueIndex={audio.queueIndex}
         onJumpToIndex={audio.jumpToQueueIndex}
         onReorderQueue={audio.reorderQueue}
         onRemoveFromQueue={audio.removeFromQueue}
         onClearUpcoming={audio.clearUpcomingQueue}
+        onShuffleUpcoming={audio.shuffleUpcomingQueue}
         onSaveQueueAsPlaylist={(name) => {
           const ids = audio.queue.map((t) => t.id);
           const id = handleCreatePlaylistWithTracks(name, 'Saved from Up Next queue', ids);
@@ -1335,15 +1996,49 @@ export default function App() {
 
       <LyricsModal
         open={lyricsModalOpen}
-        onClose={() => setLyricsModalOpen(false)}
+        onClose={handleCloseLyrics}
         track={audio.currentTrack}
         currentTime={audio.currentTime}
         onSeek={audio.seekTo}
+        cachedLyrics={
+          audio.currentTrack
+            ? getCachedTrackLyrics(lyricsCache, audio.currentTrack)
+            : null
+        }
+        onSaveTrackLyricsMeta={(targetTrack, update) => {
+          const patch: Partial<Track> = {};
+          if (update.artist?.trim()) patch.artist = update.artist.trim();
+          if (update.title?.trim()) patch.title = update.title.trim();
+          if (update.lyricsQuery?.trim()) patch.lyricsQuery = update.lyricsQuery.trim();
+
+          const updatedTrack: Track = { ...targetTrack, ...patch };
+
+          if (Object.keys(patch).length > 0) {
+            setLyricsOverrides((prev) =>
+              upsertTrackOverride(prev, targetTrack, {
+                artist: updatedTrack.artist,
+                ...(patch.title ? { title: patch.title } : {}),
+                lyricsQuery: updatedTrack.lyricsQuery || `${updatedTrack.title} ${updatedTrack.artist}`.trim(),
+                updatedAt: new Date().toISOString(),
+              })
+            );
+            setTracks((prev) =>
+              prev.map((t) => (t.id === targetTrack.id ? { ...t, ...patch } : t))
+            );
+            audio.updateTrackMetadata(targetTrack.id, patch);
+          }
+
+          if (update.resolvedLyrics?.found) {
+            setLyricsCache((prev) =>
+              saveCachedTrackLyrics(prev, updatedTrack, update.resolvedLyrics!)
+            );
+          }
+        }}
       />
 
       <SleepTimerModal
         open={sleepModalOpen}
-        onClose={() => setSleepModalOpen(false)}
+        onClose={handleCloseSleep}
         sleepTimer={audio.sleepTimer}
         sleepRemainingSec={audio.sleepRemainingSec}
         onSetSleepTimer={audio.setSleepTimer}
@@ -1351,7 +2046,7 @@ export default function App() {
 
       <CastModal
         open={castModalOpen}
-        onClose={() => setCastModalOpen(false)}
+        onClose={handleCloseCast}
         currentTrack={audio.currentTrack}
         activeDeckRef={audio.activeDeckRef.current === 'B' ? audio.deckBRef : audio.deckARef}
         resolveTrackStreamUrl={audio.resolveTrackStreamUrl}
@@ -1359,7 +2054,7 @@ export default function App() {
 
       <CarModeOverlay
         open={carModeOpen}
-        onClose={() => setCarModeOpen(false)}
+        onClose={handleCloseCarMode}
         currentTrack={audio.currentTrack}
         isPlaying={audio.isPlaying}
         isFavorite={isCurrentFavorite}
@@ -1370,41 +2065,42 @@ export default function App() {
         onTogglePlay={handleHeaderAction}
         onNext={audio.nextTrack}
         onPrev={audio.prevTrack}
-        onToggleFavorite={() => {
-          if (audio.currentTrack) handleToggleFavorite(audio.currentTrack.id);
-        }}
+        onToggleFavorite={handleToggleCurrentFavorite}
         onToggleShuffle={audio.toggleShuffle}
         onCycleRepeat={audio.cycleRepeat}
         onVoiceCommand={handleVoiceCommand}
       />
 
-      {/* Mobile Fixed Bottom Thumb Navigation Bar (52px, <=15% total mobile sticky height with 56px mini player) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/80 bg-white/95 backdrop-blur-md pb-safe md:hidden dark:border-slate-800/80 dark:bg-[#070A10]/95"
-      >
-        <div className="grid h-[52px] grid-cols-5 items-center">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => switchTab(item.id)}
-                className={`flex h-full min-w-[44px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-                  active
-                    ? 'neon-text'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <Icon className="h-5 w-5" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Mobile Fixed Bottom Navigation Bar (4 primary sections: Library, Search, Playlists, Settings) */}
+      {!settings.firestickMode && (
+        <nav
+          aria-label="Mobile navigation"
+          className="skytunes-gpu-layer fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/80 bg-white/95 pb-safe md:hidden dark:border-slate-800/80 dark:bg-[#070A10]/95"
+        >
+          <div className="grid h-[56px] grid-cols-4 items-center pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+            {mobileNavItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`mobile-nav-${item.id}`}
+                  onClick={() => switchTab(item.id)}
+                  className={`flex h-full min-h-[48px] min-w-[48px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                    active
+                      ? 'neon-text'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Icon className="h-5 w-5" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
     </div>
   );
 }

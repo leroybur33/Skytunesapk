@@ -1053,8 +1053,9 @@ public class SkytunesYtDlpEngine {
                 item.autoSaved = saveFileToDownloadsSkytunes(finalFile, cleanName, mimeType);
                 item.status = "completed";
                 item.percent = 100;
+                String destLabel = SkytunesAutoSaveHelper.getActiveFolderLabel(context);
                 job.stageLabel = item.autoSaved
-                        ? ("Saved " + cleanName + " to Downloads/Skytunes")
+                        ? ("Saved " + cleanName + " to " + destLabel)
                         : ("Converted " + cleanName);
             }
         } catch (Throwable err) {
@@ -1086,6 +1087,11 @@ public class SkytunesYtDlpEngine {
                 fileName != null && fileName.contains(".") ? fileName.substring(0, fileName.lastIndexOf('.')) : fileName,
                 fileName != null && fileName.contains(".") ? fileName.substring(fileName.lastIndexOf('.') + 1) : "mp3");
         String effMime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "audio/mpeg";
+
+        if (SkytunesAutoSaveHelper.hasCustomFolder(context)
+                && SkytunesAutoSaveHelper.writeFileToCustomFolder(context, srcFile, safeName, effMime)) {
+            return true;
+        }
 
         if (Build.VERSION.SDK_INT >= 29) {
             if (writeFileViaMediaStoreDownloads(srcFile, safeName, effMime)) {

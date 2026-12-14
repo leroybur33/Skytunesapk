@@ -17,8 +17,13 @@ import {
   type YtmateBootstrapConfig,
 } from '../utils/youtubeEngine.ts';
 import { extractYouTubeIds, parseCookieInput } from '../utils/ytdlpParser.ts';
+import {
+  createYouTubeApiKeyPoolFromEnv,
+  isQuotaOrRateLimitResponse,
+} from './apiKeyPool.ts';
 
 export const ENGINE_BASE_VERSION = '3.0.0';
+export const youtubeApiKeyPool = createYouTubeApiKeyPoolFromEnv();
 
 const WEB_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
@@ -303,15 +308,52 @@ async function fetchYouTubeOEmbed(videoId: string): Promise<{ title?: string; au
         signal: AbortSignal.timeout(8000),
       }
     );
-    if (!res.ok) return {};
-    const json = (await res.json()) as { title?: string; author_name?: string };
-    return {
-      title: typeof json.title === 'string' ? json.title.trim() : undefined,
-      author: typeof json.author_name === 'string' ? json.author_name.trim() : undefined,
-    };
+    if (res.ok) {
+      const json = (await res.json()) as { title?: string; author_name?: string };
+      return {
+        title: typeof json.title === 'string' ? json.title.trim() : undefined,
+        author: typeof json.author_name === 'string' ? json.author_name.trim() : undefined,
+      };
+    }
   } catch {
-    return {};
+    // fall through to API key pool fallback if available
   }
+
+  if (youtubeApiKeyPool.size > 0) {
+    const apiRes = await youtubeApiKeyPool.runWithFallback<{ title?: string; author?: string }>(
+      async (apiKey) => {
+        const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${encodeURIComponent(
+          videoId
+        )}&key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          return {
+            ok: false,
+            status: res.status,
+            errorText: errText,
+            rateLimited: isQuotaOrRateLimitResponse(res.status, errText),
+          };
+        }
+        const json = (await res.json()) as {
+          items?: Array<{ snippet?: { title?: string; channelTitle?: string } }>;
+        };
+        const snippet = json.items?.[0]?.snippet;
+        return {
+          ok: true,
+          value: {
+            title: snippet?.title?.trim(),
+            author: snippet?.channelTitle?.trim(),
+          },
+        };
+      }
+    );
+    if (apiRes.ok && apiRes.value) {
+      return apiRes.value;
+    }
+  }
+
+  return {};
 }
 
 async function ensureYouTubeSessionReady(): Promise<void> {
@@ -821,6 +863,89 @@ async function resolvePublicPlaylist(playlistId: string): Promise<InspectedSourc
           nextCont = contParsed.continuationToken;
         }
       }
+    }
+  }
+
+  // Tertiary Fallback: YouTube Data API v3 using rotating fallback API keys when InnerTube/HTML throttles
+  if (collected.length === 0 && youtubeApiKeyPool.size > 0) {
+    const apiPlaylistRes = await youtubeApiKeyPool.runWithFallback<{
+      title: string;
+      entries: Array<{ videoId: string; title: string }>;
+    }>(async (apiKey) => {
+      let apiTitle = playlistTitle;
+      const metaRes = await fetch(
+        `https://www.googleapis.com/youtube/v3/playlists?part=snippet&id=${encodeURIComponent(
+          playlistId
+        )}&key=${encodeURIComponent(apiKey)}`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (metaRes.ok) {
+        const metaJson = (await metaRes.json()) as {
+          items?: Array<{ snippet?: { title?: string } }>;
+        };
+        const t = metaJson.items?.[0]?.snippet?.title?.trim();
+        if (t) apiTitle = t;
+      } else if (metaRes.status === 403 || metaRes.status === 429 || metaRes.status === 400) {
+        const errText = await metaRes.text().catch(() => '');
+        if (isQuotaOrRateLimitResponse(metaRes.status, errText)) {
+          return { ok: false, status: metaRes.status, errorText: errText, rateLimited: true };
+        }
+      }
+
+      const apiEntries: Array<{ videoId: string; title: string }> = [];
+      let nextPageToken: string | undefined;
+      for (let page = 0; page < 8 && apiEntries.length < MAX_PLAYLIST_TRACKS; page++) {
+        const pageParam = nextPageToken
+          ? `&pageToken=${encodeURIComponent(nextPageToken)}`
+          : '';
+        const listRes = await fetch(
+          `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=${encodeURIComponent(
+            playlistId
+          )}&key=${encodeURIComponent(apiKey)}${pageParam}`,
+          { signal: AbortSignal.timeout(10000) }
+        );
+        if (!listRes.ok) {
+          const errText = await listRes.text().catch(() => '');
+          return {
+            ok: false,
+            status: listRes.status,
+            errorText: errText,
+            rateLimited: isQuotaOrRateLimitResponse(listRes.status, errText),
+          };
+        }
+        const listJson = (await listRes.json()) as {
+          nextPageToken?: string;
+          items?: Array<{
+            snippet?: { title?: string; resourceId?: { videoId?: string } };
+            contentDetails?: { videoId?: string };
+          }>;
+        };
+        for (const item of listJson.items ?? []) {
+          const vid =
+            item.contentDetails?.videoId || item.snippet?.resourceId?.videoId || '';
+          const title = item.snippet?.title?.trim() || '';
+          if (!vid || title === 'Deleted video' || title === 'Private video') continue;
+          apiEntries.push({
+            videoId: vid,
+            title: title || `YouTube Track (${vid})`,
+          });
+          if (apiEntries.length >= MAX_PLAYLIST_TRACKS) break;
+        }
+        if (!listJson.nextPageToken) break;
+        nextPageToken = listJson.nextPageToken;
+      }
+
+      return { ok: true, value: { title: apiTitle, entries: apiEntries } };
+    });
+
+    if (apiPlaylistRes.ok && apiPlaylistRes.value) {
+      if (apiPlaylistRes.value.title) playlistTitle = apiPlaylistRes.value.title;
+      appendEntries(
+        apiPlaylistRes.value.entries.map((entry) => ({
+          videoId: entry.videoId,
+          title: entry.title,
+        }))
+      );
     }
   }
 

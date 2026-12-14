@@ -1,37 +1,25 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
-  ExternalLink,
   FileAudio2,
+  FolderCheck,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   HardDriveUpload,
   KeyRound,
   Link2,
   Loader2,
-  LogOut,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   Share2,
   Square,
-  UploadCloud,
   X,
 } from 'lucide-react';
-import {
-  createUserDriveFolder,
-  getDriveAccessToken,
-  initDriveAuth,
-  listUserDriveFolders,
-  signInWithGoogleDrive,
-  signOutGoogleDrive,
-  uploadAudioUrlToGoogleDrive,
-} from '../services/driveAuth';
-import { openGooglePicker } from '../services/googlePicker';
 import type {
-  DriveFolderItem,
   YtDlpBatchJob,
   YtDlpBitrate,
   YtDlpEngineInfo,
@@ -40,6 +28,13 @@ import type {
   YtDlpUpdateResult,
 } from '../types/skytunes';
 import { formatDuration } from '../utils/audioMath';
+import {
+  AutoSaveDestinationInfo,
+  clearWebAutoSaveDirectory,
+  pickWebAutoSaveDirectory,
+  readCurrentAutoSaveInfo,
+  writeUrlToWebCustomDirectory,
+} from '../utils/autoSaveStorage';
 import { summarizeConversionQueue } from '../utils/youtubeEngine';
 import { validateMediaUrl } from '../utils/ytdlpParser';
 
@@ -47,6 +42,10 @@ interface AndroidExtractorBridge {
   canNativeShare?: () => boolean;
   shareAudioUrl?: (url: string, fileName: string, mimeType: string) => void;
   saveAudioUrl?: (url: string, fileName: string, mimeType: string) => void;
+  pickLocalAudioFolder?: () => void;
+  pickAutoSaveFolder?: () => void;
+  getAutoSaveFolder?: () => string;
+  clearAutoSaveFolder?: () => void;
 }
 
 function getAndroidBridge(): AndroidExtractorBridge | undefined {
@@ -73,10 +72,11 @@ interface ExtractorViewProps {
   folderError?: string | null;
   onAddPublicFolder?: (folderUrlOrId: string, customName?: string) => Promise<boolean>;
   onOpenGooglePicker?: () => Promise<void>;
+  onPickWebLocalFolder?: (files: FileList | null) => Promise<boolean>;
   onOpenLibrary?: () => void;
 }
 
-export const ExtractorView: React.FC<ExtractorViewProps> = ({
+const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
   foldersCount = 0,
   tracksCount = 0,
   isAddingFolder = false,
@@ -84,20 +84,19 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
   folderError = null,
   onAddPublicFolder,
   onOpenGooglePicker,
+  onPickWebLocalFolder,
   onOpenLibrary,
 }) => {
   const [driveFolderInput, setDriveFolderInput] = useState('');
   const [driveFolderLabel, setDriveFolderLabel] = useState('');
   const [driveMountSuccess, setDriveMountSuccess] = useState<string | null>(null);
+  const webFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   const [urlInput, setUrlInput] = useState('');
   const [format, setFormat] = useState<YtDlpFormat>('mp3');
   const [bitrate, setBitrate] = useState<YtDlpBitrate>('320');
   const [embedMetadata, setEmbedMetadata] = useState(true);
   const [normalizeAudio, setNormalizeAudio] = useState(false);
-  const [destination, setDestination] = useState<'google-drive' | 'direct-download'>(
-    'direct-download'
-  );
 
   // Engine version & auto-update state
   const [engineInfo, setEngineInfo] = useState<YtDlpEngineInfo | null>(null);
@@ -109,16 +108,6 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
   const [showRelayConfig, setShowRelayConfig] = useState(false);
   const [relayInput, setRelayInput] = useState('');
   const [isSavingRelay, setIsSavingRelay] = useState(false);
-
-  // Google Drive Auth state (access token held in memory via driveAuth service)
-  const [driveUser, setDriveUser] = useState<User | null>(null);
-  const [driveFolders, setDriveFolders] = useState<DriveFolderItem[]>([]);
-  const [selectedFolderId, setSelectedFolderId] = useState<string>('');
-  const [newFolderName, setNewFolderName] = useState('');
-  const [isCreatingFolder, setIsCreatingFolder] = useState(false);
-  const [isPickingFolder, setIsPickingFolder] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [uploadingItemIdx, setUploadingItemIdx] = useState<number | null>(null);
 
   // Local video/audio file upload & optional YouTube session cookies (in-memory only)
   const [selectedLocalFile, setSelectedLocalFile] = useState<File | null>(null);
@@ -136,12 +125,21 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
   const [inputError, setInputError] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<YtDlpBatchJob | null>(null);
   const [autoSavedCountState, setAutoSavedCountState] = useState(0);
+  const [autoSaveInfo, setAutoSaveInfo] = useState<AutoSaveDestinationInfo>({
+    mode: 'web-downloads',
+    isCustom: false,
+    label: 'Downloads Folder',
+    canPickFolder: true,
+  });
+  const [folderPickerNotice, setFolderPickerNotice] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const autoSavedKeysRef = useRef<Set<string>>(new Set());
 
   const androidBridge = getAndroidBridge();
-  const isAndroidNative = Boolean(androidBridge?.canNativeShare?.());
+  const isAndroidNative = Boolean(
+    androidBridge?.canNativeShare?.() || androidBridge?.pickLocalAudioFolder
+  );
 
   const loadEngineVersion = async () => {
     try {
@@ -160,27 +158,68 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
     }
   };
 
+  const refreshAutoSave = async () => {
+    try {
+      const info = await readCurrentAutoSaveInfo();
+      setAutoSaveInfo(info);
+    } catch {
+      // ignore read error
+    }
+  };
+
   useEffect(() => {
     void loadEngineVersion();
-    const unsub = initDriveAuth(
-      (user, token) => {
-        setDriveUser(user);
-        setDestination('google-drive');
-        void loadFolders(token);
-      },
-      () => {
-        setDriveUser(null);
-        setDriveFolders([]);
-      }
-    );
+    void refreshAutoSave();
+
+    const onFolderCallback = () => {
+      void refreshAutoSave();
+    };
+    (window as unknown as { __skytunesAutoSaveFolderPicked?: () => void }).__skytunesAutoSaveFolderPicked =
+      onFolderCallback;
+
     return () => {
-      unsub();
       eventSourceRef.current?.close();
       if (pollTimerRef.current !== null) {
         window.clearInterval(pollTimerRef.current);
       }
+      if (
+        (window as unknown as { __skytunesAutoSaveFolderPicked?: () => void })
+          .__skytunesAutoSaveFolderPicked === onFolderCallback
+      ) {
+        delete (window as unknown as { __skytunesAutoSaveFolderPicked?: () => void })
+          .__skytunesAutoSaveFolderPicked;
+      }
     };
   }, []);
+
+  const handlePickAutoSaveFolder = async () => {
+    setFolderPickerNotice(null);
+    const bridge = getAndroidBridge();
+    if (bridge?.pickAutoSaveFolder) {
+      bridge.pickAutoSaveFolder();
+      return;
+    }
+    const res = await pickWebAutoSaveDirectory();
+    if (res.ok) {
+      const refreshed = await readCurrentAutoSaveInfo();
+      setAutoSaveInfo(refreshed);
+      setFolderPickerNotice(`Auto-save destination set to "${res.folderName || 'Selected Folder'}"`);
+    } else if (res.error) {
+      setFolderPickerNotice(res.error);
+    }
+  };
+
+  const handleResetAutoSaveFolder = async () => {
+    setFolderPickerNotice(null);
+    const bridge = getAndroidBridge();
+    if (bridge?.clearAutoSaveFolder) {
+      bridge.clearAutoSaveFolder();
+    }
+    await clearWebAutoSaveDirectory();
+    const refreshed = await readCurrentAutoSaveInfo();
+    setAutoSaveInfo(refreshed);
+    setFolderPickerNotice('Reset destination to standard Downloads.');
+  };
 
   const stopJobWatchers = () => {
     eventSourceRef.current?.close();
@@ -191,48 +230,79 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
     }
   };
 
-  // Auto-save every converted track directly to Downloads/Skytunes (native) or browser downloads (web)
+  // Auto-save every converted track directly to Downloads/Skytunes (Android) or browser Downloads (Web)
+  // Runs reliably for single URLs, playlist URLs (up to 350 tracks), and local files.
   useEffect(() => {
-    if (!activeJob || activeJob.destination !== 'direct-download') return;
+    if (!activeJob) return;
 
     const newlyCompleted = activeJob.items.filter((item) => {
-      if (item.status !== 'completed' || !item.downloadReadyUrl) return false;
+      if (item.status !== 'completed') return false;
+      if (!item.autoSaved && !item.downloadReadyUrl) return false;
       const key = `${activeJob.jobId}:${item.index}`;
       return !autoSavedKeysRef.current.has(key);
     });
 
-    if (newlyCompleted.length === 0) return;
+    if (newlyCompleted.length > 0) {
+      const bridge = getAndroidBridge();
+      newlyCompleted.forEach((item, offsetIdx) => {
+        const key = `${activeJob.jobId}:${item.index}`;
+        autoSavedKeysRef.current.add(key);
 
-    const bridge = getAndroidBridge();
-    newlyCompleted.forEach((item, offsetIdx) => {
-      const key = `${activeJob.jobId}:${item.index}`;
-      autoSavedKeysRef.current.add(key);
+        if (item.autoSaved) {
+          // Already saved natively to custom folder or Downloads/Skytunes by Android engine
+          return;
+        }
+        if (!item.downloadReadyUrl) return;
 
-      if (item.autoSaved) {
-        // Already saved natively to Downloads/Skytunes by background engine
-        return;
-      }
+        const itemName =
+          item.fileName ||
+          `skytunes-track-${item.index}.${(item.actualFormat || activeJob.format || 'mp3').toLowerCase()}`;
+        const itemMime = guessMimeForFileName(itemName);
+        const readyUrl = item.downloadReadyUrl;
 
-      const itemName =
-        item.fileName ||
-        `skytunes-track-${item.index}.${(item.actualFormat || activeJob.format || 'mp3').toLowerCase()}`;
-      const itemMime = guessMimeForFileName(itemName);
-      const readyUrl = item.downloadReadyUrl!;
-
-      if (bridge?.saveAudioUrl) {
-        bridge.saveAudioUrl(readyUrl, itemName, itemMime);
-      } else {
-        window.setTimeout(() => {
-          const anchor = document.createElement('a');
-          anchor.href = readyUrl;
-          anchor.download = itemName;
-          anchor.style.display = 'none';
-          document.body.appendChild(anchor);
-          anchor.click();
-          document.body.removeChild(anchor);
-        }, offsetIdx * 220);
-      }
-    });
+        if (bridge?.saveAudioUrl) {
+          bridge.saveAudioUrl(readyUrl, itemName, itemMime);
+        } else if (autoSaveInfo.mode === 'web-custom-folder') {
+          void writeUrlToWebCustomDirectory(readyUrl, itemName).then((res) => {
+            if (res.saved) return;
+            // Fallback to standard anchor download if direct handle write fails
+            window.setTimeout(() => {
+              const anchor = document.createElement('a');
+              anchor.href = readyUrl;
+              anchor.download = itemName;
+              anchor.rel = 'noopener';
+              anchor.style.display = 'none';
+              document.body.appendChild(anchor);
+              anchor.click();
+              window.setTimeout(() => {
+                try {
+                  document.body.removeChild(anchor);
+                } catch {
+                  // ignore cleanup error
+                }
+              }, 300);
+            }, offsetIdx * 220);
+          });
+        } else {
+          window.setTimeout(() => {
+            const anchor = document.createElement('a');
+            anchor.href = readyUrl;
+            anchor.download = itemName;
+            anchor.rel = 'noopener';
+            anchor.style.display = 'none';
+            document.body.appendChild(anchor);
+            anchor.click();
+            window.setTimeout(() => {
+              try {
+                document.body.removeChild(anchor);
+              } catch {
+                // ignore cleanup error
+              }
+            }, 300);
+          }, offsetIdx * 220);
+        }
+      });
+    }
 
     const jobSavedCount = activeJob.items.filter(
       (it) =>
@@ -240,7 +310,7 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
         (it.autoSaved || autoSavedKeysRef.current.has(`${activeJob.jobId}:${it.index}`))
     ).length;
     setAutoSavedCountState(jobSavedCount);
-  }, [activeJob]);
+  }, [activeJob, autoSaveInfo.mode]);
 
   const handleSubmitPublicDriveFolder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -318,81 +388,13 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
     }
   };
 
-  const loadFolders = async (token: string) => {
-    try {
-      const folders = await listUserDriveFolders(token);
-      setDriveFolders(folders);
-      if (folders.length > 0 && !selectedFolderId) {
-        setSelectedFolderId(folders[0].id);
-      }
-    } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : 'Could not list Drive folders');
+  const handlePickDeviceOrCloudFolder = async () => {
+    setDriveMountSuccess(null);
+    if (isAndroidNative && onOpenGooglePicker) {
+      await onOpenGooglePicker();
+      return;
     }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setAuthError(null);
-    try {
-      const { user, accessToken } = await signInWithGoogleDrive();
-      setDriveUser(user);
-      setDestination('google-drive');
-      await loadFolders(accessToken);
-    } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed');
-    }
-  };
-
-  const handleGoogleSignOut = async () => {
-    await signOutGoogleDrive();
-    setDriveUser(null);
-    setDriveFolders([]);
-    setSelectedFolderId('');
-    setDestination('direct-download');
-  };
-
-  const handleCreateDriveFolder = async () => {
-    const token = getDriveAccessToken();
-    if (!token || !newFolderName.trim()) return;
-    setIsCreatingFolder(true);
-    setAuthError(null);
-    try {
-      const folder = await createUserDriveFolder(token, newFolderName.trim());
-      setDriveFolders((prev) => [folder, ...prev]);
-      setSelectedFolderId(folder.id);
-      setNewFolderName('');
-    } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : 'Could not create folder');
-    } finally {
-      setIsCreatingFolder(false);
-    }
-  };
-
-  const handlePickDriveFolder = async () => {
-    setAuthError(null);
-    setIsPickingFolder(true);
-    try {
-      let token = getDriveAccessToken();
-      if (!token) {
-        const authResult = await signInWithGoogleDrive();
-        setDriveUser(authResult.user);
-        setDestination('google-drive');
-        token = authResult.accessToken;
-        void loadFolders(token);
-      }
-      const picked = await openGooglePicker({ accessToken: token, mode: 'folders' });
-      if (picked.length > 0) {
-        const chosen = picked[0];
-        setDriveFolders((prev) => [
-          { id: chosen.id, name: chosen.name },
-          ...prev.filter((f) => f.id !== chosen.id),
-        ]);
-        setSelectedFolderId(chosen.id);
-      }
-    } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : 'Google Picker failed');
-    } finally {
-      setIsPickingFolder(false);
-    }
+    webFolderInputRef.current?.click();
   };
 
   const handleInspect = async () => {
@@ -477,15 +479,8 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
 
   const handleStartExtraction = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = getDriveAccessToken();
-    if (destination === 'google-drive' && !token) {
-      setInputError('Sign in with Google Drive first or switch destination to Direct Browser Save.');
-      return;
-    }
 
-    const selectedFolder = driveFolders.find((f) => f.id === selectedFolderId);
-
-    // Path A: Convert uploaded local video or audio file directly to MP3/M4A/FLAC/WAV/OPUS
+    // Path A: Convert uploaded local video or audio file and auto-save locally
     if (selectedLocalFile) {
       setInputError(null);
       stopJobWatchers();
@@ -495,17 +490,10 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
           'x-skytunes-filename': encodeURIComponent(selectedLocalFile.name),
           'x-skytunes-format': format,
           'x-skytunes-bitrate': bitrate,
-          'x-skytunes-destination': destination,
+          'x-skytunes-destination': 'direct-download',
           'x-skytunes-metadata': String(embedMetadata),
           'x-skytunes-normalize': String(normalizeAudio),
         };
-        if (destination === 'google-drive' && token) {
-          headers.Authorization = `Bearer ${token}`;
-          if (selectedFolderId) headers['x-skytunes-folder-id'] = encodeURIComponent(selectedFolderId);
-          if (selectedFolder?.name) {
-            headers['x-skytunes-folder-name'] = encodeURIComponent(selectedFolder.name);
-          }
-        }
         const res = await fetch('/api/converter/upload', {
           method: 'POST',
           headers,
@@ -523,7 +511,7 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
       return;
     }
 
-    // Path B: Extract & convert YouTube song, playlist, or direct media URL
+    // Path B: Extract & convert YouTube song, playlist, or direct media URL and auto-save locally
     const check = validateMediaUrl(urlInput);
     if (!check.valid || !check.normalizedUrl) {
       setInputError(check.reason || 'Enter a valid YouTube URL or choose a local video/audio file.');
@@ -535,21 +523,14 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
     stopJobWatchers();
 
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (destination === 'google-drive' && token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
-
       const res = await fetch('/api/converter/jobs', {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: check.normalizedUrl,
           format,
           bitrate,
-          destination,
-          targetFolderId: destination === 'google-drive' ? selectedFolderId : undefined,
-          targetFolderName: destination === 'google-drive' ? selectedFolder?.name : undefined,
+          destination: 'direct-download',
           embedMetadata,
           normalizeAudio,
           cookies: cookiesInput.trim() || undefined,
@@ -575,53 +556,6 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
     stopJobWatchers();
   };
 
-  const handleManualUploadItemToDrive = async (item: YtDlpTrackItem) => {
-    if (!item.downloadReadyUrl) return;
-    setAuthError(null);
-    setUploadingItemIdx(item.index);
-    try {
-      let token = getDriveAccessToken();
-      if (!token) {
-        const authResult = await signInWithGoogleDrive();
-        setDriveUser(authResult.user);
-        token = authResult.accessToken;
-        void loadFolders(token);
-      }
-      const selectedFolder = driveFolders.find((f) => f.id === selectedFolderId);
-      const fileName = item.fileName || `skytunes-track-${item.index}.m4a`;
-      const uploaded = await uploadAudioUrlToGoogleDrive({
-        sourceUrl: item.downloadReadyUrl,
-        fileName,
-        mimeType: guessMimeForFileName(fileName),
-        accessToken: token,
-        targetFolderId: selectedFolderId || undefined,
-        targetFolderName: selectedFolder?.name,
-      });
-      setActiveJob((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((it) =>
-                it.index === item.index
-                  ? {
-                      ...it,
-                      status: 'completed',
-                      driveFileId: uploaded.id,
-                      driveWebLink: uploaded.webViewLink,
-                      error: undefined,
-                    }
-                  : it
-              ),
-            }
-          : prev
-      );
-    } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : 'Google Drive upload failed');
-    } finally {
-      setUploadingItemIdx(null);
-    }
-  };
-
   const effectiveFormatLabel = (item: YtDlpTrackItem, fallbackFormat: string) =>
     (item.actualFormat || fallbackFormat).toUpperCase();
 
@@ -629,23 +563,23 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Mount Public Google Drive Folder Setup (Grouped in Import Tab) */}
+      {/* Mount Cloud or Local Folder Setup (Works on every device & sideloaded APK with zero lock-in) */}
       {onAddPublicFolder && (
         <section className="hull-panel rounded-2xl p-5">
           <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-end">
             <div className="max-w-lg">
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-baseline gap-2.5">
                 <h1 className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-                  Mount Public Google Drive Folder
+                  Mount Cloud or Local Folder
                 </h1>
                 {tracksCount > 0 && (
-                  <span className="rounded-md border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                  <span className="font-mono text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
                     {foldersCount} {foldersCount === 1 ? 'folder' : 'folders'} · {tracksCount} tracks
                   </span>
                 )}
               </div>
               <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-                Paste public Google Drive folder links or pick audio via Google Picker to stream directly in your Library without caching files on your device.
+                Anyone can paste a public Google Drive folder link (&ldquo;Anyone with the link&rdquo;, zero login) or pick a device/cloud folder via Android or browser storage.
               </p>
             </div>
 
@@ -653,6 +587,24 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
               onSubmit={handleSubmitPublicDriveFolder}
               className="flex flex-1 flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center xl:justify-end"
             >
+              <input
+                ref={webFolderInputRef}
+                type="file"
+                multiple
+                accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.opus,.aac"
+                className="hidden"
+                {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                onChange={async (e) => {
+                  const files = e.target.files;
+                  if (files && files.length > 0 && onPickWebLocalFolder) {
+                    const ok = await onPickWebLocalFolder(files);
+                    if (ok) {
+                      setDriveMountSuccess('Mounted selected folder into your Library.');
+                    }
+                  }
+                  e.target.value = '';
+                }}
+              />
               <div className="min-w-[220px] flex-1">
                 <label htmlFor="drive-folder-url" className="sr-only">
                   Public Google Drive folder URL or ID
@@ -686,9 +638,26 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
                   className="neon-bg flex h-11 min-w-[44px] items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <FolderPlus className="h-4 w-4" />
-                  <span>{isAddingFolder ? 'Scanning...' : 'Mount Folder'}</span>
+                  <span>{isAddingFolder ? 'Scanning...' : 'Mount Drive Link'}</span>
                 </button>
-                {onOpenGooglePicker && (
+                {(isAndroidNative || onPickWebLocalFolder) && (
+                  <button
+                    type="button"
+                    disabled={isAddingFolder || isPickingDrive}
+                    onClick={() => void handlePickDeviceOrCloudFolder()}
+                    data-testid="pick-local-cloud-folder-btn"
+                    aria-label="Pick a local device or synced cloud folder"
+                    className="flex h-11 min-w-[44px] items-center justify-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    {isPickingDrive || isAddingFolder ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <HardDrive className="h-4 w-4 neon-text" />
+                    )}
+                    <span>{isPickingDrive ? 'Picking...' : 'Device / Cloud Folder'}</span>
+                  </button>
+                )}
+                {!isAndroidNative && onOpenGooglePicker && (
                   <button
                     type="button"
                     disabled={isPickingDrive}
@@ -701,7 +670,7 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
                     ) : (
                       <FolderOpen className="h-4 w-4 neon-text" />
                     )}
-                    <span>{isPickingDrive ? 'Picking...' : 'Google Picker'}</span>
+                    <span>Google Picker</span>
                   </button>
                 )}
               </div>
@@ -735,12 +704,12 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
       <section className="hull-panel rounded-2xl p-5">
         <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
           <div className="flex flex-col gap-1.5">
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-wrap items-baseline gap-2.5">
               <h2 className="font-display text-xl font-bold text-slate-900 dark:text-slate-50">
                 YouTube & Media Audio Converter
               </h2>
               {engineInfo && (
-                <span className="rounded-md border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                <span className="font-mono text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
                   v{engineInfo.version}
                   {engineInfo.mode === 'android-native'
                     ? ' · YTMate Android Engine'
@@ -753,7 +722,7 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
               )}
             </div>
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              Paste any public YouTube song or playlist URL (up to 350 tracks) or pick a local file. Tracks convert sequentially and auto-save straight to Downloads/Skytunes or Google Drive.
+              Paste any public YouTube song URL, playlist URL (up to 350 tracks), or pick a local file. Converted audio auto-saves straight to {isAndroidNative ? 'Downloads/Skytunes on your device' : 'your Downloads folder'}.
             </p>
           </div>
 
@@ -1021,191 +990,75 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
             <p className="text-xs text-slate-500 dark:text-slate-400">{engineInfo.note}</p>
           )}
 
-          {/* Destination: Google Drive Folder or Direct Save */}
-          <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          {/* Save Destination: Custom Auto-Save Folder */}
+          <div
+            data-testid="ytmate-local-save-banner"
+            className="flex flex-col justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:flex-row sm:items-center dark:border-slate-800 dark:bg-slate-900/40"
+          >
+            <div className="flex items-start gap-2.5">
+              <FolderCheck className="mt-0.5 h-4 w-4 shrink-0 neon-text" />
               <div>
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Save Destination
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Upload converted files straight into a Google Drive folder of your choice or save directly to your device.
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Auto-Save Destination:
+                  </h2>
+                  <span
+                    data-testid="autosave-location-label"
+                    className="font-mono text-xs font-semibold neon-text"
+                  >
+                    {autoSaveInfo.label}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {autoSaveInfo.isCustom
+                    ? 'Converted audio tracks automatically save straight into your selected custom folder.'
+                    : isAndroidNative
+                      ? 'Converted audio tracks automatically save straight to Downloads/Skytunes on your device storage.'
+                      : 'Converted audio tracks automatically save to your Downloads folder. You can choose any custom folder.'}
                 </p>
-              </div>
-
-              <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-900">
-                <button
-                  type="button"
-                  onClick={() => setDestination('google-drive')}
-                  className={`min-h-[38px] rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    destination === 'google-drive'
-                      ? 'neon-bg font-semibold'
-                      : 'text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  Google Drive Folder
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDestination('direct-download')}
-                  className={`min-h-[38px] rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    destination === 'direct-download'
-                      ? 'neon-bg font-semibold'
-                      : 'text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  {isAndroidNative ? 'Direct Device Save' : 'Direct Browser Save'}
-                </button>
-              </div>
-            </div>
-
-            {destination === 'google-drive' && (
-              <div className="mt-4 border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
-                {!driveUser ? (
-                  <div className="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                      Connect your Google account to browse or choose any Google Drive folder with Google Picker.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handlePickDriveFolder()}
-                        disabled={isPickingFolder}
-                        className="flex h-11 items-center gap-2 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                      >
-                        {isPickingFolder ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <FolderOpen className="h-4 w-4 neon-text" />
-                        )}
-                        <span>Google Picker</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleGoogleSignIn()}
-                        className="flex h-11 items-center gap-2.5 rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-800 shadow-sm transition hover:bg-slate-50 whitespace-nowrap shrink-0"
-                      >
-                        <svg className="h-4 w-4" viewBox="0 0 48 48" aria-hidden="true">
-                          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-                          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-                          <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-                          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
-                        </svg>
-                        <span>Sign in with Google</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Signed in as {driveUser.email || driveUser.displayName}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleGoogleSignOut()}
-                        className="flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-rose-500"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                        <span>Sign out</span>
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      <div>
-                        <label
-                          htmlFor="drive-dest-folder"
-                          className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400"
-                        >
-                          Target Google Drive Folder
-                        </label>
-                        <div className="flex gap-2">
-                          <select
-                            id="drive-dest-folder"
-                            value={selectedFolderId}
-                            onChange={(e) => setSelectedFolderId(e.target.value)}
-                            className="h-11 min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
-                          >
-                            <option value="">My Drive (Root)</option>
-                            {driveFolders.map((f) => (
-                              <option key={f.id} value={f.id}>
-                                {f.name}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            onClick={() => void handlePickDriveFolder()}
-                            disabled={isPickingFolder}
-                            aria-label="Choose folder with Google Picker"
-                            className="flex h-11 items-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                          >
-                            {isPickingFolder ? (
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                            ) : (
-                              <FolderOpen className="h-4 w-4 neon-text" />
-                            )}
-                            <span>Google Picker</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="new-drive-folder"
-                          className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400"
-                        >
-                          Create New Drive Folder
-                        </label>
-                        <div className="flex min-w-0 gap-2">
-                          <input
-                            id="new-drive-folder"
-                            type="text"
-                            value={newFolderName}
-                            onChange={(e) => setNewFolderName(e.target.value)}
-                            placeholder="e.g. Skytunes Synthwave"
-                            className="h-11 min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
-                          />
-                          <button
-                            type="button"
-                            disabled={isCreatingFolder || !newFolderName.trim()}
-                            onClick={() => void handleCreateDriveFolder()}
-                            className="flex h-11 items-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                          >
-                            <FolderPlus className="h-4 w-4" />
-                            <span>Create</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {authError && (
-                  <p role="alert" className="mt-2 text-xs text-rose-500">
-                    {authError}
+                {folderPickerNotice && (
+                  <p className="mt-1 text-xs text-cyan-600 dark:text-cyan-400">
+                    {folderPickerNotice}
                   </p>
                 )}
               </div>
-            )}
-          </div>
+            </div>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              className="neon-bg flex h-12 w-full sm:w-auto items-center justify-center gap-2 rounded-xl px-6 text-sm font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
-            >
-              <HardDriveUpload className="h-4 w-4" />
-              <span>
-                {selectedLocalFile
-                  ? destination === 'google-drive'
-                    ? `Convert File (${format.toUpperCase()}) & Save to Drive`
-                    : `Convert File to ${format.toUpperCase()}`
-                  : destination === 'google-drive'
-                    ? 'Convert Batch & Save to Drive'
-                    : 'Convert & Download Audio'}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="choose-autosave-folder-btn"
+                onClick={() => void handlePickAutoSaveFolder()}
+                className="flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white/80 px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <FolderOpen className="h-4 w-4" />
+                <span>{autoSaveInfo.isCustom ? 'Change Save Folder' : 'Choose Save Folder'}</span>
+              </button>
+
+              {autoSaveInfo.isCustom && (
+                <button
+                  type="button"
+                  data-testid="reset-autosave-folder-btn"
+                  onClick={() => void handleResetAutoSaveFolder()}
+                  className="flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Reset to Downloads</span>
+                </button>
+              )}
+
+              <button
+                type="submit"
+                className="neon-bg flex h-12 w-full sm:w-auto items-center justify-center gap-2 rounded-xl px-6 text-sm font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
+              >
+                <HardDriveUpload className="h-4 w-4" />
+                <span>
+                  {selectedLocalFile
+                    ? `Convert & Auto-Save ${format.toUpperCase()}`
+                    : 'Convert & Auto-Save Audio'}
+                </span>
+              </button>
+            </div>
           </div>
         </form>
       </section>
@@ -1224,9 +1077,9 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
               </p>
             </div>
           </div>
-          <div className="max-h-60 divide-y divide-slate-200/70 overflow-y-auto dark:divide-slate-800/70">
+          <div className="skytunes-scroll max-h-60 divide-y divide-slate-200/70 overflow-y-auto dark:divide-slate-800/70">
             {previewInfo.entries.map((entry) => (
-              <div key={entry.index} className="flex items-center justify-between gap-3 py-2 text-xs">
+              <div key={entry.index} className="skytunes-fast-row flex items-center justify-between gap-3 py-2 text-xs">
                 <span className="truncate text-slate-800 dark:text-slate-200">
                   {String(entry.index).padStart(2, '0')}. {entry.title}
                 </span>
@@ -1281,8 +1134,8 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
           {/* Overall Progress Bar */}
           <div className="mt-4 h-3 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
             <div
-              className="neon-bg h-full transition-all duration-200"
-              style={{ width: `${Math.max(4, activeJob.overallPercent)}%` }}
+              className="neon-bg h-full w-full origin-left will-change-transform transition-transform duration-200"
+              style={{ transform: `scaleX(${Math.max(0.04, activeJob.overallPercent / 100)})` }}
             />
           </div>
 
@@ -1292,16 +1145,11 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
             </p>
           )}
 
-          {/* Single Active Track Row (displays one track at a time in order through playlist) */}
+          {/* Single Active Track Row (displays one track at a time for both single URLs and playlist URLs) */}
           {activeJob.items.length > 0 && queueSummary?.activeItem && (() => {
             const item = queueSummary.activeItem;
             const isPlaylistBatch = queueSummary.totalCount > 1;
             const fmtBadge = effectiveFormatLabel(item, activeJob.format);
-            const driveLink =
-              item.driveWebLink ||
-              (item.driveFileId
-                ? `https://drive.google.com/file/d/${item.driveFileId}/view`
-                : undefined);
             const itemName =
               item.fileName || `skytunes-track-${item.index}.${fmtBadge.toLowerCase()}`;
             const itemMime = guessMimeForFileName(itemName);
@@ -1309,18 +1157,21 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
               autoSavedCountState,
               queueSummary.autoSavedCount
             );
+            const saveLocationLabel = autoSaveInfo.label;
 
             return (
               <div className="mt-4 flex flex-col gap-3" data-testid="conversion-active-track">
-                {isPlaylistBatch && (
+                {(isPlaylistBatch || effectiveSavedCount > 0 || queueSummary.completedCount > 0) && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/50">
                     <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                      Track {item.index} of {queueSummary.totalCount}
+                      {isPlaylistBatch
+                        ? `Track ${item.index} of ${queueSummary.totalCount}`
+                        : 'Single Track'}
                     </span>
                     <span className="text-slate-600 dark:text-slate-400">
                       {queueSummary.completedCount} converted
-                      {activeJob.destination === 'direct-download' && effectiveSavedCount > 0
-                        ? ` · ${effectiveSavedCount} auto-saved to Downloads/Skytunes`
+                      {effectiveSavedCount > 0
+                        ? ` · ${effectiveSavedCount} auto-saved to ${saveLocationLabel}`
                         : ''}
                       {queueSummary.errorCount > 0 ? ` · ${queueSummary.errorCount} failed` : ''}
                     </span>
@@ -1344,10 +1195,10 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
 
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                     <div
-                      className={`h-full transition-all duration-150 ${
+                      className={`h-full w-full origin-left will-change-transform transition-transform duration-150 ${
                         item.status === 'error' ? 'bg-rose-500' : 'neon-bg'
                       }`}
-                      style={{ width: `${item.percent}%` }}
+                      style={{ transform: `scaleX(${Math.max(0, Math.min(1, item.percent / 100))})` }}
                     />
                   </div>
 
@@ -1357,44 +1208,13 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
                       {item.status === 'downloading' && 'Downloading audio stream'}
                       {item.status === 'converting' &&
                         `Converting (${fmtBadge} ${activeJob.bitrate}kbps)`}
-                      {item.status === 'uploading' && 'Uploading to Google Drive'}
+                      {item.status === 'uploading' && `Saving (${fmtBadge})`}
                       {item.status === 'completed' &&
-                        (activeJob.destination === 'direct-download'
-                          ? `Saved to Downloads/Skytunes (${fmtBadge})`
-                          : `Ready (${fmtBadge})`)}
+                        `Auto-saved to ${saveLocationLabel} (${fmtBadge})`}
                       {item.status === 'error' && (item.error || 'Failed')}
                     </span>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      {item.status === 'completed' && driveLink && (
-                        <a
-                          href={driveLink}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex min-h-[36px] items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          <span>View in Drive</span>
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-
-                      {item.downloadReadyUrl && !driveLink && (
-                        <button
-                          type="button"
-                          disabled={uploadingItemIdx === item.index}
-                          onClick={() => void handleManualUploadItemToDrive(item)}
-                          className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 py-1 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
-                        >
-                          {uploadingItemIdx === item.index ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <UploadCloud className="h-3.5 w-3.5 neon-text" />
-                          )}
-                          <span>Save to Drive</span>
-                        </button>
-                      )}
-
                       {item.downloadReadyUrl && isAndroidNative && (
                         <>
                           <button
@@ -1459,3 +1279,6 @@ export const ExtractorView: React.FC<ExtractorViewProps> = ({
     </div>
   );
 };
+
+export const ExtractorView = memo(ExtractorViewComponent);
+

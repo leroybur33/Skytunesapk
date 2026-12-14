@@ -8,6 +8,15 @@ OUT_DIR="$ROOT_DIR/android-dist"
 KEYSTORE_DIR="$ROOT_DIR/android-keystore"
 KEYSTORE_FILE="$KEYSTORE_DIR/skytunes-release.jks"
 
+if ! command -v javac >/dev/null 2>&1; then
+  for jvm_bin in /usr/lib/jvm/*/bin; do
+    if [[ -x "$jvm_bin/javac" ]]; then
+      export PATH="$jvm_bin:$PATH"
+      break
+    fi
+  done
+fi
+
 find_android_jar() {
   local candidates=(
     "/usr/lib/android-sdk/platforms/android-23/android.jar"

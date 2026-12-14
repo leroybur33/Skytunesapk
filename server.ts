@@ -1,6 +1,6 @@
 import express from 'express';
 import type { Request, Response } from 'express';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -9,19 +9,34 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import dotenv from 'dotenv';
+
+const execFileAsync = promisify(execFile);
 import {
+  cleanTrackMetadata,
   extractDriveConfirmDownloadUrl,
   extractDriveFileId,
   extractDriveFolderInfo,
   guessAudioMimeType,
   parsePublicDriveFolderHtml,
+  type ParsedPublicDriveFile,
 } from './src/utils/driveParser.ts';
 import {
   sanitizeAudioFilename,
   validateMediaUrl,
 } from './src/utils/ytdlpParser.ts';
-import { parseLrcLyrics } from './src/utils/lyricsParser.ts';
+import {
+  buildLyricsSearchFallbacks,
+  parseLrcLyrics,
+  pickBestLrcLibMatch,
+  splitEmbeddedArtistTitle,
+  type LrcLibCandidate,
+} from './src/utils/lyricsParser.ts';
+import {
+  createDriveApiKeyPoolFromEnv,
+  isQuotaOrRateLimitResponse,
+} from './src/server/apiKeyPool.ts';
 import {
   checkFfmpegAvailable,
   downloadAudioStreamToFile,
@@ -31,6 +46,7 @@ import {
   refreshYouTubeEngineSignatures,
   resolveTrackPlayableSource,
   transcodeWithFfmpeg,
+  youtubeApiKeyPool,
 } from './src/server/youtubeEngine.ts';
 import type {
   LyricsResult,
@@ -40,6 +56,8 @@ import type {
 } from './src/types/skytunes.ts';
 
 dotenv.config();
+
+const driveApiKeyPool = createDriveApiKeyPoolFromEnv();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -139,6 +157,100 @@ async function ensureDemoAudioFile(spec: DemoTrackSpec): Promise<string> {
   });
 
   return target;
+}
+
+interface ProbedAudioSpecs {
+  codec?: string;
+  bitrateKbps?: number;
+  sampleRateHz?: number;
+  channels?: number;
+  replayGainDb?: number;
+  replayGainPeak?: number;
+}
+
+const audioSpecsCache = new Map<string, { mtimeMs: number; specs: ProbedAudioSpecs }>();
+
+async function probeAudioFileSpecs(filePath: string): Promise<ProbedAudioSpecs | null> {
+  try {
+    const stat = await fsp.stat(filePath);
+    const cached = audioSpecsCache.get(filePath);
+    if (cached && cached.mtimeMs === Math.floor(stat.mtimeMs)) {
+      return cached.specs;
+    }
+
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_streams',
+        '-show_format',
+        '-select_streams',
+        'a:0',
+        filePath,
+      ],
+      { timeout: 3000 }
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{
+        codec_name?: string;
+        sample_rate?: string;
+        channels?: number;
+        bit_rate?: string;
+        tags?: Record<string, string>;
+      }>;
+      format?: {
+        bit_rate?: string;
+        tags?: Record<string, string>;
+      };
+    };
+
+    const stream = parsed.streams?.[0];
+    const fmt = parsed.format;
+    if (!stream && !fmt) return null;
+
+    const specs: ProbedAudioSpecs = {};
+    if (stream?.codec_name) {
+      specs.codec = stream.codec_name.toUpperCase();
+    }
+    const rawBitrate = Number(stream?.bit_rate || fmt?.bit_rate || 0);
+    if (Number.isFinite(rawBitrate) && rawBitrate > 0) {
+      specs.bitrateKbps = Math.round(rawBitrate / 1000);
+    }
+    const rawSr = Number(stream?.sample_rate || 0);
+    if (Number.isFinite(rawSr) && rawSr > 0) {
+      specs.sampleRateHz = rawSr;
+    }
+    if (Number.isFinite(stream?.channels) && (stream?.channels ?? 0) > 0) {
+      specs.channels = stream!.channels;
+    }
+
+    const allTags: Record<string, string> = {
+      ...(fmt?.tags || {}),
+      ...(stream?.tags || {}),
+    };
+    for (const [k, v] of Object.entries(allTags)) {
+      const lower = k.toLowerCase();
+      if (lower === 'replaygain_track_gain') {
+        const dbMatch = String(v).match(/-?\d+(?:\.\d+)?/);
+        if (dbMatch) specs.replayGainDb = Number(dbMatch[0]);
+      } else if (lower === 'replaygain_track_peak') {
+        const pkMatch = String(v).match(/\d+(?:\.\d+)?/);
+        if (pkMatch) specs.replayGainPeak = Number(pkMatch[0]);
+      }
+    }
+
+    audioSpecsCache.set(filePath, { mtimeMs: Math.floor(stat.mtimeMs), specs });
+    if (audioSpecsCache.size > 250) {
+      const oldest = audioSpecsCache.keys().next().value;
+      if (oldest) audioSpecsCache.delete(oldest);
+    }
+    return specs;
+  } catch {
+    return null;
+  }
 }
 
 // Custom Skytunes YouTube & Media Conversion Engine imported from src/server/youtubeEngine.ts
@@ -537,14 +649,20 @@ async function createApp() {
       ok: true,
       converterEngine: 'skytunes-engine',
       ffmpegAvailable,
+      driveFallbackKeyCount: driveApiKeyPool.size,
+      youtubeFallbackKeyCount: youtubeApiKeyPool.size,
     });
   });
+
+  let cachedApkBadging:
+    | { key: string; versionName: string; versionCode: number }
+    | null = null;
 
   const readApkMeta = async () => {
     const apkPath = path.resolve(__dirname, 'android-dist', 'skytunes.apk');
     const manifestPath = path.resolve(__dirname, 'android-app', 'AndroidManifest.xml');
-    let versionName = '1.5.0';
-    let versionCode = 17;
+    let versionName = '1.6.6';
+    let versionCode = 33;
     try {
       const manifestXml = await fsp.readFile(manifestPath, 'utf8');
       const vcMatch = manifestXml.match(/android:versionCode="(\d+)"/);
@@ -559,13 +677,32 @@ async function createApp() {
       if (!stat.isFile() || stat.size === 0) {
         return { available: false, apkPath, versionName, versionCode, sizeBytes: 0, updatedAt: '' };
       }
+      const mtimeMs = Math.floor(stat.mtimeMs);
+      const cacheKey = `${apkPath}:${mtimeMs}:${stat.size}`;
+      if (cachedApkBadging && cachedApkBadging.key === cacheKey) {
+        versionName = cachedApkBadging.versionName;
+        versionCode = cachedApkBadging.versionCode;
+      } else {
+        try {
+          const { stdout } = await execFileAsync('aapt', ['dump', 'badging', apkPath], {
+            timeout: 4000,
+          });
+          const vcDump = stdout.match(/versionCode='(\d+)'/);
+          const vnDump = stdout.match(/versionName='([^']+)'/);
+          if (vcDump) versionCode = Number(vcDump[1]);
+          if (vnDump) versionName = vnDump[1].trim();
+          cachedApkBadging = { key: cacheKey, versionName, versionCode };
+        } catch {
+          // If aapt isn't available at runtime, keep AndroidManifest fallback
+        }
+      }
       return {
         available: true,
         apkPath,
         versionName,
         versionCode,
         sizeBytes: stat.size,
-        mtimeMs: Math.floor(stat.mtimeMs),
+        mtimeMs,
         updatedAt: stat.mtime.toISOString(),
       };
     } catch {
@@ -597,6 +734,7 @@ async function createApp() {
       fileName: `Skytunes-v${meta.versionName}.apk`,
       downloadUrl: `/api/mobile/skytunes.apk?${versionSuffix}`,
       absoluteDownloadUrl: origin ? `${origin}/api/mobile/skytunes.apk?${versionSuffix}` : undefined,
+      browserUrl: origin ? `${origin}/api/mobile/install?${versionSuffix}` : `/api/mobile/install?${versionSuffix}`,
       directReachable: true,
     });
   });
@@ -610,6 +748,7 @@ async function createApp() {
     }
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
     res.setHeader('Content-Disposition', `attachment; filename="Skytunes-v${meta.versionName}.apk"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Length', String(meta.sizeBytes));
     res.setHeader('ETag', `"skytunes-${meta.versionCode}-${meta.mtimeMs}"`);
     res.setHeader('Last-Modified', new Date(meta.mtimeMs || Date.now()).toUTCString());
@@ -626,6 +765,109 @@ async function createApp() {
 
   app.get('/api/mobile/skytunes.apk', serveAndroidApk);
   app.head('/api/mobile/skytunes.apk', serveAndroidApk);
+
+  // Standalone browser APK installer page (escapes iframe sandbox download restrictions)
+  app.get('/api/mobile/install', async (_req: Request, res: Response) => {
+    const meta = await readApkMeta();
+    const ver = meta.versionName;
+    const code = meta.versionCode;
+    const fileName = `Skytunes-v${ver}.apk`;
+    const downloadUrl = `/api/mobile/skytunes.apk?v=${code}&t=${meta.mtimeMs || Date.now()}`;
+    const sizeMb = meta.sizeBytes > 0 ? `${(meta.sizeBytes / (1024 * 1024)).toFixed(2)} MB` : 'Signed APK';
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Download Skytunes v${ver} APK</title>
+  <style>
+    body { margin:0; font-family: system-ui,-apple-system,sans-serif; background:#070a10; color:#e2e8f0; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:20px; box-sizing:border-box; }
+    .card { max-width:440px; width:100%; background:#0f172a; border:1px solid #1e293b; border-radius:20px; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,.5); }
+    h1 { margin:0 0 6px; font-size:20px; color:#f8fafc; font-weight:700; }
+    p { margin:0 0 14px; font-size:13.5px; line-height:1.5; color:#94a3b8; }
+    .badge { display:inline-block; font-family:monospace; font-size:12px; color:#38bdf8; background:rgba(6,182,212,0.12); border:1px solid rgba(6,182,212,0.25); padding:3px 8px; border-radius:6px; margin-bottom:14px; }
+    .btn { display:flex; align-items:center; justify-content:center; width:100%; box-sizing:border-box; padding:14px 18px; border-radius:14px; background:#06b6d4; color:#041016; font-weight:700; font-size:15px; text-decoration:none; border:0; cursor:pointer; transition:opacity .15s; }
+    .btn:hover { opacity:.9; }
+    .btn-sec { margin-top:10px; background:#1e293b; color:#e2e8f0; font-weight:600; font-size:13px; }
+    .btn-sec:hover { background:#334155; }
+    .steps { margin-top:16px; padding:12px 14px; background:#070c16; border-radius:12px; border:1px solid #1e293b; }
+    .steps h2 { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:#38bdf8; }
+    .steps ol { margin:0; padding-left:18px; font-size:12px; color:#94a3b8; line-height:1.6; }
+    #status { margin-top:14px; font-size:13px; color:#67e8f9; min-height:20px; text-align:center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Skytunes Android Installer</h1>
+    <div class="badge">Version ${ver} (Build ${code}) · ${sizeMb} · Release APK</div>
+    <p>Tap below to download <strong>${fileName}</strong>. Works seamlessly across any Android phone, tablet, or TV device.</p>
+    <a id="dl-link" class="btn" href="${downloadUrl}" download="${fileName}">Download ${fileName}</a>
+    <button id="blob-btn" class="btn btn-sec" type="button">Alternate Memory-Stream Download</button>
+    <button id="copy-btn" class="btn btn-sec" type="button">Copy Direct APK URL</button>
+    <div id="status"></div>
+    <div class="steps">
+      <h2>Installation & Update Steps:</h2>
+      <ol>
+        <li>Download <strong>${fileName}</strong> using the button above.</li>
+        <li>Open the completed download from notification bar or Downloads.</li>
+        <li>If prompted to allow installing unknown apps, tap <strong>Settings</strong> and switch on <strong>Allow from this source</strong>.</li>
+        <li>Tap <strong>Install</strong> or <strong>Update</strong> to complete.</li>
+      </ol>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var url = ${JSON.stringify(downloadUrl)};
+      var file = ${JSON.stringify(fileName)};
+      var status = document.getElementById('status');
+      var link = document.getElementById('dl-link');
+      var blobBtn = document.getElementById('blob-btn');
+      var copyBtn = document.getElementById('copy-btn');
+      setTimeout(function () {
+        if (status) status.textContent = 'Download starting automatically... Tap button above if not started.';
+        try { link.click(); } catch (e) {}
+      }, 350);
+      if (blobBtn) {
+        blobBtn.addEventListener('click', function () {
+          status.textContent = 'Streaming APK into memory...';
+          fetch(url, { credentials: 'include' }).then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.blob();
+          }).then(function (b) {
+            var objUrl = URL.createObjectURL(b);
+            var a = document.createElement('a');
+            a.href = objUrl;
+            a.download = file;
+            document.body.appendChild(a);
+            a.click();
+            status.textContent = 'APK ready! Saved to your device Downloads.';
+            setTimeout(function () { URL.revokeObjectURL(objUrl); }, 60000);
+          }).catch(function (err) {
+            status.textContent = 'Stream error: ' + err.message;
+          });
+        });
+      }
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var fullUrl = window.location.origin + url;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(fullUrl).then(function () {
+              status.textContent = 'APK link copied to clipboard!';
+            }).catch(function () {
+              status.textContent = fullUrl;
+            });
+          } else {
+            status.textContent = fullUrl;
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`);
+  });
 
   // Download pre-configured Android APK Build Kit (.zip) for Bubblewrap TWA / Capacitor
   app.get('/api/mobile/android-kit.zip', async (req: Request, res: Response) => {
@@ -791,7 +1033,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
     res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Length, Content-Range, Accept-Ranges, Content-Type'
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Skytunes-Audio-Specs'
     );
 
     if (req.method === 'OPTIONS') {
@@ -811,12 +1053,18 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
 
     try {
       const filePath = await ensureDemoAudioFile(spec);
-      const stat = await fsp.stat(filePath);
+      const [stat, probedSpecs] = await Promise.all([
+        fsp.stat(filePath),
+        probeAudioFileSpecs(filePath),
+      ]);
       const fileSize = stat.size;
       const isDownload = req.query.download === '1';
 
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Accept-Ranges', 'bytes');
+      if (probedSpecs) {
+        res.setHeader('X-Skytunes-Audio-Specs', JSON.stringify(probedSpecs));
+      }
       if (isDownload) {
         res.setHeader(
           'Content-Disposition',
@@ -1058,6 +1306,38 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
       }
     }
 
+    // Fallback Tier: Rotate through configured Google Drive API v3 fallback keys if anonymous CDN hits quota/403/429
+    if (driveApiKeyPool.size > 0) {
+      const apiHeaders: Record<string, string> = { ...baseHeaders };
+      if (resourceKey) {
+        apiHeaders['X-Goog-Drive-Resource-Keys'] = `${fileId}/${resourceKey}`;
+      }
+      const apiAttempt = await driveApiKeyPool.runWithFallback<globalThis.Response>(async (apiKey) => {
+        const apiUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true&key=${encodeURIComponent(apiKey)}`;
+        const apiResp = await fetch(apiUrl, {
+          method,
+          headers: apiHeaders,
+          redirect: 'follow',
+        });
+        const aType = (apiResp.headers.get('content-type') || '').toLowerCase();
+        if ((apiResp.ok || apiResp.status === 206 || apiResp.status === 416) && !aType.includes('text/html')) {
+          return { ok: true, value: apiResp };
+        }
+        const errText = await apiResp.text().catch(() => '');
+        return {
+          ok: false,
+          status: apiResp.status,
+          errorText: errText,
+          rateLimited: isQuotaOrRateLimitResponse(apiResp.status, errText),
+        };
+      });
+      if (apiAttempt.ok && apiAttempt.value) {
+        return apiAttempt.value;
+      }
+    }
+
     return null;
   };
 
@@ -1210,6 +1490,109 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
         files.length === 0 &&
         (resp.status === 401 || resp.status === 403 || html.includes('accounts.google.com/ServiceLogin'))
       ) {
+        // Still allow API key fallback below if public listing was blocked or throttled
+      }
+
+      // If HTML scrape yielded 0 files OR hit embeddedfolderview's ~500-item display limit, query paginated Drive API v3 with key rotation
+      if ((files.length === 0 || files.length >= 450) && driveApiKeyPool.size > 0) {
+        const apiFolderAttempt = await driveApiKeyPool.runWithFallback<{
+          folderName?: string;
+          files: ParsedPublicDriveFile[];
+        }>(async (apiKey) => {
+          const rkHdrs: Record<string, string> = resourceKey
+            ? { 'X-Goog-Drive-Resource-Keys': `${folderId}/${resourceKey}` }
+            : {};
+
+          let apiFolderName = folderName;
+          if (!apiFolderName) {
+            const metaRes = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+                folderId
+              )}?fields=name&supportsAllDrives=true&key=${encodeURIComponent(apiKey)}`,
+              { headers: rkHdrs }
+            );
+            if (metaRes.ok) {
+              const metaJson = (await metaRes.json()) as { name?: string };
+              if (metaJson.name?.trim()) apiFolderName = metaJson.name.trim();
+            }
+          }
+
+          const safeId = folderId.replace(/[^a-zA-Z0-9_-]/g, '');
+          const q = encodeURIComponent(
+            `'${safeId}' in parents and trashed = false and (mimeType contains 'audio/' or name contains '.mp3' or name contains '.m4a' or name contains '.wav' or name contains '.flac' or name contains '.ogg' or name contains '.opus' or name contains '.aac')`
+          );
+
+          const collected: ParsedPublicDriveFile[] = [];
+          const seenIds = new Set<string>();
+          let pageToken: string | undefined;
+
+          for (let page = 0; page < 50; page++) {
+            const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+            const listRes = await fetch(
+              `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,name,mimeType,size)&orderBy=name&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&key=${encodeURIComponent(
+                apiKey
+              )}${tokenParam}`,
+              { headers: rkHdrs }
+            );
+            if (!listRes.ok) {
+              const errText = await listRes.text().catch(() => '');
+              return {
+                ok: false,
+                status: listRes.status,
+                errorText: errText,
+                rateLimited: isQuotaOrRateLimitResponse(listRes.status, errText),
+              };
+            }
+            const listJson = (await listRes.json()) as {
+              nextPageToken?: string;
+              files?: Array<{ id?: string; name?: string; mimeType?: string; size?: string }>;
+            };
+            for (const item of listJson.files ?? []) {
+              if (!item.id || !item.name || seenIds.has(item.id)) continue;
+              seenIds.add(item.id);
+              const { title, artist } = cleanTrackMetadata(item.name);
+              const sizeNum = item.size ? Number(item.size) : 0;
+              collected.push({
+                fileId: item.id,
+                fileName: item.name,
+                title,
+                artist,
+                sizeLabel:
+                  Number.isFinite(sizeNum) && sizeNum > 0
+                    ? `${(sizeNum / (1024 * 1024)).toFixed(1)} MB`
+                    : 'Drive Stream',
+                mimeType: item.mimeType || guessAudioMimeType(item.name),
+              });
+            }
+            if (!listJson.nextPageToken) break;
+            pageToken = listJson.nextPageToken;
+          }
+
+          return {
+            ok: true,
+            value: { folderName: apiFolderName, files: collected },
+          };
+        });
+
+        if (apiFolderAttempt.ok && apiFolderAttempt.value) {
+          if (!folderName && apiFolderAttempt.value.folderName) {
+            folderName = apiFolderAttempt.value.folderName;
+          }
+          if (apiFolderAttempt.value.files.length > files.length) {
+            const merged = new Map<string, ParsedPublicDriveFile>();
+            for (const f of apiFolderAttempt.value.files) merged.set(f.fileId, f);
+            for (const f of files) {
+              if (!merged.has(f.fileId)) merged.set(f.fileId, f);
+            }
+            files = Array.from(merged.values());
+          }
+        }
+      }
+
+      if (
+        files.length === 0 &&
+        (resp.status === 401 || resp.status === 403 || html.includes('accounts.google.com/ServiceLogin'))
+      ) {
         res.status(403).json({
           error:
             'This Google Drive folder is private. Set sharing to "Anyone with the link" to stream without signing in.',
@@ -1226,7 +1609,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
             id: `drive-${folderId}-${file.fileId}`,
             title: file.title,
             artist: file.artist,
-            album: folderName || 'Public Drive Folder',
+            album: folderName || 'Drive Folder',
             durationSec: 0,
             fileName: file.fileName,
             sizeLabel: file.sizeLabel,
@@ -1374,6 +1757,324 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
         error: err instanceof Error ? err.message : 'Authenticated Drive stream error',
       });
     }
+  });
+
+  // Batch high-quality audio ZIP bundle jobs (Library / Folder / Playlist)
+  interface BundleJobRecord {
+    bundleId: string;
+    workDir: string;
+    zipPath: string;
+    fileName: string;
+    status: 'packing' | 'ready' | 'error' | 'cancelled';
+    completed: number;
+    failed: number;
+    total: number;
+    currentTitle: string;
+    currentFileName: string;
+    failedTracks: string[];
+    error?: string;
+    cancelled: boolean;
+    createdAt: number;
+  }
+
+  const bundleJobs = new Map<string, BundleJobRecord>();
+
+  const scheduleBundleCleanup = (bundleId: string) => {
+    setTimeout(async () => {
+      const rec = bundleJobs.get(bundleId);
+      if (!rec) return;
+      bundleJobs.delete(bundleId);
+      await fsp.rm(rec.workDir, { recursive: true, force: true }).catch(() => {});
+    }, 25 * 60 * 1000);
+  };
+
+  const resolveTrackToLocalTempFile = async (
+    sourceUrl: string,
+    destPath: string
+  ): Promise<boolean> => {
+    const trimmed = (sourceUrl || '').trim();
+    if (!trimmed) return false;
+
+    // Case 1: Built-in Orbital Station demo track
+    if (trimmed.startsWith('/api/demo-audio/')) {
+      const pathPart = trimmed.split('?')[0] || '';
+      const trackId = decodeURIComponent(pathPart.slice('/api/demo-audio/'.length));
+      const spec = DEMO_TRACK_SPECS.find((t) => t.id === trackId);
+      if (!spec) return false;
+      const demoFile = await ensureDemoAudioFile(spec);
+      await fsp.copyFile(demoFile, destPath);
+      return true;
+    }
+
+    let upstream: globalThis.Response | null = null;
+
+    // Case 2: Public Google Drive proxy URL
+    if (trimmed.startsWith('/api/drive/stream/')) {
+      const parsed = new URL(trimmed, 'http://localhost');
+      const rawId = decodeURIComponent(parsed.pathname.slice('/api/drive/stream/'.length));
+      const fileId = extractDriveFileId(rawId);
+      if (!fileId) return false;
+      const resourceKey = parsed.searchParams.get('resourcekey') || undefined;
+      upstream = await resolvePublicDriveUpstream(fileId, resourceKey, undefined, 'GET');
+    } else if (trimmed.startsWith('/api/drive/auth-stream/')) {
+      // Case 3: Authenticated Google Picker URL
+      const parsed = new URL(trimmed, 'http://localhost');
+      const rawId = decodeURIComponent(parsed.pathname.slice('/api/drive/auth-stream/'.length));
+      const fileId = extractDriveFileId(rawId);
+      if (!fileId) return false;
+      const ticket = parsed.searchParams.get('ticket') || '';
+      const ticketEntry = ticket ? driveStreamTickets.get(ticket) : undefined;
+      const token =
+        ticketEntry && ticketEntry.expiresAt > Date.now() ? ticketEntry.token : undefined;
+      if (token) {
+        const authResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            redirect: 'follow',
+          }
+        );
+        if (authResp.ok) {
+          upstream = authResp;
+        } else {
+          await authResp.body?.cancel().catch(() => {});
+        }
+      }
+      if (!upstream) {
+        upstream = await resolvePublicDriveUpstream(fileId, undefined, undefined, 'GET');
+      }
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      const check = validateMediaUrl(trimmed);
+      if (!check.valid) return false;
+      const directResp = await fetch(trimmed, { redirect: 'follow' });
+      if (directResp.ok) {
+        upstream = directResp;
+      } else {
+        await directResp.body?.cancel().catch(() => {});
+      }
+    }
+
+    if (!upstream || !upstream.ok || !upstream.body) {
+      await upstream?.body?.cancel().catch(() => {});
+      return false;
+    }
+
+    const cType = (upstream.headers.get('content-type') || '').toLowerCase();
+    if (cType.includes('text/html') || cType.includes('application/json')) {
+      await upstream.body.cancel().catch(() => {});
+      return false;
+    }
+
+    const nodeStream = Readable.fromWeb(
+      upstream.body as unknown as import('node:stream/web').ReadableStream
+    );
+    await new Promise<void>((resolve, reject) => {
+      const writeStream = fs.createWriteStream(destPath);
+      nodeStream.pipe(writeStream);
+      nodeStream.on('error', reject);
+      writeStream.on('error', reject);
+      writeStream.on('finish', resolve);
+    });
+    const st = await fsp.stat(destPath).catch(() => null);
+    return Boolean(st && st.isFile() && st.size > 0);
+  };
+
+  app.post('/api/downloads/bundle', async (req: Request, res: Response) => {
+    const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
+    const requestedFileName =
+      typeof req.body?.fileName === 'string' && req.body.fileName.trim()
+        ? req.body.fileName.trim()
+        : 'Skytunes_Music_HQ.zip';
+    const safeZipName = requestedFileName
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/\.zip$/i, '')
+      .slice(0, 90) + '.zip';
+
+    if (rawTracks.length === 0) {
+      res.status(400).json({ error: 'No tracks provided for download bundle.' });
+      return;
+    }
+
+    const sanitizedTracks = rawTracks
+      .slice(0, 500)
+      .map((item: unknown, idx: number) => {
+        const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+        const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : `Track ${idx + 1}`;
+        const rawFn =
+          typeof obj.fileName === 'string' && obj.fileName.trim()
+            ? obj.fileName.trim()
+            : `${String(idx + 1).padStart(2, '0')} - ${title}.mp3`;
+        const cleanFn = rawFn.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || `track-${idx + 1}.mp3`;
+        const sourceUrl = typeof obj.sourceUrl === 'string' ? obj.sourceUrl.trim() : '';
+        return { title, fileName: cleanFn, sourceUrl };
+      })
+      .filter((t: { sourceUrl: string }) => Boolean(t.sourceUrl));
+
+    if (sanitizedTracks.length === 0) {
+      res.status(400).json({ error: 'No downloadable track URLs found.' });
+      return;
+    }
+
+    const bundleId = randomUUID();
+    const workDir = path.resolve(os.tmpdir(), `skytunes-bundle-${bundleId}`);
+    const stagingDir = path.join(workDir, 'files');
+    const zipPath = path.join(workDir, safeZipName);
+
+    const record: BundleJobRecord = {
+      bundleId,
+      workDir,
+      zipPath,
+      fileName: safeZipName,
+      status: 'packing',
+      completed: 0,
+      failed: 0,
+      total: sanitizedTracks.length,
+      currentTitle: sanitizedTracks[0].title,
+      currentFileName: sanitizedTracks[0].fileName,
+      failedTracks: [],
+      cancelled: false,
+      createdAt: Date.now(),
+    };
+    bundleJobs.set(bundleId, record);
+
+    res.status(202).json({ bundleId, fileName: safeZipName, total: record.total });
+
+    void (async () => {
+      try {
+        await fsp.mkdir(stagingDir, { recursive: true });
+        const usedNames = new Set<string>();
+
+        for (const item of sanitizedTracks) {
+          if (record.cancelled) break;
+          record.currentTitle = item.title;
+          record.currentFileName = item.fileName;
+
+          let uniqueName = item.fileName;
+          const dotIdx = uniqueName.lastIndexOf('.');
+          const stem = dotIdx > 0 ? uniqueName.slice(0, dotIdx) : uniqueName;
+          const ext = dotIdx > 0 ? uniqueName.slice(dotIdx) : '.mp3';
+          let counter = 2;
+          while (usedNames.has(uniqueName.toLowerCase())) {
+            uniqueName = `${stem} (${counter})${ext}`;
+            counter += 1;
+          }
+          usedNames.add(uniqueName.toLowerCase());
+
+          const destFile = path.resolve(stagingDir, uniqueName);
+          if (!destFile.startsWith(stagingDir + path.sep)) {
+            record.failed += 1;
+            record.failedTracks.push(item.title);
+            continue;
+          }
+
+          try {
+            const ok = await resolveTrackToLocalTempFile(item.sourceUrl, destFile);
+            if (ok) {
+              record.completed += 1;
+            } else {
+              record.failed += 1;
+              record.failedTracks.push(item.title);
+            }
+          } catch {
+            record.failed += 1;
+            record.failedTracks.push(item.title);
+          }
+        }
+
+        if (record.cancelled) {
+          record.status = 'cancelled';
+          scheduleBundleCleanup(bundleId);
+          return;
+        }
+
+        if (record.completed === 0) {
+          record.status = 'error';
+          record.error = 'None of the selected tracks could be fetched cleanly.';
+          scheduleBundleCleanup(bundleId);
+          return;
+        }
+
+        // Pack uncompressed ZIP_STORED so 100% original high audio quality & fast speed are preserved
+        await new Promise<void>((resolve, reject) => {
+          const pyZip = `
+import os, sys, zipfile
+src_dir = sys.argv[1]
+out_zip = sys.argv[2]
+with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
+    for fn in sorted(os.listdir(src_dir)):
+        full = os.path.join(src_dir, fn)
+        if os.path.isfile(full):
+            zf.write(full, fn)
+`;
+          const proc = spawn('python3', ['-c', pyZip, stagingDir, zipPath], { shell: false });
+          proc.on('error', reject);
+          proc.on('close', (code) =>
+            code === 0 ? resolve() : reject(new Error(`ZIP builder exited with ${code}`))
+          );
+        });
+
+        await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+        record.status = 'ready';
+      } catch (err: unknown) {
+        record.status = 'error';
+        record.error = err instanceof Error ? err.message : 'Failed to package download bundle';
+      } finally {
+        scheduleBundleCleanup(bundleId);
+      }
+    })();
+  });
+
+  app.get('/api/downloads/bundle/:bundleId/status', (req: Request, res: Response) => {
+    const rec = bundleJobs.get(req.params.bundleId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Download bundle not found or expired' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      bundleId: rec.bundleId,
+      status: rec.status,
+      completed: rec.completed,
+      failed: rec.failed,
+      total: rec.total,
+      currentTitle: rec.currentTitle,
+      currentFileName: rec.currentFileName,
+      failedTracks: rec.failedTracks,
+      fileName: rec.fileName,
+      downloadUrl:
+        rec.status === 'ready'
+          ? `/api/downloads/bundle/${encodeURIComponent(rec.bundleId)}/file`
+          : undefined,
+      error: rec.error,
+    });
+  });
+
+  app.get('/api/downloads/bundle/:bundleId/file', async (req: Request, res: Response) => {
+    const rec = bundleJobs.get(req.params.bundleId || '');
+    if (!rec || rec.status !== 'ready' || !fs.existsSync(rec.zipPath)) {
+      res.status(404).json({ error: 'Download bundle not ready or expired' });
+      return;
+    }
+    const stat = await fsp.stat(rec.zipPath).catch(() => null);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${rec.fileName}"`);
+    if (stat) {
+      res.setHeader('Content-Length', String(stat.size));
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    fs.createReadStream(rec.zipPath).pipe(res);
+  });
+
+  app.post('/api/downloads/bundle/:bundleId/cancel', async (req: Request, res: Response) => {
+    const rec = bundleJobs.get(req.params.bundleId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Download bundle not found' });
+      return;
+    }
+    rec.cancelled = true;
+    rec.status = 'cancelled';
+    await fsp.rm(rec.workDir, { recursive: true, force: true }).catch(() => {});
+    res.json({ ok: true });
   });
 
   const converterRouter = express.Router();
@@ -1757,21 +2458,21 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
     const rawTrack = typeof req.query.track_name === 'string' ? req.query.track_name.trim() : '';
     const rawArtist = typeof req.query.artist_name === 'string' ? req.query.artist_name.trim() : '';
     const rawAlbum = typeof req.query.album_name === 'string' ? req.query.album_name.trim() : '';
+    const rawQuery = typeof req.query.raw_query === 'string' ? req.query.raw_query.trim() : '';
     const rawDur = Number(req.query.duration || 0);
 
-    if (!rawTrack) {
+    if (!rawTrack && !rawQuery) {
       res.status(400).json({ error: 'track_name is required' });
       return;
     }
 
-    const cleanTrack = rawTrack
-      .replace(/\s*\([^)]*(?:official|audio|video|lyric|lyrics|hd|hq|remix|remaster|live)[^)]*\)/gi, '')
-      .replace(/\s*\[[^\]]*\]/g, '')
-      .trim() || rawTrack;
-    const genericArtist = /^(unknown|unknown artist|skytunes|public drive archive|various artists)$/i.test(rawArtist);
-    const cleanArtist = genericArtist ? '' : rawArtist;
+    const { title: cleanTrack, artist: cleanArtist } = splitEmbeddedArtistTitle(
+      rawTrack || rawQuery,
+      rawArtist,
+      rawAlbum
+    );
 
-    const cacheKey = `${cleanTrack.toLowerCase()}::${cleanArtist.toLowerCase()}::${Math.round(rawDur || 0)}`;
+    const cacheKey = `${cleanTrack.toLowerCase()}::${cleanArtist.toLowerCase()}::${rawQuery.toLowerCase()}::${Math.round(rawDur || 0)}`;
     const cached = lyricsCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json(cached.data);
@@ -1779,38 +2480,59 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
     }
 
     const headers = {
-      'User-Agent': 'Skytunes/1.5.0 (https://skytunes.app)',
+      'User-Agent': 'Skytunes/1.6.0 (https://skytunes.app)',
       Accept: 'application/json',
     };
 
-    let matched: LrcLibRecord | null = null;
+    let matched: LrcLibCandidate | null = null;
     try {
+      // Stage 1: exact /api/get when artist is known
       if (cleanArtist) {
         const getUrl = new URL('https://lrclib.net/api/get');
         getUrl.searchParams.set('track_name', cleanTrack);
         getUrl.searchParams.set('artist_name', cleanArtist);
-        if (rawAlbum) getUrl.searchParams.set('album_name', rawAlbum);
+        if (rawAlbum && !/(?:folder|drive|downloads|archive)/i.test(rawAlbum)) {
+          getUrl.searchParams.set('album_name', rawAlbum);
+        }
         if (Number.isFinite(rawDur) && rawDur > 5) {
           getUrl.searchParams.set('duration', String(Math.round(rawDur)));
         }
         const getResp = await fetch(getUrl.toString(), { headers });
         if (getResp.ok) {
-          matched = (await getResp.json()) as LrcLibRecord;
+          const exact = (await getResp.json()) as LrcLibCandidate;
+          if (exact && (exact.syncedLyrics || exact.plainLyrics || exact.instrumental)) {
+            matched = exact;
+          }
         }
       }
 
-      if (!matched || (!matched.syncedLyrics && !matched.plainLyrics && !matched.instrumental)) {
-        const searchUrl = new URL('https://lrclib.net/api/search');
-        searchUrl.searchParams.set('q', cleanArtist ? `${cleanArtist} ${cleanTrack}` : cleanTrack);
-        const searchResp = await fetch(searchUrl.toString(), { headers });
-        if (searchResp.ok) {
-          const list = (await searchResp.json()) as LrcLibRecord[];
-          if (Array.isArray(list) && list.length > 0) {
-            matched =
-              list.find((item) => Boolean(item.syncedLyrics)) ||
-              list.find((item) => Boolean(item.plainLyrics)) ||
-              list[0];
+      // Stage 2: progressive search queries (raw manual query -> artist+title -> title-only -> core keywords)
+      if (!matched) {
+        const baseQueries = buildLyricsSearchFallbacks(cleanTrack, cleanArtist);
+        const queries =
+          rawQuery && !baseQueries.some((q) => q.toLowerCase() === rawQuery.toLowerCase())
+            ? [rawQuery, ...baseQueries]
+            : baseQueries;
+        const aggregated: LrcLibCandidate[] = [];
+        for (const q of queries) {
+          const searchUrl = new URL('https://lrclib.net/api/search');
+          searchUrl.searchParams.set('q', q);
+          const searchResp = await fetch(searchUrl.toString(), { headers });
+          if (searchResp.ok) {
+            const list = (await searchResp.json()) as LrcLibCandidate[];
+            if (Array.isArray(list) && list.length > 0) {
+              aggregated.push(...list);
+              const candidate = pickBestLrcLibMatch(aggregated, cleanTrack, cleanArtist, rawDur);
+              if (candidate) {
+                matched = candidate;
+                // Stop early if synced lyrics already found on a strong match
+                if (candidate.syncedLyrics) break;
+              }
+            }
           }
+        }
+        if (!matched && aggregated.length > 0) {
+          matched = pickBestLrcLibMatch(aggregated, cleanTrack, cleanArtist, rawDur);
         }
       }
 
@@ -1873,6 +2595,51 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
         ws: false,
       },
       appType: 'spa',
+    });
+    // HMR and WS are intentionally disabled in dev middleware mode; serve a clean
+    // client runtime shim so CSS/module helpers work without failing WebSocket probes.
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.type('application/javascript');
+      res.send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    prune() {},
+    dispose() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay {}
+`);
     });
     app.use(vite.middlewares);
   } else {

@@ -1,36 +1,65 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   BatteryCharging,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
-  Monitor,
-  Moon,
+  Gauge,
+  Minus,
   Plus,
   RefreshCw,
   RotateCcw,
   Share2,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Smartphone,
-  Sun,
   Trash2,
+  Tv,
   Volume2,
+  Cast,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { detectFirestickDevice } from '../utils/firestickMode';
+import { AudioEffectsCard } from './AudioEffectsCard';
+import { SettingsSelect } from './SettingsSelect';
 import type {
   ApkReleaseInfo,
+  AudioOutputStatus,
   EqPreset,
+  NativeEqHardwareInfo,
   SkytunesSettings,
+  SpatializerStatus,
+  StreamCacheStats,
   StreamQuality,
   ThemeMode,
+  TrackAudioSpecs,
+  VisualizerStyle,
 } from '../types/skytunes';
 import {
   DEFAULT_EQ_PRESETS,
   EQ_BANDS,
   NEON_PRESETS,
+  PLAYBACK_RATES,
   applyToneTripletToGains,
   clampEqGain,
+  clampPlaybackRate,
+  clampStereoBalance,
+  computeEqCurvePoints,
+  computeEqHeadroomStatus,
   computeToneTripletFromGains,
+  getEqPresetDisplayName,
+  svgYToEqGain,
 } from '../utils/audioMath';
+import {
+  formatCacheSizeMb,
+  MAX_STREAM_CACHE_MB,
+  MIN_STREAM_CACHE_MB,
+} from '../utils/streamCache';
+
+import type { VisualizerPermissionStatus } from '../utils/visualizerPermission';
 
 interface SettingsViewProps {
   settings: SkytunesSettings;
@@ -39,15 +68,48 @@ interface SettingsViewProps {
   onSaveCustomEqPreset: (name: string) => void;
   onDeleteCustomEqPreset: (id: string) => void;
   onResetSettings: () => void;
+  streamCacheStats?: StreamCacheStats;
+  onClearStreamCache?: () => Promise<void>;
+  detectedOutput?: AudioOutputStatus;
+  spatializerStatus?: SpatializerStatus;
+  nativeEqHardware?: NativeEqHardwareInfo | null;
+  activeTrackSpecs?: TrackAudioSpecs | null;
+  visualizerPermissionGranted?: boolean;
+  visualizerPermissionStatus?: VisualizerPermissionStatus;
+  onRequestVisualizerPermission?: () => void;
+  onOpenAppSettings?: () => void;
+  onRescanAudioOutput?: () => Promise<AudioOutputStatus>;
+  onOpenCast?: () => void;
+  onGoToImport?: () => void;
+  onOpenActivity?: () => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({
+const SettingsViewComponent: React.FC<SettingsViewProps> = ({
   settings,
   onUpdateSettings,
   onApplyEqPreset,
   onSaveCustomEqPreset,
   onDeleteCustomEqPreset,
   onResetSettings,
+  streamCacheStats = { totalBytes: 0, trackCount: 0, cachedTrackIds: [] },
+  onClearStreamCache,
+  detectedOutput = {
+    type: 'speaker',
+    label: 'Device Speakers',
+    isWiredHeadset: false,
+    isBluetoothA2dp: false,
+  },
+  spatializerStatus,
+  nativeEqHardware,
+  activeTrackSpecs,
+  visualizerPermissionGranted = false,
+  visualizerPermissionStatus,
+  onRequestVisualizerPermission,
+  onOpenAppSettings,
+  onRescanAudioOutput,
+  onOpenCast,
+  onGoToImport,
+  onOpenActivity,
 }) => {
   const [presetName, setPresetName] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
@@ -78,26 +140,113 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   });
   const [latestApkInfo, setLatestApkInfo] = useState<ApkReleaseInfo | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isDownloadingApk, setIsDownloadingApk] = useState(false);
   const [apkNotice, setApkNotice] = useState<string | null>(null);
+  const [downloadProgressPct, setDownloadProgressPct] = useState<number | null>(null);
+  const [showDownloadFallback, setShowDownloadFallback] = useState(false);
+  const [showAdvancedEq, setShowAdvancedEq] = useState(false);
+  const [showAudioDetails, setShowAudioDetails] = useState(false);
+  const [showAppearanceDetails, setShowAppearanceDetails] = useState(false);
+  const [settingsCategory, setSettingsCategory] = useState<
+    'all' | 'effects' | 'eq' | 'playback' | 'changelog'
+  >('all');
 
-  const fetchLatestApkInfo = useCallback(async (): Promise<ApkReleaseInfo | null> => {
+  const isEmbeddedIframe = useMemo(() => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  }, []);
+
+  const fireTvDetected = useMemo(() => {
+    try {
+      const nativeTv = Boolean(window.SkytunesAndroidBridge?.isFireTvDevice?.());
+      return detectFirestickDevice(undefined, nativeTv);
+    } catch {
+      return detectFirestickDevice();
+    }
+  }, []);
+
+  const effectiveVersionName = latestApkInfo?.versionName || installedApkInfo?.versionName || '1.6.7';
+  const effectiveVersionCode = latestApkInfo?.versionCode ?? installedApkInfo?.versionCode ?? 34;
+  const [clearingCache, setClearingCache] = useState(false);
+  const effectiveFileName =
+    latestApkInfo?.fileName || `Skytunes-v${effectiveVersionName}.apk`;
+  const directApkHref =
+    latestApkInfo?.downloadUrl || `/api/mobile/skytunes.apk?v=${effectiveVersionCode}`;
+  const absoluteApkHref =
+    latestApkInfo?.absoluteDownloadUrl ||
+    (typeof window !== 'undefined'
+      ? `${window.location.origin}${directApkHref}`
+      : directApkHref);
+  const installPageHref = `/api/mobile/install?v=${effectiveVersionCode}&t=${latestApkInfo?.updatedAt ? encodeURIComponent(latestApkInfo.updatedAt) : effectiveVersionCode}`;
+
+  const fetchLatestApkInfo = useCallback(async (manualCheck = false): Promise<ApkReleaseInfo | null> => {
+    if (manualCheck) {
+      setIsCheckingUpdate(true);
+    }
     try {
       const res = await fetch(`/api/mobile/apk-info?t=${Date.now()}`, {
         cache: 'no-store',
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (manualCheck) {
+          setApkNotice('Could not reach the release server right now. You can still share or back up your installed APK.');
+        }
+        return null;
+      }
       const data = (await res.json()) as ApkReleaseInfo;
       setLatestApkInfo(data);
+      if (manualCheck) {
+        if (installedApkInfo && data.versionCode && data.versionCode > installedApkInfo.versionCode) {
+          setApkNotice(`Update available: Skytunes v${data.versionName} (build ${data.versionCode}) is ready to install.`);
+        } else if (installedApkInfo && data.versionCode) {
+          setApkNotice(`You are up to date on Skytunes v${installedApkInfo.versionName} (build ${installedApkInfo.versionCode}).`);
+        } else if (data.versionName) {
+          setApkNotice(`Latest release verified: Skytunes v${data.versionName} (build ${data.versionCode}).`);
+        }
+      }
       return data;
     } catch {
+      if (manualCheck) {
+        setApkNotice('Update check failed — verify internet connection and try again.');
+      }
       return null;
+    } finally {
+      if (manualCheck) {
+        setIsCheckingUpdate(false);
+      }
     }
-  }, []);
+  }, [installedApkInfo]);
 
   useEffect(() => {
-    void fetchLatestApkInfo();
+    void fetchLatestApkInfo(false);
   }, [fetchLatestApkInfo]);
+
+  useEffect(() => {
+    window.__skytunesApkInstallStatus = (statusJson: string) => {
+      try {
+        const parsed = JSON.parse(statusJson) as { state?: string; message?: string };
+        if (parsed.state === 'downloading') {
+          setIsDownloadingApk(true);
+        } else {
+          setIsDownloadingApk(false);
+        }
+        if (parsed.message) {
+          setApkNotice(parsed.message);
+        }
+      } catch {
+        setIsDownloadingApk(false);
+      }
+    };
+    return () => {
+      if (window.__skytunesApkInstallStatus) {
+        delete window.__skytunesApkInstallStatus;
+      }
+    };
+  }, []);
 
   const isRunningAndroidApk = Boolean(
     installedApkInfo || window.SkytunesAndroidBridge?.openExternalUrl
@@ -114,75 +263,145 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return `${(latestApkInfo.sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
   }, [latestApkInfo?.sizeBytes]);
 
-  const handleDownloadLatestApk = async () => {
-    setIsDownloadingApk(true);
+  const handleNativeApkLinkClick = () => {
+    setShowDownloadFallback(true);
+    setApkNotice(
+      isEmbeddedIframe
+        ? `Opening Skytunes v${effectiveVersionName} installer and streaming download...`
+        : `Downloading Skytunes v${effectiveVersionName} (${apkSizeLabel || 'signed APK'})...`
+    );
+    void fetchLatestApkInfo(false);
+    if (isEmbeddedIframe) {
+      void handleBlobDownloadApk();
+    }
+  };
+
+  const handleAndroidBridgeApkDownload = async () => {
     setApkNotice(null);
-    try {
-      const fresh = (await fetchLatestApkInfo()) || latestApkInfo;
-      if (fresh && fresh.available === false) {
-        setApkNotice('Compiled APK is currently unavailable on the server.');
-        return;
+    const refreshed = await fetchLatestApkInfo(false);
+    const latestCode = refreshed?.versionCode ?? latestApkInfo?.versionCode ?? effectiveVersionCode;
+    const latestName = refreshed?.versionName ?? latestApkInfo?.versionName ?? effectiveVersionName;
+    const latestFile = refreshed?.fileName ?? `Skytunes-v${latestName}.apk`;
+    const directTarget =
+      refreshed?.absoluteDownloadUrl ||
+      latestApkInfo?.absoluteDownloadUrl ||
+      refreshed?.downloadUrl ||
+      latestApkInfo?.downloadUrl ||
+      absoluteApkHref;
+
+    if (window.SkytunesAndroidBridge?.downloadAndInstallApkUpdate) {
+      setIsDownloadingApk(true);
+      setApkNotice(`Downloading latest Skytunes v${latestName} (build ${latestCode}) and launching Android Package Installer...`);
+      window.SkytunesAndroidBridge.downloadAndInstallApkUpdate(directTarget, latestFile);
+      return;
+    }
+
+    if (window.SkytunesAndroidBridge?.openExternalUrl) {
+      const externalTarget =
+        refreshed?.browserUrl ||
+        latestApkInfo?.browserUrl ||
+        refreshed?.absoluteDownloadUrl ||
+        latestApkInfo?.absoluteDownloadUrl ||
+        absoluteApkHref;
+      window.SkytunesAndroidBridge.openExternalUrl(externalTarget);
+      setApkNotice(
+        `Opening latest Skytunes v${latestName} APK in your browser to install...`
+      );
+      return;
+    }
+    if (window.SkytunesAndroidBridge?.saveInstalledApkToDownloads) {
+      window.SkytunesAndroidBridge.saveInstalledApkToDownloads();
+      setApkNotice(
+        `Saving ${latestFile} directly to your Android Downloads folder...`
+      );
+      return;
+    }
+  };
+
+  const fetchApkBlobWithProgress = async (): Promise<Blob> => {
+    const res = await fetch(`${directApkHref}${directApkHref.includes('?') ? '&' : '?'}_t=${Date.now()}`, {
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Server returned HTTP ${res.status}`);
+    }
+    const contentLength = Number(res.headers.get('content-length') || 0);
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const blob = await res.blob();
+      setDownloadProgressPct(100);
+      return blob;
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        if (contentLength > 0) {
+          setDownloadProgressPct(Math.min(99, Math.round((received / contentLength) * 100)));
+        }
       }
+    }
+    setDownloadProgressPct(100);
+    return new Blob(chunks as BlobPart[], { type: 'application/vnd.android.package-archive' });
+  };
 
-      const currentCode = fresh?.versionCode ?? 17;
-      const bust = `v=${currentCode}&t=${Date.now()}`;
-      const fileName = fresh?.fileName || `Skytunes-v${fresh?.versionName || '1.5.0'}.apk`;
+  const handleBlobDownloadApk = async () => {
+    setIsDownloadingApk(true);
+    setDownloadProgressPct(0);
+    setApkNotice(`Streaming ${effectiveFileName} into browser memory...`);
+    try {
+      const blob = await fetchApkBlobWithProgress();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = effectiveFileName;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try {
+          document.body.removeChild(a);
+        } catch {
+          // ignore
+        }
+      }, 500);
+      setTimeout(() => {
+        URL.revokeObjectURL(objUrl);
+      }, 60_000);
+      setApkNotice(
+        `APK ready (${(blob.size / (1024 * 1024)).toFixed(2)} MB). If your browser preview blocks in-frame downloads, tap "Open Installer Tab" or "Copy APK Link" below.`
+      );
+    } catch (err: unknown) {
+      setApkNotice(
+        err instanceof Error
+          ? `Stream download failed (${err.message}). Try "Open Installer Tab" or "Copy APK Link".`
+          : 'Stream download failed. Try "Open Installer Tab" or "Copy APK Link".'
+      );
+    } finally {
+      setIsDownloadingApk(false);
+      setDownloadProgressPct(null);
+    }
+  };
 
-      if (isRunningAndroidApk && window.SkytunesAndroidBridge?.openExternalUrl) {
-        const dynamicOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-        const fallbackTarget = dynamicOrigin ? `${dynamicOrigin}/api/mobile/skytunes.apk?${bust}` : `/api/mobile/skytunes.apk?${bust}`;
-        const externalTarget =
-          fresh?.browserUrl ||
-          fresh?.absoluteDownloadUrl ||
-          fallbackTarget;
-        window.SkytunesAndroidBridge.openExternalUrl(externalTarget);
+  const handleShareApkFileOrCopy = async () => {
+    setShowDownloadFallback(true);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(absoluteApkHref);
         setApkNotice(
-          fresh?.versionName
-            ? `Opening latest Skytunes v${fresh.versionName} APK download in your browser to install/update...`
-            : 'Opening latest Skytunes APK download in your browser to install/update...'
+          `Copied direct APK link (${effectiveFileName}). Paste it into Chrome's address bar on Android to download & install.`
         );
         return;
       }
-
-      const downloadTarget = fresh?.downloadUrl
-        ? `${fresh.downloadUrl}${fresh.downloadUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`
-        : `/api/mobile/skytunes.apk?${bust}`;
-
-      const link = document.createElement('a');
-      link.href = downloadTarget;
-      link.download = fileName;
-      link.rel = 'noopener';
-      document.body.appendChild(link);
-      link.click();
-      setTimeout(() => {
-        try {
-          document.body.removeChild(link);
-        } catch {
-          // ignore cleanup error
-        }
-      }, 500);
-
-      // On Android Chrome/mobile web, ensure APK download triggers even if a.click() was swallowed
-      if (typeof navigator !== 'undefined' && /Android|Mobile/i.test(navigator.userAgent)) {
-        setTimeout(() => {
-          try {
-            window.location.assign(downloadTarget);
-          } catch {
-            // fallback
-          }
-        }, 300);
-      }
-
-      setApkNotice(
-        fresh?.versionName
-          ? `Downloading latest Skytunes v${fresh.versionName} (${apkSizeLabel || 'signed APK'})...`
-          : 'Downloading latest signed Skytunes.apk...'
-      );
     } catch {
-      setApkNotice('Could not start APK download. Try again.');
-    } finally {
-      setIsDownloadingApk(false);
+      // fallback to text display
     }
+    setApkNotice(`Direct APK link: ${absoluteApkHref}`);
   };
 
   const handleRequestUnrestrictedBattery = () => {
@@ -205,24 +424,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const [draggingBandIdx, setDraggingBandIdx] = useState<number | null>(null);
+  const [hoveredBandIdx, setHoveredBandIdx] = useState<number | null>(null);
+  const eqSvgRef = useRef<SVGSVGElement | null>(null);
+
   const allPresets = useMemo(
     () => [...DEFAULT_EQ_PRESETS, ...settings.customEqPresets],
     [settings.customEqPresets]
   );
 
-  // Build smooth SVG polyline coordinates for the 10-band EQ response curve
-  const eqCurvePoints = useMemo(() => {
-    const width = 560;
-    const height = 100;
-    return settings.eqGains
-      .map((gain, idx) => {
-        const x = (idx / (EQ_BANDS.length - 1)) * (width - 24) + 12;
-        const normalized = (12 - gain) / 24;
-        const y = normalized * (height - 20) + 10;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-  }, [settings.eqGains]);
+  const activePresetName = useMemo(
+    () => getEqPresetDisplayName(settings.activeEqPresetId, allPresets),
+    [allPresets, settings.activeEqPresetId]
+  );
+
+  const headroomStatus = useMemo(
+    () => computeEqHeadroomStatus(settings.eqEnabled, settings.eqGains, settings.eqPreampDb),
+    [settings.eqEnabled, settings.eqGains, settings.eqPreampDb]
+  );
+
+  const eqSvgPoints = useMemo(
+    () => computeEqCurvePoints(settings.eqGains, 560, 156, 28, 18),
+    [settings.eqGains]
+  );
+
+  const eqPolylineString = useMemo(
+    () => eqSvgPoints.map((p) => `${p.x},${p.y}`).join(' '),
+    [eqSvgPoints]
+  );
+
+  const eqAreaPoints = useMemo(() => {
+    if (eqSvgPoints.length === 0) return '';
+    const first = eqSvgPoints[0];
+    const last = eqSvgPoints[eqSvgPoints.length - 1];
+    const zeroY = 78;
+    return `${first.x},${zeroY} ${eqPolylineString} ${last.x},${zeroY}`;
+  }, [eqPolylineString, eqSvgPoints]);
 
   const handleSavePreset = (e: React.FormEvent) => {
     e.preventDefault();
@@ -257,20 +494,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
+  const handleResetFlatEq = () => {
+    onUpdateSettings({
+      eqGains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      eqPreampDb: 0,
+      stereoBalance: 0,
+      activeEqPresetId: 'flat',
+    });
+  };
+
+  const updateBandFromSvgClientY = useCallback(
+    (bandIdx: number, clientY: number) => {
+      if (!settings.eqEnabled || !eqSvgRef.current) return;
+      const rect = eqSvgRef.current.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const svgY = ((clientY - rect.top) / rect.height) * 156;
+      const nextDb = svgYToEqGain(svgY, 156, 18);
+      const nextGains = [...settings.eqGains];
+      nextGains[bandIdx] = nextDb;
+      onUpdateSettings({
+        eqGains: nextGains,
+        activeEqPresetId: 'custom-unsaved',
+      });
+    },
+    [onUpdateSettings, settings.eqEnabled, settings.eqGains]
+  );
+
   const handleShareApkForSideload = async () => {
     setApkNotice(null);
+    setShowDownloadFallback(true);
     if (window.SkytunesAndroidBridge?.shareInstalledApk) {
       window.SkytunesAndroidBridge.shareInstalledApk();
       setApkNotice('Opened Android Share sheet with your Skytunes APK installer.');
       return;
     }
-    const ver = latestApkInfo?.versionName || '1.5.0';
+    const ver = effectiveVersionName;
     const shareUrl =
       latestApkInfo?.browserUrl ||
       latestApkInfo?.absoluteDownloadUrl ||
-      (typeof window !== 'undefined'
-        ? `${window.location.origin}/api/mobile/skytunes.apk?v=${latestApkInfo?.versionCode ?? 17}`
-        : '/api/mobile/skytunes.apk');
+      absoluteApkHref;
     try {
       if (typeof navigator !== 'undefined' && navigator.share) {
         await navigator.share({
@@ -292,377 +554,854 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setApkNotice(`Share this link with friends to sideload Skytunes: ${shareUrl}`);
   };
 
-  return (
-    <div className="flex flex-col gap-6">
-      {/* 10-Band Audio Equalizer & Custom Presets */}
-      <section className="hull-panel rounded-2xl p-5">
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-          <div>
-            <h1 className="font-display text-xl font-bold text-slate-900 dark:text-slate-50">
-              Equalizer & Acoustic Calibration
-            </h1>
-            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-              Real-time 10-band Web Audio frequency shaping with custom saved presets.
-            </p>
-          </div>
+  const activePresetObj = useMemo(
+    () => allPresets.find((p) => p.id === settings.activeEqPresetId) ?? null,
+    [allPresets, settings.activeEqPresetId]
+  );
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.eqEnabled}
-            onClick={() => onUpdateSettings({ eqEnabled: !settings.eqEnabled })}
-            className={`flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-              settings.eqEnabled
-                ? 'neon-bg font-semibold'
-                : 'border border-slate-300 text-slate-600 dark:border-slate-700 dark:text-slate-300'
-            }`}
-          >
-            <Sliders className="h-4 w-4" />
-            <span>{settings.eqEnabled ? 'Equalizer Active' : 'Equalizer Bypassed'}</span>
-          </button>
+  const selectedNeonPreset = useMemo(
+    () =>
+      NEON_PRESETS.find(
+        (p) => p.hex.toLowerCase() === settings.neonColorHex.toLowerCase()
+      ) ?? null,
+    [settings.neonColorHex]
+  );
+
+  const crossfadeOptions = useMemo(() => {
+    const base = Array.from({ length: 13 }, (_, s) => s);
+    const cur = Math.max(0, Math.min(12, Math.round(settings.crossfadeSeconds)));
+    return base.includes(cur) ? base : [...base, cur].sort((a, b) => a - b);
+  }, [settings.crossfadeSeconds]);
+
+  const cacheLimitOptions = useMemo(() => {
+    const base = [50, 100, 150, 200, 250, 300, 350, 400, 450, 500];
+    const cur = Math.max(
+      MIN_STREAM_CACHE_MB,
+      Math.min(MAX_STREAM_CACHE_MB, Math.round(settings.streamCacheLimitMb))
+    );
+    return base.includes(cur) ? base : [...base, cur].sort((a, b) => a - b);
+  }, [settings.streamCacheLimitMb]);
+
+  const pulseSpeedOptions = useMemo(() => {
+    const base = Array.from({ length: 13 }, (_, idx) => Number((idx * 0.25).toFixed(2)));
+    const cur = Number(Math.max(0, Math.min(3, settings.pulseSpeed)).toFixed(2));
+    return base.some((v) => Math.abs(v - cur) < 0.01)
+      ? base
+      : [...base, cur].sort((a, b) => a - b);
+  }, [settings.pulseSpeed]);
+
+  const playbackRateOptions = useMemo(() => {
+    const base: number[] = [...PLAYBACK_RATES];
+    const cur = clampPlaybackRate(settings.playbackRate);
+    return base.some((v) => Math.abs(v - cur) < 0.01)
+      ? base
+      : [...base, cur].sort((a, b) => a - b);
+  }, [settings.playbackRate]);
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Organized Settings Section Filter Header */}
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+        <div>
+          <h1 className="font-display text-xl font-bold text-slate-900 dark:text-slate-50 sm:text-2xl">
+            Audio & Device Settings
+          </h1>
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+            Hardware audio effects, multi-band equalizer, gapless crossfade, theme picker, and APK updates
+          </p>
         </div>
 
-        {/* Preset Selector Buttons */}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          {allPresets.map((preset) => {
-            const active = settings.activeEqPresetId === preset.id;
-            return (
-              <div key={preset.id} className="flex items-center">
+        <SettingsSelect
+          id="settings-category-select"
+          data-testid="settings-category-select"
+          aria-label="Settings section"
+          containerClassName="w-full sm:w-64"
+          value={settingsCategory}
+          onChange={(e) =>
+            setSettingsCategory(
+              e.target.value as 'all' | 'effects' | 'eq' | 'playback' | 'changelog'
+            )
+          }
+        >
+          <option value="all">Section: All Settings</option>
+          <option value="effects">Section: Audio Effects & Spatializer</option>
+          <option value="eq">Section: Multi-Band Equalizer</option>
+          <option value="playback">Section: Gapless, Theme & APK</option>
+          <option value="changelog">Section: Honest Audio Engine Notes</option>
+        </SettingsSelect>
+      </div>
+
+      {/* 1. Hardware Audio Effects, Spatializer & Per-Output Memory */}
+      {(settingsCategory === 'all' || settingsCategory === 'effects') && (
+        <AudioEffectsCard
+          settings={settings}
+          onUpdateSettings={onUpdateSettings}
+          detectedOutput={detectedOutput}
+          spatializerStatus={spatializerStatus}
+          activeTrackSpecs={activeTrackSpecs}
+          onRescanAudioOutput={onRescanAudioOutput}
+        />
+      )}
+
+      {/* 2. Multi-Band Equalizer Console */}
+      {(settingsCategory === 'all' || settingsCategory === 'eq') && (
+      <section data-testid="studio-eq-section" className="hull-panel rounded-2xl p-5 sm:p-6">
+        <div className="min-w-0">
+          <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-50">
+            Multi-Band Equalizer
+          </h2>
+          <p
+            data-testid="eq-compact-summary"
+            className="mt-1 font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400"
+          >
+            {activePresetName} · {headroomStatus.summaryText}
+          </p>
+          <p
+            data-testid="eq-hardware-info"
+            className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400"
+          >
+            {nativeEqHardware && nativeEqHardware.bandCount > 0
+              ? `Android Hardware Equalizer: ${nativeEqHardware.bandCount} bands (${nativeEqHardware.centerFreqsHz
+                  .map((hz) => (hz >= 1000 ? `${(hz / 1000).toFixed(1).replace(/\.0$/, '')}k` : `${hz}`))
+                  .join(' / ')} Hz) · Range ${nativeEqHardware.minDb} to +${nativeEqHardware.maxDb} dB`
+              : 'Web Audio DSP: 10-band peaking EQ (32 Hz – 16 kHz) with soft peak guard limiter'}
+          </p>
+        </div>
+
+        {/* Always-Visible Equalizer Status & Preset Drop-Downs */}
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <SettingsSelect
+            id="eq-enabled-select"
+            data-testid="eq-enabled-select"
+            label={
+              <>
+                <Sliders className="h-3.5 w-3.5 neon-text" />
+                <span>Equalizer Status</span>
+              </>
+            }
+            valueBadge={settings.eqEnabled ? 'Active' : 'Bypassed'}
+            value={settings.eqEnabled ? 'on' : 'off'}
+            onChange={(e) =>
+              onUpdateSettings({ eqEnabled: e.target.value === 'on' })
+            }
+            hint="Toggle between your active 10-band EQ curve and flat bypass."
+          >
+            <option value="on">Equalizer Active — Apply tone curve</option>
+            <option value="off">Bypassed (Flat) — Direct unprocessed curve</option>
+          </SettingsSelect>
+
+          <SettingsSelect
+            id="eq-preset-select"
+            data-testid="eq-preset-select"
+            label="Equalizer Preset"
+            valueBadge={activePresetName}
+            value={activePresetObj ? activePresetObj.id : 'custom-unsaved'}
+            onChange={(e) => {
+              const chosen = allPresets.find((p) => p.id === e.target.value);
+              if (chosen) {
+                onApplyEqPreset(chosen);
+              }
+            }}
+            hint={
+              activePresetObj?.isCustom
+                ? 'Custom saved EQ curve. Tap the trash icon to remove this preset.'
+                : 'Choose a studio contour or open Advanced EQ to sculpt your own.'
+            }
+            trailingSlot={
+              activePresetObj?.isCustom ? (
                 <button
                   type="button"
-                  onClick={() => onApplyEqPreset(preset)}
-                  className={`min-h-[40px] rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap ${
-                    active
-                      ? 'neon-bg-soft neon-text border border-current/30'
-                      : 'border border-slate-200 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800/70'
-                  }`}
+                  data-testid="delete-custom-eq-preset-btn"
+                  onClick={() => onDeleteCustomEqPreset(activePresetObj.id)}
+                  aria-label={`Delete custom preset ${activePresetObj.name}`}
+                  title={`Delete ${activePresetObj.name}`}
+                  className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-slate-500 transition-colors hover:border-rose-400 hover:text-rose-500 dark:border-slate-700 dark:text-slate-400 dark:hover:text-rose-400"
                 >
-                  {preset.name}
+                  <Trash2 className="h-4 w-4" />
                 </button>
-                {preset.isCustom && (
-                  <button
-                    type="button"
-                    onClick={() => onDeleteCustomEqPreset(preset.id)}
-                    aria-label={`Delete custom preset ${preset.name}`}
-                    className="ml-1 flex min-h-[40px] min-w-[32px] items-center justify-center text-slate-400 hover:text-rose-500"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* SVG Frequency Curve */}
-        <div className="mt-5 rounded-xl border border-slate-200 bg-slate-950/5 p-3 dark:border-slate-800 dark:bg-black/40">
-          <svg
-            viewBox="0 0 560 100"
-            className="h-24 w-full"
-            aria-label="Equalizer frequency response curve"
+              ) : undefined
+            }
           >
-            <line
-              x1="12"
-              y1="50"
-              x2="548"
-              y2="50"
-              stroke="currentColor"
-              strokeDasharray="4 4"
-              className="text-slate-400/40"
-            />
-            <polyline
-              fill="none"
-              stroke={settings.neonColorHex}
-              strokeWidth="3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              points={eqCurvePoints}
-              opacity={settings.eqEnabled ? 1 : 0.35}
-            />
-          </svg>
+            {!activePresetObj && (
+              <option value="custom-unsaved" disabled>
+                Custom Curve (Unsaved)
+              </option>
+            )}
+            <optgroup label="Studio & Space Presets">
+              {DEFAULT_EQ_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.name}
+                </option>
+              ))}
+            </optgroup>
+            {settings.customEqPresets.length > 0 && (
+              <optgroup label="Custom Presets">
+                {settings.customEqPresets.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </SettingsSelect>
         </div>
 
-        {/* Quick Tone Sliders: Bass / Mids / Treble */}
-        <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 sm:grid-cols-3 dark:border-slate-800/80 dark:bg-slate-950/50">
-          {(
-            [
-              { id: 'bass', label: 'Bass', sub: '32–125 Hz', value: toneTriplet.bass },
-              { id: 'mids', label: 'Mids', sub: '250 Hz–2 kHz', value: toneTriplet.mids },
-              { id: 'treble', label: 'Treble', sub: '4–16 kHz', value: toneTriplet.treble },
-            ] as const
-          ).map((tone) => (
-            <div key={tone.id} className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <label
-                  htmlFor={`tone-${tone.id}`}
-                  className="text-xs font-semibold text-slate-800 dark:text-slate-100"
+        {/* Show / Hide Advanced EQ Toggle Bar */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-3.5 dark:border-slate-800/80">
+          <button
+            type="button"
+            data-testid="toggle-advanced-eq-btn"
+            aria-expanded={showAdvancedEq}
+            onClick={() => setShowAdvancedEq((v) => !v)}
+            className="flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white/70 px-4 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-100 dark:hover:bg-slate-800"
+          >
+            <Sliders className="h-4 w-4 neon-text" />
+            <span>
+              {showAdvancedEq ? 'Hide Advanced EQ Settings' : 'Show Advanced EQ Settings'}
+            </span>
+            {showAdvancedEq ? (
+              <ChevronUp className="h-4 w-4 text-slate-500" />
+            ) : (
+              <ChevronDown className="h-4 w-4 text-slate-500" />
+            )}
+          </button>
+
+          {showAdvancedEq && (
+            <div className="flex flex-wrap items-center gap-2">
+              {headroomStatus.isClippingRisk && (
+                <button
+                  type="button"
+                  data-testid="eq-auto-trim-btn"
+                  onClick={() =>
+                    onUpdateSettings({ eqPreampDb: headroomStatus.recommendedPreampDb })
+                  }
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-semibold text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
                 >
-                  {tone.label}{' '}
-                  <span className="font-normal text-slate-400">({tone.sub})</span>
-                </label>
-                <span className="font-mono text-xs font-bold neon-text tabular-nums">
-                  {tone.value > 0 ? `+${tone.value}` : tone.value} dB
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Auto-Trim Preamp ({headroomStatus.recommendedPreampDb} dB)
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleResetFlatEq}
+                data-testid="eq-reset-flat-btn"
+                className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reset Flat</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Collapsible Advanced EQ Suite */}
+        {showAdvancedEq && (
+          <div data-testid="advanced-eq-panel" className="mt-4">
+            {/* Interactive Draggable SVG Frequency Response Curve */}
+            <div className="rounded-xl border border-slate-200 bg-slate-950/5 p-3 dark:border-slate-800 dark:bg-black/45">
+              <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                <span className="font-mono text-slate-500 dark:text-slate-400">
+                  FREQUENCY RESPONSE CURVE (DRAG NODES VERTICAL)
+                </span>
+                <span className="font-mono font-semibold neon-text tabular-nums">
+                  {(() => {
+                    const focusIdx = draggingBandIdx ?? hoveredBandIdx;
+                    if (focusIdx !== null && eqSvgPoints[focusIdx]) {
+                      const pt = eqSvgPoints[focusIdx];
+                      return `${pt.freqLabel} Hz · ${pt.gainDb > 0 ? `+${pt.gainDb}` : pt.gainDb} dB`;
+                    }
+                    return `Preamp ${settings.eqPreampDb > 0 ? `+${settings.eqPreampDb}` : settings.eqPreampDb} dB · Soft Peak Limiter On`;
+                  })()}
                 </span>
               </div>
-              <input
-                id={`tone-${tone.id}`}
-                type="range"
-                min={-12}
-                max={12}
-                step={0.5}
-                value={tone.value}
-                disabled={!settings.eqEnabled}
-                onChange={(e) => handleToneSliderChange(tone.id, Number(e.target.value))}
-                className="skytunes-range w-full accent-cyan-400"
-              />
-            </div>
-          ))}
-        </div>
 
-        {/* 10 Band Sliders */}
-        <div className="mt-5 grid grid-cols-5 gap-3 sm:grid-cols-10">
-          {EQ_BANDS.map((band, idx) => {
-            const gain = settings.eqGains[idx] ?? 0;
-            return (
-              <div key={band.freq} className="flex flex-col items-center gap-2">
-                <span className="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                  {gain > 0 ? `+${gain}` : gain}
-                </span>
+              <svg
+                ref={eqSvgRef}
+                data-testid="eq-interactive-svg"
+                viewBox="0 0 560 156"
+                className={`h-36 w-full select-none touch-none ${
+                  settings.eqEnabled ? 'cursor-crosshair' : 'opacity-50'
+                }`}
+                aria-label="Interactive equalizer frequency response curve"
+                onPointerMove={(e) => {
+                  if (draggingBandIdx !== null) {
+                    updateBandFromSvgClientY(draggingBandIdx, e.clientY);
+                  }
+                }}
+                onPointerUp={() => setDraggingBandIdx(null)}
+                onPointerCancel={() => setDraggingBandIdx(null)}
+              >
+                <defs>
+                  <linearGradient id="skytunes-eq-fill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={settings.neonColorHex} stopOpacity="0.28" />
+                    <stop offset="100%" stopColor={settings.neonColorHex} stopOpacity="0.02" />
+                  </linearGradient>
+                </defs>
+
+                {[
+                  { y: 18, label: '+12' },
+                  { y: 48, label: '+6' },
+                  { y: 78, label: '0 dB', center: true },
+                  { y: 108, label: '-6' },
+                  { y: 138, label: '-12' },
+                ].map((grid) => (
+                  <g key={grid.label}>
+                    <line
+                      x1="28"
+                      y1={grid.y}
+                      x2="544"
+                      y2={grid.y}
+                      stroke="currentColor"
+                      strokeDasharray={grid.center ? '4 4' : '2 4'}
+                      className={grid.center ? 'text-slate-400/50' : 'text-slate-400/20'}
+                    />
+                    <text
+                      x="2"
+                      y={grid.y + 3}
+                      fontSize="9"
+                      fontFamily="monospace"
+                      fill="currentColor"
+                      className="text-slate-400/75"
+                    >
+                      {grid.label}
+                    </text>
+                  </g>
+                ))}
+
+                {eqAreaPoints && (
+                  <polygon
+                    points={eqAreaPoints}
+                    fill="url(#skytunes-eq-fill)"
+                    opacity={settings.eqEnabled ? 1 : 0.25}
+                  />
+                )}
+
+                <polyline
+                  fill="none"
+                  stroke={settings.neonColorHex}
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  points={eqPolylineString}
+                  opacity={settings.eqEnabled ? 1 : 0.35}
+                />
+
+                {eqSvgPoints.map((pt) => {
+                  const active = draggingBandIdx === pt.bandIndex || hoveredBandIdx === pt.bandIndex;
+                  return (
+                    <g
+                      key={pt.bandIndex}
+                      onPointerDown={(e) => {
+                        if (!settings.eqEnabled) return;
+                        e.stopPropagation();
+                        (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+                        setDraggingBandIdx(pt.bandIndex);
+                        updateBandFromSvgClientY(pt.bandIndex, e.clientY);
+                      }}
+                      onPointerEnter={() => setHoveredBandIdx(pt.bandIndex)}
+                      onPointerLeave={() =>
+                        setHoveredBandIdx((prev) => (prev === pt.bandIndex ? null : prev))
+                      }
+                      className={settings.eqEnabled ? 'cursor-ns-resize' : ''}
+                    >
+                      <circle cx={pt.x} cy={pt.y} r="18" fill="transparent" />
+                      <circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={active ? 7 : 5}
+                        fill="#080b12"
+                        stroke={settings.neonColorHex}
+                        strokeWidth={active ? 3 : 2.2}
+                      />
+                      <text
+                        x={pt.x}
+                        y="153"
+                        textAnchor="middle"
+                        fontSize="9"
+                        fontFamily="monospace"
+                        fill="currentColor"
+                        className={active ? 'text-cyan-400 font-bold' : 'text-slate-400'}
+                      >
+                        {pt.freqLabel}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* Preamp Gain & L/R Stereo Stage Balance */}
+            <div className="mt-4 grid grid-cols-1 gap-3 border-t border-slate-200/80 pt-3.5 sm:grid-cols-2 dark:border-slate-800/80">
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="eq-preamp-slider"
+                    className="text-xs font-semibold text-slate-800 dark:text-slate-100"
+                  >
+                    Master EQ Preamp Gain
+                  </label>
+                  <span
+                    data-testid="eq-preamp-value"
+                    className="font-mono text-xs font-bold neon-text tabular-nums"
+                  >
+                    {settings.eqPreampDb > 0 ? `+${settings.eqPreampDb}` : settings.eqPreampDb} dB
+                  </span>
+                </div>
                 <input
+                  id="eq-preamp-slider"
+                  data-testid="eq-preamp-slider"
                   type="range"
                   min={-12}
                   max={12}
                   step={0.5}
-                  value={gain}
+                  value={settings.eqPreampDb}
                   disabled={!settings.eqEnabled}
-                  onChange={(e) => handleEqSliderChange(idx, Number(e.target.value))}
-                  aria-label={`Equalizer band ${band.label} hertz`}
+                  onChange={(e) =>
+                    onUpdateSettings({ eqPreampDb: clampEqGain(Number(e.target.value)) })
+                  }
                   className="skytunes-range w-full accent-cyan-400"
                 />
-                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                  {band.label}
-                </span>
               </div>
-            );
-          })}
-        </div>
 
-        {/* Save Custom Preset */}
-        <form
-          onSubmit={handleSavePreset}
-          className="mt-5 flex flex-col gap-2.5 border-t border-slate-200/80 pt-4 sm:flex-row sm:items-center dark:border-slate-800/80"
-        >
-          <div className="flex-1">
-            <label htmlFor="custom-eq-name" className="sr-only">
-              Custom equalizer preset name
-            </label>
-            <input
-              id="custom-eq-name"
-              type="text"
-              value={presetName}
-              onChange={(e) => setPresetName(e.target.value)}
-              placeholder="Save current curve as custom preset..."
-              className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
-            />
-          </div>
-          <button
-            type="submit"
-            className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-4 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Save Custom Preset</span>
-          </button>
-        </form>
-        {presetError && (
-          <p role="alert" className="mt-2 text-xs text-rose-500">
-            {presetError}
-          </p>
-        )}
-      </section>
-
-      {/* Crossfade, Stream Quality & Zero-Cache Background Footprint */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <section className="hull-panel rounded-2xl p-5">
-          <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50">
-            Crossfade & Audio Streaming
-          </h2>
-
-          <div className="mt-4 flex flex-col gap-5">
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
-                <label
-                  htmlFor="crossfade-slider"
-                  className="text-sm font-medium text-slate-800 dark:text-slate-200"
-                >
-                  Track Crossfade Duration
-                </label>
-                <span className="font-mono text-sm font-semibold neon-text">
-                  {settings.crossfadeSeconds === 0
-                    ? 'Off'
-                    : `${settings.crossfadeSeconds}s`}
-                </span>
-              </div>
-              <input
-                id="crossfade-slider"
-                type="range"
-                min={0}
-                max={12}
-                step={1}
-                value={settings.crossfadeSeconds}
-                onChange={(e) =>
-                  onUpdateSettings({ crossfadeSeconds: Number(e.target.value) })
-                }
-                className="skytunes-range w-full"
-              />
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Smoothly blends the outgoing deck into the incoming track using an equal-power curve.
-              </p>
-            </div>
-
-            <div>
-              <span className="mb-2 block text-sm font-medium text-slate-800 dark:text-slate-200">
-                Streaming Audio Fidelity
-              </span>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { id: 'lossless', label: 'High 320k' },
-                    { id: 'high', label: 'Mid 256k' },
-                    { id: 'balanced', label: 'Save 128k' },
-                  ] as const
-                ).map((q) => (
-                  <button
-                    key={q.id}
-                    type="button"
-                    onClick={() =>
-                      onUpdateSettings({ streamQuality: q.id as StreamQuality })
-                    }
-                    className={`min-h-[44px] rounded-xl px-2 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
-                      settings.streamQuality === q.id
-                        ? 'neon-bg font-semibold'
-                        : 'border border-slate-300 text-slate-700 dark:border-slate-700 dark:text-slate-300'
-                    }`}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="stereo-balance-slider"
+                    className="text-xs font-semibold text-slate-800 dark:text-slate-100"
                   >
-                    {q.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Volume Normalization */}
-            <div className="flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
-              <div>
-                <p className="flex items-center gap-1.5 text-sm font-medium text-slate-800 dark:text-slate-200">
-                  <Volume2 className="h-4 w-4 neon-text" />
-                  <span>Volume Normalization</span>
-                </p>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Balances loud and quiet tracks automatically so every song plays at a consistent level.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.volumeNormalization}
-                onClick={() =>
-                  onUpdateSettings({
-                    volumeNormalization: !settings.volumeNormalization,
-                  })
-                }
-                className={`min-h-[40px] rounded-xl px-4 text-xs font-semibold whitespace-nowrap shrink-0 ${
-                  settings.volumeNormalization
-                    ? 'neon-bg font-semibold'
-                    : 'border border-slate-300 text-slate-600 dark:border-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {settings.volumeNormalization ? 'Enabled' : 'Disabled'}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
-              <div>
-                <p className="flex items-center gap-1.5 text-sm font-medium text-slate-800 dark:text-slate-200">
-                  <BatteryCharging className="h-4 w-4 neon-text" />
-                  <span>Lightweight Background Mode</span>
-                </p>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Suspends visual spectrum rendering while screen is off or app is backgrounded.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.lowPowerBackground}
-                onClick={() =>
-                  onUpdateSettings({
-                    lowPowerBackground: !settings.lowPowerBackground,
-                  })
-                }
-                className={`min-h-[40px] rounded-xl px-4 text-xs font-semibold whitespace-nowrap shrink-0 ${
-                  settings.lowPowerBackground
-                    ? 'neon-bg font-semibold'
-                    : 'border border-slate-300 text-slate-600 dark:border-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {settings.lowPowerBackground ? 'Enabled' : 'Disabled'}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-100/70 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="flex items-center gap-2.5">
-                <ShieldCheck className="h-4 w-4 neon-text shrink-0" />
-                <div>
-                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                    Stream-Only Storage Guard
-                  </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Audio is never auto-cached on your device. Downloads occur only on manual click.
-                  </p>
-                </div>
-              </div>
-              <span className="font-mono text-xs font-semibold neon-text whitespace-nowrap">
-                0 MB Cached
-              </span>
-            </div>
-
-            {/* Samsung & Android Never-Die Background Playback Guard */}
-            <div className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-slate-100/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-                <div className="flex items-start gap-2.5">
-                  <BatteryCharging className="mt-0.5 h-4 w-4 neon-text shrink-0" />
-                  <div>
-                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      Unrestricted Background Playback (Samsung & Android)
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      Prevents Samsung One UI and Android OS from killing background music or notification controls when switching apps.
-                    </p>
+                    Stereo L / R Balance
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span
+                      data-testid="stereo-balance-value"
+                      className="font-mono text-xs font-bold neon-text tabular-nums"
+                    >
+                      {Math.abs(settings.stereoBalance) < 0.03
+                        ? 'Center'
+                        : settings.stereoBalance < 0
+                          ? `L ${Math.round(Math.abs(settings.stereoBalance) * 100)}%`
+                          : `R ${Math.round(settings.stereoBalance * 100)}%`}
+                    </span>
+                    {Math.abs(settings.stereoBalance) >= 0.03 && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSettings({ stereoBalance: 0 })}
+                        className="text-[11px] font-semibold text-slate-500 underline hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+                      >
+                        Center
+                      </button>
+                    )}
                   </div>
                 </div>
+                <input
+                  id="stereo-balance-slider"
+                  data-testid="stereo-balance-slider"
+                  type="range"
+                  min={-1}
+                  max={1}
+                  step={0.05}
+                  value={settings.stereoBalance}
+                  onChange={(e) =>
+                    onUpdateSettings({ stereoBalance: clampStereoBalance(Number(e.target.value)) })
+                  }
+                  className="skytunes-range w-full accent-cyan-400"
+                />
+              </div>
+            </div>
 
-                <button
-                  type="button"
-                  onClick={handleRequestUnrestrictedBattery}
-                  className="neon-bg min-h-[38px] rounded-xl px-3.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                >
-                  {isBatteryIgnored ? 'Unrestricted (Active)' : 'Exempt from Sleep'}
-                </button>
+            {/* Quick Tone Sliders: Bass / Mids / Treble */}
+            <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-200/80 pt-3.5 sm:grid-cols-3 dark:border-slate-800/80">
+              {(
+                [
+                  { id: 'bass', label: 'Bass', sub: '32–125 Hz', value: toneTriplet.bass },
+                  { id: 'mids', label: 'Mids', sub: '250 Hz–2 kHz', value: toneTriplet.mids },
+                  { id: 'treble', label: 'Treble', sub: '4–16 kHz', value: toneTriplet.treble },
+                ] as const
+              ).map((tone) => (
+                <div key={tone.id} className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`tone-${tone.id}`}
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-100"
+                    >
+                      {tone.label}{' '}
+                      <span className="font-normal text-slate-400">({tone.sub})</span>
+                    </label>
+                    <span className="font-mono text-xs font-bold neon-text tabular-nums">
+                      {tone.value > 0 ? `+${tone.value}` : tone.value} dB
+                    </span>
+                  </div>
+                  <input
+                    id={`tone-${tone.id}`}
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={tone.value}
+                    disabled={!settings.eqEnabled}
+                    onChange={(e) => handleToneSliderChange(tone.id, Number(e.target.value))}
+                    className="skytunes-range w-full accent-cyan-400"
+                  />
+                </div>
+              ))}
+            </div>
+
+            {/* 10 Band Precision Fader Cards (Tap freq label to zero, +/- 0.5 dB steppers) */}
+            <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5 lg:grid-cols-10">
+              {EQ_BANDS.map((band, idx) => {
+                const gain = settings.eqGains[idx] ?? 0;
+                return (
+                  <div
+                    key={band.freq}
+                    className="flex flex-col items-center gap-1.5 rounded-xl border border-slate-200/80 bg-slate-50/60 p-2 dark:border-slate-800/80 dark:bg-slate-950/40"
+                  >
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        disabled={!settings.eqEnabled || gain === 0}
+                        onClick={() => handleEqSliderChange(idx, 0)}
+                        title={`Reset ${band.label} Hz to 0 dB`}
+                        className="font-mono text-[11px] font-semibold text-slate-600 hover:text-cyan-500 disabled:hover:text-slate-600 dark:text-slate-300"
+                      >
+                        {band.label}
+                      </button>
+                      <span className="font-mono text-[11px] font-bold neon-text tabular-nums">
+                        {gain > 0 ? `+${gain}` : gain}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-12}
+                      max={12}
+                      step={0.5}
+                      value={gain}
+                      disabled={!settings.eqEnabled}
+                      onChange={(e) => handleEqSliderChange(idx, Number(e.target.value))}
+                      aria-label={`Equalizer band ${band.label} hertz`}
+                      className="skytunes-range w-full accent-cyan-400"
+                    />
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        disabled={!settings.eqEnabled || gain <= -12}
+                        onClick={() => handleEqSliderChange(idx, gain - 0.5)}
+                        aria-label={`Decrease ${band.label} Hz`}
+                        className="flex min-h-[34px] flex-1 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-200/70 disabled:opacity-35 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <Minus className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!settings.eqEnabled || gain >= 12}
+                        onClick={() => handleEqSliderChange(idx, gain + 0.5)}
+                        aria-label={`Increase ${band.label} Hz`}
+                        className="flex min-h-[34px] flex-1 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-200/70 disabled:opacity-35 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Save Custom Preset */}
+            <form
+              onSubmit={handleSavePreset}
+              className="mt-4 flex flex-col gap-2.5 border-t border-slate-200/80 pt-4 sm:flex-row sm:items-center dark:border-slate-800/80"
+            >
+              <div className="flex-1">
+                <label htmlFor="custom-eq-name" className="sr-only">
+                  Custom equalizer preset name
+                </label>
+                <input
+                  id="custom-eq-name"
+                  type="text"
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder="Save current curve as custom preset..."
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
+                />
+              </div>
+              <button
+                type="submit"
+                className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-4 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Save Custom Preset</span>
+              </button>
+            </form>
+            {presetError && (
+              <p role="alert" className="mt-2 text-xs text-rose-500">
+                {presetError}
+              </p>
+            )}
+          </div>
+        )}
+      </section>
+      )}
+
+      {/* 3. Playback, Cache, Device Mode & Android APK */}
+      {(settingsCategory === 'all' || settingsCategory === 'playback') && (
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <section className="hull-panel rounded-2xl p-5 sm:p-6">
+          <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+            Crossfade & Audio Cache
+          </h2>
+
+          <div className="mt-4 flex flex-col gap-4">
+            <SettingsSelect
+              id="crossfade-select"
+              data-testid="crossfade-select"
+              label="Gapless & Track Crossfade"
+              valueBadge={
+                settings.crossfadeSeconds === 0
+                  ? 'Gapless (0s)'
+                  : `${settings.crossfadeSeconds}s`
+              }
+              value={settings.crossfadeSeconds}
+              onChange={(e) =>
+                onUpdateSettings({ crossfadeSeconds: Number(e.target.value) })
+              }
+              hint="0s uses native gapless queuing (setNextMediaPlayer / preloaded audio); 1–12s blends tracks with an equal-power curve."
+            >
+              {crossfadeOptions.map((sec) => (
+                <option key={sec} value={sec}>
+                  {sec === 0
+                    ? '0s — Gapless transition (recommended)'
+                    : `${sec} second${sec === 1 ? '' : 's'} — Equal-power crossfade`}
+                </option>
+              ))}
+            </SettingsSelect>
+
+            {/* Compact 500 MB LRU Stream Cache Row */}
+            <div className="flex flex-col gap-3 border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
+              <SettingsSelect
+                id="stream-cache-select"
+                data-testid="stream-cache-select"
+                label={
+                  <>
+                    <ShieldCheck className="h-4 w-4 neon-text shrink-0" />
+                    <span>Stream Cache (Up to {MAX_STREAM_CACHE_MB} MB)</span>
+                  </>
+                }
+                valueBadge={settings.streamCacheEnabled ? 'Enabled' : 'Off'}
+                value={settings.streamCacheEnabled ? 'on' : 'off'}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    streamCacheEnabled: e.target.value === 'on',
+                  })
+                }
+                trailingSlot={
+                  onClearStreamCache ? (
+                    <button
+                      type="button"
+                      disabled={clearingCache || streamCacheStats.totalBytes === 0}
+                      onClick={() => {
+                        setClearingCache(true);
+                        void onClearStreamCache().finally(() => setClearingCache(false));
+                      }}
+                      data-testid="clear-stream-cache-btn"
+                      className="min-h-[44px] shrink-0 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 disabled:opacity-45 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {clearingCache ? 'Clearing...' : 'Clear'}
+                    </button>
+                  ) : undefined
+                }
+                hint={
+                  <span data-testid="settings-cache-usage">
+                    {formatCacheSizeMb(streamCacheStats.totalBytes)} /{' '}
+                    {settings.streamCacheLimitMb} MB used ·{' '}
+                    {streamCacheStats.trackCount}{' '}
+                    {streamCacheStats.trackCount === 1 ? 'song' : 'songs'} cached
+                  </span>
+                }
+              >
+                <option value="on">Enabled — Cache streamed audio locally</option>
+                <option value="off">Off — Stream without local caching</option>
+              </SettingsSelect>
+
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div
+                  className="neon-bg skytunes-gpu-layer h-full w-full origin-left will-change-transform transition-transform duration-300"
+                  style={{
+                    transform: `scaleX(${Math.min(
+                      1,
+                      Math.max(
+                        0,
+                        streamCacheStats.totalBytes /
+                          (Math.max(MIN_STREAM_CACHE_MB, settings.streamCacheLimitMb) * 1024 * 1024)
+                      )
+                    )})`,
+                  }}
+                />
               </div>
 
-              {batteryNotice && (
-                <div className="mt-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-2 text-[11px] text-cyan-800 dark:text-cyan-200">
-                  {batteryNotice}
+              <SettingsSelect
+                id="stream-cache-limit-select"
+                data-testid="stream-cache-limit-select"
+                label="Cache Storage Limit"
+                valueBadge={`${settings.streamCacheLimitMb} MB`}
+                disabled={!settings.streamCacheEnabled}
+                value={settings.streamCacheLimitMb}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    streamCacheLimitMb: Number(e.target.value),
+                  })
+                }
+                hint="Maximum disk space reserved for instant offline/repeat playback."
+              >
+                {cacheLimitOptions.map((mb) => (
+                  <option key={mb} value={mb}>
+                    {mb} MB{mb === MAX_STREAM_CACHE_MB ? ' (Maximum)' : ''}
+                  </option>
+                ))}
+              </SettingsSelect>
+            </div>
+
+            {/* Collapsible Disclosure: Streaming Fidelity, Normalization & Battery Guard */}
+            <div className="border-t border-slate-200/80 pt-3 dark:border-slate-800/80">
+              <button
+                type="button"
+                data-testid="toggle-audio-details-btn"
+                aria-expanded={showAudioDetails}
+                onClick={() => setShowAudioDetails((v) => !v)}
+                className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-slate-100/70 dark:hover:bg-slate-800/40"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    Fidelity, Normalization & Battery Options
+                  </p>
+                  <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {settings.streamQuality === 'lossless'
+                      ? 'High 320k'
+                      : settings.streamQuality === 'high'
+                        ? 'Mid 256k'
+                        : 'Save 128k'}{' '}
+                    · Norm {settings.volumeNormalization ? 'On' : 'Off'} · Low-Power{' '}
+                    {settings.lowPowerBackground ? 'On' : 'Off'}
+                  </p>
+                </div>
+                {showAudioDetails ? (
+                  <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" />
+                )}
+              </button>
+
+              {showAudioDetails && (
+                <div className="mt-3 flex flex-col gap-4 border-t border-slate-200/60 pt-3 dark:border-slate-800/60">
+                  <SettingsSelect
+                    id="stream-quality-select"
+                    data-testid="stream-quality-select"
+                    label="Streaming Audio Fidelity"
+                    valueBadge={
+                      settings.streamQuality === 'lossless'
+                        ? '320k'
+                        : settings.streamQuality === 'high'
+                          ? '256k'
+                          : '128k'
+                    }
+                    value={settings.streamQuality}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        streamQuality: e.target.value as StreamQuality,
+                      })
+                    }
+                    hint="Higher bitrates preserve crisp studio transients and deep bass."
+                  >
+                    <option value="lossless">High 320 kbps — Maximum clarity</option>
+                    <option value="high">Balanced 256 kbps — Smooth everyday quality</option>
+                    <option value="balanced">Data Saver 128 kbps — Lower bandwidth</option>
+                  </SettingsSelect>
+
+                  <SettingsSelect
+                    id="volume-norm-select"
+                    data-testid="volume-norm-select"
+                    label={
+                      <>
+                        <Volume2 className="h-4 w-4 neon-text" />
+                        <span>Volume Normalization</span>
+                      </>
+                    }
+                    valueBadge={settings.volumeNormalization ? 'Enabled' : 'Disabled'}
+                    value={settings.volumeNormalization ? 'on' : 'off'}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        volumeNormalization: e.target.value === 'on',
+                      })
+                    }
+                    hint="Keeps quiet and loud songs balanced automatically."
+                  >
+                    <option value="on">Enabled — Keep loudness consistent</option>
+                    <option value="off">Disabled — Original track loudness</option>
+                  </SettingsSelect>
+
+                  <SettingsSelect
+                    id="low-power-select"
+                    data-testid="low-power-select"
+                    label={
+                      <>
+                        <BatteryCharging className="h-4 w-4 neon-text" />
+                        <span>Lightweight Background Mode</span>
+                      </>
+                    }
+                    valueBadge={settings.lowPowerBackground ? 'Enabled' : 'Disabled'}
+                    value={settings.lowPowerBackground ? 'on' : 'off'}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        lowPowerBackground: e.target.value === 'on',
+                      })
+                    }
+                    hint="Suspends spectrum animation while backgrounded or screen off."
+                  >
+                    <option value="on">Enabled — Conserve battery when hidden</option>
+                    <option value="off">Disabled — Keep full visual cadence</option>
+                  </SettingsSelect>
+
+                  <div className="flex flex-col gap-2 border-t border-slate-200/60 pt-3 dark:border-slate-800/60">
+                    <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                      <div className="flex items-start gap-2">
+                        <BatteryCharging className="mt-0.5 h-4 w-4 neon-text shrink-0" />
+                        <div>
+                          <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                            Unrestricted Background Playback (Android)
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            Prevents Samsung/Android battery savers from stopping playback.
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleRequestUnrestrictedBattery}
+                        className="neon-bg min-h-[38px] rounded-xl px-3.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        {isBatteryIgnored ? 'Unrestricted (Active)' : 'Exempt from Sleep'}
+                      </button>
+                    </div>
+
+                    {batteryNotice && (
+                      <p className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-2 text-[11px] text-cyan-800 dark:text-cyan-200">
+                        {batteryNotice}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
           </div>
         </section>
 
-        {/* Alien Spaceship Interface Theme, Neon Color & Pulse Speed */}
-        <section className="hull-panel rounded-2xl p-5">
+        {/* Device Mode, Console Appearance & Play-Unlocked Android APK Updater */}
+        <section className="hull-panel rounded-2xl p-5 sm:p-6">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50">
-              Ship Console Theme & Neon
+              Device, Display & Android App
             </h2>
             <button
               type="button"
@@ -674,178 +1413,392 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="mt-4 flex flex-col gap-5">
-            {/* System / Dark / Light Theme */}
-            <div>
-              <span className="mb-2 block text-sm font-medium text-slate-800 dark:text-slate-200">
-                Color Mode
-              </span>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { id: 'auto', label: 'Auto' },
-                    { id: 'dark', label: 'Dark' },
-                    { id: 'light', label: 'Light' },
-                  ] as const
-                ).map((mode) => {
-                  const Icon = mode.id === 'auto' ? Monitor : mode.id === 'dark' ? Moon : Sun;
-                  const active = settings.themeMode === mode.id;
-                  return (
-                    <button
-                      key={mode.id}
-                      type="button"
-                      onClick={() =>
-                        onUpdateSettings({ themeMode: mode.id as ThemeMode })
-                      }
-                      className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                        active
-                          ? 'neon-bg font-semibold'
-                          : 'border border-slate-300 text-slate-700 dark:border-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                      <span>{mode.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Neon Glow Color Presets + Custom Picker */}
-            <div>
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                  Console Neon Glow Color
-                </span>
-                <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                  {settings.neonColorHex.toUpperCase()}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                {NEON_PRESETS.map((preset) => {
-                  const selected =
-                    settings.neonColorHex.toLowerCase() === preset.hex.toLowerCase();
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ neonColorHex: preset.hex })}
-                      aria-label={`Select neon color ${preset.name}`}
-                      className={`flex min-h-[40px] items-center gap-2 rounded-xl border px-3 text-xs font-medium ${
-                        selected
-                          ? 'border-slate-900 bg-slate-900/5 dark:border-white dark:bg-white/10'
-                          : 'border-slate-200 dark:border-slate-800'
-                      }`}
-                    >
-                      <span
-                        className="h-3.5 w-3.5 rounded-full"
-                        style={{ backgroundColor: preset.hex }}
-                      />
-                      <span className="text-slate-800 dark:text-slate-200">
-                        {preset.name}
-                      </span>
-                    </button>
-                  );
-                })}
-
-                <label className="flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-medium text-slate-700 dark:border-slate-800 dark:text-slate-200">
-                  <input
-                    type="color"
-                    value={settings.neonColorHex}
-                    onChange={(e) => onUpdateSettings({ neonColorHex: e.target.value })}
-                    aria-label="Custom neon color picker"
-                    className="h-5 w-5 cursor-pointer border-0 bg-transparent p-0"
-                  />
-                  <span>Custom</span>
-                </label>
-              </div>
-            </div>
-
-            {/* Adjustable Pulse Speed */}
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
-                <label
-                  htmlFor="pulse-speed-slider"
-                  className="text-sm font-medium text-slate-800 dark:text-slate-200"
-                >
-                  Interface Animation Pulse Speed
-                </label>
-                <span className="font-mono text-sm font-semibold neon-text">
-                  {settings.pulseSpeed === 0 ? 'Static' : `${settings.pulseSpeed.toFixed(1)}x`}
-                </span>
-              </div>
-              <input
-                id="pulse-speed-slider"
-                type="range"
-                min={0}
-                max={3}
-                step={0.25}
-                value={settings.pulseSpeed}
-                onChange={(e) =>
-                  onUpdateSettings({ pulseSpeed: Number(e.target.value) })
-                }
-                className="skytunes-range w-full"
-              />
-            </div>
-
-            {/* Cross-Platform iOS & Android App & Standalone APK Download */}
-            <div className="border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
-              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-                <div>
-                  <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-slate-800 dark:text-slate-200">
-                    <Smartphone className="h-4 w-4 neon-text" />
-                    <span>Skytunes Mobile Apps (Android APK & iOS)</span>
-                    {(latestApkInfo?.versionName || installedApkInfo?.versionName) && (
-                      <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
-                        <span>
-                          {installedApkInfo ? `Installed v${installedApkInfo.versionName}` : ''}
-                          {installedApkInfo && latestApkInfo?.versionName ? ' · ' : ''}
-                          {latestApkInfo?.versionName ? `Latest v${latestApkInfo.versionName}` : ''}
-                          {apkSizeLabel ? ` · ${apkSizeLabel}` : ''}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void fetchLatestApkInfo()}
-                          title="Check for APK updates"
-                          aria-label="Check for APK updates"
-                          className="cursor-pointer text-slate-500 hover:text-cyan-500 transition-colors"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                        </button>
+          <div className="mt-4 flex flex-col gap-4">
+            {/* Firestick 4K Plus / TV Interface Drop-Down */}
+            <div
+              data-testid="firestick-mode-card"
+              className="border-b border-slate-200/80 pb-4 dark:border-slate-800/80"
+            >
+              <SettingsSelect
+                id="firestick-mode-select"
+                data-testid="firestick-mode-select"
+                label={
+                  <>
+                    <Tv className="h-4 w-4 shrink-0 neon-text" />
+                    <span>Firestick 4K Plus Mode</span>
+                    {fireTvDetected && (
+                      <span className="neon-text text-[11px] font-semibold">
+                        · TV Hardware Detected
                       </span>
                     )}
+                  </>
+                }
+                valueBadge={settings.firestickMode ? 'TV Mode' : 'Standard'}
+                value={settings.firestickMode ? 'firestick' : 'standard'}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    firestickMode: e.target.value === 'firestick',
+                  })
+                }
+                hint="10-foot D-pad TV layout with lightweight rendering for streaming sticks."
+              >
+                <option value="standard">Desktop & Mobile Layout</option>
+                <option value="firestick">Firestick 4K Plus (10-ft TV Layout)</option>
+              </SettingsSelect>
+            </div>
+
+            {/* Wireless Audio / Smart TV Cast Row */}
+            {onOpenCast && (
+              <div className="flex flex-col justify-between gap-3 border-b border-slate-200/80 pb-4 sm:flex-row sm:items-center dark:border-slate-800/80">
+                <div className="min-w-0">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <Cast className="h-4 w-4 shrink-0 neon-text" />
+                    <span>Cast to TV or Wireless Speaker</span>
                   </p>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Stream music to Chromecast, Smart TVs, or local wireless audio devices.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-cast-btn"
+                  onClick={onOpenCast}
+                  className="flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Cast className="h-3.5 w-3.5 shrink-0" />
+                  <span>Open Cast Menu</span>
+                </button>
+              </div>
+            )}
+
+            {/* Prominent Theme & Accent Color Picker */}
+            <div className="flex flex-col gap-3 border-b border-slate-200/80 pb-4 dark:border-slate-800/80">
+              <SettingsSelect
+                id="theme-mode-select"
+                data-testid="theme-mode-select"
+                label="Theme Mode (Dark / Light / Auto)"
+                valueBadge={
+                  settings.themeMode === 'auto'
+                    ? 'Auto'
+                    : settings.themeMode === 'dark'
+                      ? 'Dark'
+                      : 'Light'
+                }
+                value={settings.themeMode}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    themeMode: e.target.value as ThemeMode,
+                  })
+                }
+              >
+                <option value="auto">System Auto — Follow device theme</option>
+                <option value="dark">Dark Obsidian — Cockpit night mode</option>
+                <option value="light">Light Day — Crisp daylight contrast</option>
+              </SettingsSelect>
+
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    Accent Color Picker
+                  </span>
+                  <span className="font-mono text-xs font-semibold neon-text tabular-nums">
+                    {selectedNeonPreset ? selectedNeonPreset.name : 'Custom'} ·{' '}
+                    {settings.neonColorHex.toUpperCase()}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {NEON_PRESETS.map((preset) => {
+                    const active =
+                      preset.hex.toLowerCase() === settings.neonColorHex.toLowerCase();
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`accent-swatch-${preset.id}`}
+                        aria-label={`Select ${preset.name} accent color`}
+                        aria-pressed={active}
+                        onClick={() => onUpdateSettings({ neonColorHex: preset.hex })}
+                        className={`flex min-h-[38px] items-center gap-2 rounded-xl border px-3 text-xs font-semibold transition-all ${
+                          active
+                            ? 'neon-border-active bg-slate-900/5 text-slate-900 dark:bg-white/10 dark:text-white'
+                            : 'border-slate-300 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 rounded-full border border-black/20"
+                          style={{ backgroundColor: preset.hex }}
+                        />
+                        <span>{preset.name}</span>
+                      </button>
+                    );
+                  })}
+
+                  <label
+                    title="Pick any custom accent color"
+                    className="flex min-h-[38px] cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-900"
+                  >
+                    <input
+                      type="color"
+                      data-testid="custom-accent-color-input"
+                      value={settings.neonColorHex}
+                      onChange={(e) =>
+                        onUpdateSettings({ neonColorHex: e.target.value })
+                      }
+                      aria-label="Custom accent color picker"
+                      className="h-4 w-4 cursor-pointer border-0 bg-transparent p-0"
+                    />
+                    <span>Custom</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Collapsible Visualizer Style, Pulse & Speed Disclosure */}
+            <div>
+              <button
+                type="button"
+                data-testid="toggle-appearance-details-btn"
+                aria-expanded={showAppearanceDetails}
+                onClick={() => setShowAppearanceDetails((v) => !v)}
+                className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-slate-100/70 dark:hover:bg-slate-800/40"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    Visualizer Style & Playback Speed
+                  </p>
+                  <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {settings.visualizerStyle} · {settings.playbackRate}x speed
+                  </p>
+                </div>
+                {showAppearanceDetails ? (
+                  <ChevronUp className="h-4 w-4 shrink-0 text-slate-500" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" />
+                )}
+              </button>
+
+              {showAppearanceDetails && (
+                <div className="mt-3 flex flex-col gap-4 border-t border-slate-200/60 pt-3 dark:border-slate-800/60">
+                  {(onRequestVisualizerPermission || onOpenAppSettings) && isRunningAndroidApk && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/40">
+                      <span className="text-slate-700 dark:text-slate-300">
+                        Android Audio Session FFT Visualizer:{' '}
+                        <strong>
+                          {visualizerPermissionGranted
+                            ? 'Granted'
+                            : visualizerPermissionStatus === 'permanently_denied'
+                              ? 'Permanently Denied'
+                              : 'Permission Needed'}
+                        </strong>
+                      </span>
+                      {!visualizerPermissionGranted &&
+                        (visualizerPermissionStatus === 'permanently_denied' && onOpenAppSettings ? (
+                          <button
+                            type="button"
+                            onClick={onOpenAppSettings}
+                            className="neon-bg min-h-[40px] rounded-lg px-3 text-xs font-semibold"
+                          >
+                            Open App Settings
+                          </button>
+                        ) : onRequestVisualizerPermission ? (
+                          <button
+                            type="button"
+                            onClick={onRequestVisualizerPermission}
+                            className="neon-bg min-h-[40px] rounded-lg px-3 text-xs font-semibold"
+                          >
+                            Grant Permission
+                          </button>
+                        ) : null)}
+                    </div>
+                  )}
+
+                  {(onGoToImport || onOpenActivity) && (
+                    <div className="grid grid-cols-2 gap-2 md:hidden">
+                      {onGoToImport && (
+                        <button
+                          type="button"
+                          onClick={onGoToImport}
+                          className="flex min-h-[48px] items-center justify-center rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:text-slate-100"
+                        >
+                          Import &amp; Mount
+                        </button>
+                      )}
+                      {onOpenActivity && (
+                        <button
+                          type="button"
+                          onClick={onOpenActivity}
+                          className="flex min-h-[48px] items-center justify-center rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:text-slate-100"
+                        >
+                          Activity &amp; Stats
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <SettingsSelect
+                    id="pulse-speed-select"
+                    data-testid="pulse-speed-select"
+                    label="Accent Pulse Cadence"
+                    valueBadge={
+                      settings.pulseSpeed === 0
+                        ? 'Static'
+                        : `${settings.pulseSpeed.toFixed(2).replace(/\.?0+$/, '')}x`
+                    }
+                    value={Number(
+                      Math.max(0, Math.min(3, settings.pulseSpeed)).toFixed(2)
+                    )}
+                    onChange={(e) =>
+                      onUpdateSettings({ pulseSpeed: Number(e.target.value) })
+                    }
+                  >
+                    {pulseSpeedOptions.map((spd) => (
+                      <option key={spd} value={spd}>
+                        {spd === 0
+                          ? 'Static (Off)'
+                          : `${spd.toFixed(2).replace(/\.?0+$/, '')}x Pulse${spd === 1 ? ' (Default)' : ''}`}
+                      </option>
+                    ))}
+                  </SettingsSelect>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <SettingsSelect
+                      id="visualizer-style-select"
+                      data-testid="visualizer-style-select"
+                      label={
+                        <>
+                          <Activity className="h-3.5 w-3.5 neon-text" />
+                          <span>Live FFT Style</span>
+                        </>
+                      }
+                      value={settings.visualizerStyle}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          visualizerStyle: e.target.value as VisualizerStyle,
+                        })
+                      }
+                    >
+                      <option value="bars">Frequency Bars (FFT)</option>
+                      <option value="wave">Oscilloscope Wave</option>
+                      <option value="mirror">Symmetrical Mirror (FFT)</option>
+                    </SettingsSelect>
+
+                    <SettingsSelect
+                      id="playback-rate-select"
+                      data-testid="playback-rate-select"
+                      label={
+                        <>
+                          <Gauge className="h-3.5 w-3.5 neon-text" />
+                          <span>Playback Speed</span>
+                        </>
+                      }
+                      valueBadge={`${clampPlaybackRate(settings.playbackRate)}x`}
+                      value={clampPlaybackRate(settings.playbackRate)}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          playbackRate: clampPlaybackRate(Number(e.target.value)),
+                        })
+                      }
+                    >
+                      {playbackRateOptions.map((rate) => (
+                        <option key={rate} value={rate}>
+                          {rate === 1 ? '1x (Normal Speed)' : `${rate}x Speed`}
+                        </option>
+                      ))}
+                    </SettingsSelect>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Cross-Platform Android APK Auto-Updater & Play-Unlocked Installer */}
+            <div data-testid="mobile-apk-section" className="border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
+              <div className="flex flex-col gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-2.5 gap-y-1">
+                    <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                      <Smartphone className="h-4 w-4 neon-text shrink-0" />
+                      <span>Skytunes Android APK & Auto-Updater</span>
+                    </p>
+                    <span
+                      data-testid="apk-version-readout"
+                      className="font-mono text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400"
+                    >
+                      {installedApkInfo ? `Installed v${installedApkInfo.versionName} (${installedApkInfo.versionCode})` : ''}
+                      {installedApkInfo ? ' · ' : ''}
+                      {`Latest v${effectiveVersionName} (${effectiveVersionCode})`}
+                      {apkSizeLabel ? ` · ${apkSizeLabel}` : ''}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                     {isRunningAndroidApk
                       ? hasNewerApk
-                        ? `New update v${latestApkInfo?.versionName} ready — tap to upgrade, or share your installed APK so friends can sideload and use all features with zero account lock-in.`
-                        : 'Standalone multi-user Android APK — share directly with anyone to sideload, stream public Google Drive music folders, or convert URLs independently.'
+                        ? `Update v${latestApkInfo?.versionName} is ready — tap Install Update for one-click Android package installation, or share with friends to sideload.`
+                        : 'Play-unlocked standalone Android APK — save to Downloads or share directly to sideload onto any other Android device.'
                       : isInstalled
-                        ? 'Running as an installed standalone cross-platform app.'
-                        : 'Downloads the signed multi-user Android APK build — ready for anyone to sideload on latest Android devices.'}
+                        ? 'Running as an installed standalone cross-platform app. Download the signed APK below for Android devices.'
+                        : 'Play-unlocked signed Android release APK — seamless download & sideload installation across Android 6 through Android 15+.'}
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {isRunningAndroidApk ? (
+                    <button
+                      type="button"
+                      disabled={isDownloadingApk}
+                      onClick={() => void handleAndroidBridgeApkDownload()}
+                      data-testid="download-apk-btn"
+                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>
+                        {isDownloadingApk
+                          ? 'Installing Update...'
+                          : hasNewerApk && latestApkInfo?.versionName
+                            ? `Install Update v${latestApkInfo.versionName}`
+                            : `Download Skytunes v${effectiveVersionName}.apk`}
+                      </span>
+                    </button>
+                  ) : isEmbeddedIframe ? (
+                    <a
+                      href={installPageHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleNativeApkLinkClick}
+                      data-testid="download-apk-btn"
+                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 no-underline"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>Download Skytunes v{effectiveVersionName}.apk</span>
+                    </a>
+                  ) : (
+                    <a
+                      href={directApkHref}
+                      download={effectiveFileName}
+                      onClick={handleNativeApkLinkClick}
+                      data-testid="download-apk-btn"
+                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 no-underline"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>Download Skytunes v{effectiveVersionName}.apk</span>
+                    </a>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => void handleDownloadLatestApk()}
-                    disabled={isDownloadingApk}
-                    data-testid="download-apk-btn"
-                    className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-60 whitespace-nowrap shrink-0"
+                    onClick={() => void fetchLatestApkInfo(true)}
+                    disabled={isCheckingUpdate}
+                    data-testid="check-apk-updates-btn"
+                    className="flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-55 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                   >
-                    {isDownloadingApk ? (
-                      <RefreshCw className="h-4 w-4 animate-spin" />
+                    {isCheckingUpdate ? (
+                      <RefreshCw className="h-4 w-4 animate-spin neon-text" />
+                    ) : !isRunningAndroidApk || !hasNewerApk ? (
+                      <CheckCircle2 className="h-4 w-4 neon-text" />
                     ) : (
-                      <Download className="h-4 w-4" />
+                      <RefreshCw className="h-4 w-4 neon-text" />
                     )}
-                    <span>
-                      {hasNewerApk && latestApkInfo?.versionName
-                        ? `Update to v${latestApkInfo.versionName} APK`
-                        : latestApkInfo?.versionName
-                          ? `Download Skytunes v${latestApkInfo.versionName}.apk`
-                          : 'Download Skytunes v1.5.0.apk'}
-                    </span>
+                    <span>{isCheckingUpdate ? 'Checking...' : 'Check Updates'}</span>
                   </button>
 
                   <button
@@ -882,6 +1835,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
+              {!isRunningAndroidApk && (isEmbeddedIframe || showDownloadFallback) && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-100/70 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+                  <button
+                    type="button"
+                    onClick={() => void handleBlobDownloadApk()}
+                    disabled={isDownloadingApk}
+                    data-testid="blob-download-apk-btn"
+                    className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5 neon-text" />
+                    <span>
+                      {isDownloadingApk
+                        ? `Downloading ${downloadProgressPct ?? 0}%...`
+                        : 'Save via App Stream'}
+                    </span>
+                  </button>
+
+                  <a
+                    href={directApkHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="direct-tab-apk-link"
+                    className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap no-underline"
+                  >
+                    <span>Direct .apk Tab</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleShareApkFileOrCopy()}
+                    data-testid="copy-apk-link-btn"
+                    className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <span>Copy APK Link</span>
+                  </button>
+                </div>
+              )}
+
               {apkNotice && (
                 <p
                   role="status"
@@ -895,6 +1886,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
       </div>
+      )}
+
+      {/* Honest Audio Engine & Changelog Disclosure */}
+      {(settingsCategory === 'all' || settingsCategory === 'changelog') && (
+        <section
+          data-testid="honest-audio-changelog-section"
+          className="hull-panel rounded-2xl p-5 sm:p-6"
+        >
+          <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+            Audio Engine Transparency &amp; v1.6.7 Changelog
+          </h2>
+          <div className="mt-3 grid grid-cols-1 gap-3 text-xs leading-relaxed text-slate-600 md:grid-cols-3 dark:text-slate-300">
+            <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+              <p className="font-bold text-slate-800 dark:text-slate-100">
+                Visualizer Permission Root Cause &amp; Native DEX Fix
+              </p>
+              <p className="mt-1">
+                Root cause fixed: <code>MainActivity</code> previously invoked{' '}
+                <code>requestPermissions</code> directly with no pre-prompt explanation, did not
+                distinguish permanent denial or deep-link to App Settings, and never re-checked or
+                auto-started the <code>:audio</code> process <code>Visualizer</code> in{' '}
+                <code>onResume()</code>. Native <code>PlaybackService</code> also now clamps{' '}
+                <code>getCaptureSizeRange()</code> safely, releases on screen exit/stop, and all{' '}
+                <code>.java</code> updates are compiled into <code>classes.dex</code>.
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+              <p className="font-bold text-slate-800 dark:text-slate-100">
+                Zero-Scroll Mobile Deck &amp; Hardware Limits
+              </p>
+              <p className="mt-1">
+                Confirmed zero-scroll single-screen Now Playing deck at <code>360dp</code> width and
+                landscape, with slide-over bottom sheets (EQ, Effects, Visualizer, Queue, Lyrics),
+                48dp touch targets, safe areas, uniform <code>68px</code> rows, and 4-tab mobile
+                bottom navigation. If hardware <code>Visualizer</code> init fails on a device, a
+                labeled decorative fallback appears. Spatializer remains API 33+ hardware-gated.
+              </p>
+            </div>
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-3.5 dark:border-rose-500/20">
+              <p className="font-bold text-slate-800 dark:text-slate-100">
+                Why Dolby Atmos Is Excluded
+              </p>
+              <p className="mt-1">
+                Dolby Atmos is <strong>NOT</strong> included in Skytunes. True Dolby Atmos requires
+                proprietary Dolby licensing, OEM/chipset certification, and Atmos-encoded
+                (E-AC-3 JOC / AC-4) source audio. All prior Dolby branding and fake telemetry
+                remain removed.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
 
       {showIOSModal && (
         <div
@@ -918,7 +1961,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <strong>iPhone & iPad (Safari):</strong> Tap the Share button in Safari, then choose <strong>Add to Home Screen</strong>.
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Audio streams directly without auto-saving music to your phone. Need the project packaging templates?{' '}
+                Streams cleanly with up to 500 MB LRU cache and one-tap Library, Folder, and Playlist high-quality downloads. Need the project packaging templates?{' '}
                 <a
                   href="/api/mobile/android-kit.zip"
                   download="skytunes-android-apk-kit.zip"
@@ -930,15 +1973,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </p>
             </div>
             <div className="mt-5 flex flex-col gap-2 sm:flex-row">
-              <button
-                type="button"
-                onClick={() => void handleDownloadLatestApk()}
-                disabled={isDownloadingApk}
-                className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-              >
-                <Download className="h-4 w-4" />
-                <span>Download Latest APK</span>
-              </button>
+              {isRunningAndroidApk ? (
+                <button
+                  type="button"
+                  onClick={() => void handleAndroidBridgeApkDownload()}
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Save Latest APK</span>
+                </button>
+              ) : (
+                <a
+                  href={isEmbeddedIframe ? installPageHref : directApkHref}
+                  target={isEmbeddedIframe ? '_blank' : undefined}
+                  rel={isEmbeddedIframe ? 'noopener noreferrer' : undefined}
+                  download={isEmbeddedIframe ? undefined : effectiveFileName}
+                  onClick={handleNativeApkLinkClick}
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap no-underline"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Download Latest APK</span>
+                </a>
+              )}
               <button
                 type="button"
                 onClick={() => setShowIOSModal(false)}
@@ -953,3 +2009,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     </div>
   );
 };
+
+export const SettingsView = memo(SettingsViewComponent);
+

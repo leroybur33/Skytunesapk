@@ -6,6 +6,7 @@ import {
   Cast,
   Check,
   Copy,
+  GripVertical,
   Heart,
   ListMusic,
   Mic,
@@ -32,8 +33,13 @@ import type {
   SleepTimerState,
   Track,
 } from '../types/skytunes';
-import { formatDuration } from '../utils/audioMath';
-import { findActiveLyricIndex } from '../utils/lyricsParser';
+import { formatDuration, formatTotalRuntime } from '../utils/audioMath';
+import {
+  cleanLyricsArtistName,
+  findActiveLyricIndex,
+  parseManualLyricsQuery,
+  splitEmbeddedArtistTitle,
+} from '../utils/lyricsParser';
 
 interface QueueModalProps {
   open: boolean;
@@ -44,6 +50,7 @@ interface QueueModalProps {
   onReorderQueue: (fromIndex: number, toIndex: number) => void;
   onRemoveFromQueue: (index: number) => void;
   onClearUpcoming: () => void;
+  onShuffleUpcoming?: () => void;
   onSaveQueueAsPlaylist: (name: string) => void;
 }
 
@@ -56,14 +63,19 @@ export const QueueModal: React.FC<QueueModalProps> = ({
   onReorderQueue,
   onRemoveFromQueue,
   onClearUpcoming,
+  onShuffleUpcoming,
   onSaveQueueAsPlaylist,
 }) => {
   const [playlistName, setPlaylistName] = useState('');
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
+  const [draggedIdx, setDraggedIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   if (!open) return null;
 
   const upcomingCount = Math.max(0, queue.length - Math.max(0, queueIndex + 1));
+  const totalSec = queue.reduce((sum, t) => sum + (t.durationSec > 0 ? t.durationSec : 0), 0);
+  const totalRuntimeLabel = formatTotalRuntime(totalSec);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,7 +92,7 @@ export const QueueModal: React.FC<QueueModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Play Queue"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div className="hull-panel flex max-h-[88vh] w-full max-w-xl flex-col rounded-t-2xl sm:rounded-2xl shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200/80 px-5 py-4 dark:border-slate-800/80">
@@ -89,10 +101,23 @@ export const QueueModal: React.FC<QueueModalProps> = ({
               Up Next Queue
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {queue.length} {queue.length === 1 ? 'track' : 'tracks'} · {upcomingCount} up next
+              {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
+              {totalRuntimeLabel ? ` · ${totalRuntimeLabel}` : ''} · {upcomingCount} up next
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            {upcomingCount > 1 && onShuffleUpcoming && (
+              <button
+                type="button"
+                onClick={onShuffleUpcoming}
+                data-testid="shuffle-upcoming-btn"
+                title="Shuffle upcoming tracks in queue"
+                className="flex min-h-[38px] items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 text-xs font-semibold neon-text hover:opacity-90"
+              >
+                <Shuffle className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Shuffle Next</span>
+              </button>
+            )}
             {upcomingCount > 0 && (
               <button
                 type="button"
@@ -152,13 +177,57 @@ export const QueueModal: React.FC<QueueModalProps> = ({
             <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
               {queue.map((track, idx) => {
                 const isCurrent = idx === queueIndex;
+                const isDropTarget =
+                  dragOverIdx === idx && draggedIdx !== null && draggedIdx !== idx;
                 return (
                   <div
                     key={`${track.id}-${idx}`}
-                    className={`flex items-center justify-between gap-2 py-2.5 ${
+                    draggable
+                    data-testid={`queue-track-row-${idx}`}
+                    onDragStart={(e) => {
+                      setDraggedIdx(idx);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(idx));
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragOverIdx !== idx) {
+                        setDragOverIdx(idx);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const rawFrom = e.dataTransfer.getData('text/plain');
+                      const from =
+                        draggedIdx !== null
+                          ? draggedIdx
+                          : rawFrom !== ''
+                            ? Number(rawFrom)
+                            : -1;
+                      if (from >= 0 && from !== idx) {
+                        onReorderQueue(from, idx);
+                      }
+                      setDraggedIdx(null);
+                      setDragOverIdx(null);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedIdx(null);
+                      setDragOverIdx(null);
+                    }}
+                    className={`flex items-center justify-between gap-2 py-2.5 transition-colors ${
                       isCurrent ? 'neon-bg-soft -mx-2 rounded-xl px-2' : ''
+                    } ${draggedIdx === idx ? 'opacity-50' : ''} ${
+                      isDropTarget ? 'ring-2 ring-cyan-400/70 rounded-xl' : ''
                     }`}
                   >
+                    <span
+                      title="Drag to reorder queue"
+                      aria-hidden="true"
+                      className="flex h-8 w-5 shrink-0 cursor-grab items-center justify-center text-slate-400 active:cursor-grabbing dark:text-slate-500"
+                    >
+                      <GripVertical className="h-4 w-4" />
+                    </span>
                     <button
                       type="button"
                       onClick={() => onJumpToIndex(idx)}
@@ -170,6 +239,8 @@ export const QueueModal: React.FC<QueueModalProps> = ({
                       <img
                         src={track.artworkUrl || '/pwa-192x192.png'}
                         alt=""
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="h-10 w-10 shrink-0 rounded-lg object-cover"
                       />
@@ -232,6 +303,16 @@ interface LyricsModalProps {
   track: Track | null;
   currentTime: number;
   onSeek: (sec: number) => void;
+  cachedLyrics?: LyricsResult | null;
+  onSaveTrackLyricsMeta?: (
+    track: Track,
+    update: {
+      artist?: string;
+      title?: string;
+      lyricsQuery?: string;
+      resolvedLyrics?: LyricsResult;
+    }
+  ) => void;
 }
 
 export const LyricsModal: React.FC<LyricsModalProps> = ({
@@ -240,30 +321,45 @@ export const LyricsModal: React.FC<LyricsModalProps> = ({
   track,
   currentTime,
   onSeek,
+  cachedLyrics,
+  onSaveTrackLyricsMeta,
 }) => {
   const [loading, setLoading] = useState(false);
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [customQuery, setCustomQuery] = useState('');
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
-  const loadLyrics = async (trackName: string, artistName: string, albumName?: string, duration?: number) => {
-    if (!trackName.trim()) return;
+  const loadLyrics = async (
+    trackName: string,
+    artistName: string,
+    albumName?: string,
+    duration?: number,
+    rawQuery?: string
+  ): Promise<LyricsResult | null> => {
+    const effectiveTrack = trackName.trim() || (rawQuery || '').trim();
+    if (!effectiveTrack) return null;
     setLoading(true);
     setError(null);
     try {
       const qs = new URLSearchParams({
-        track_name: trackName,
+        track_name: effectiveTrack,
         artist_name: artistName || '',
         album_name: albumName || '',
         duration: duration && duration > 0 ? String(Math.round(duration)) : '0',
       });
+      if (rawQuery && rawQuery.trim()) {
+        qs.set('raw_query', rawQuery.trim());
+      }
       const res = await fetch(`/api/lyrics?${qs.toString()}`);
       if (!res.ok) throw new Error('Lyrics service unreachable');
       const data = (await res.json()) as LyricsResult;
       setLyrics(data);
+      return data;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to fetch lyrics');
+      return null;
     } finally {
       setLoading(false);
     }
@@ -271,9 +367,52 @@ export const LyricsModal: React.FC<LyricsModalProps> = ({
 
   useEffect(() => {
     if (!open || !track) return;
-    setCustomQuery(`${track.title} ${track.artist && track.artist !== 'Unknown Artist' ? track.artist : ''}`.trim());
-    void loadLyrics(track.title, track.artist, track.album, track.durationSec);
+    setSavedNote(null);
+    setError(null);
+    const cleaned = splitEmbeddedArtistTitle(track.title, track.artist, track.album || track.folderName);
+    const initialInput =
+      track.lyricsQuery?.trim() ||
+      `${cleaned.title}${cleaned.artist ? ` ${cleaned.artist}` : ''}`.trim();
+    setCustomQuery(initialInput);
+
+    if (cachedLyrics?.found) {
+      setLyrics(cachedLyrics);
+      setLoading(false);
+      return;
+    }
+
+    const initialParsed = track.lyricsQuery
+      ? parseManualLyricsQuery(
+          track.lyricsQuery,
+          track.title,
+          track.artist,
+          track.album || track.folderName
+        )
+      : null;
+    const queryTrack = initialParsed?.trackName || cleaned.title;
+    const queryArtist = initialParsed?.artistName || cleaned.artist;
+
+    void loadLyrics(
+      queryTrack,
+      queryArtist,
+      track.album,
+      track.durationSec,
+      track.lyricsQuery
+    ).then((data) => {
+      if (data?.found && onSaveTrackLyricsMeta) {
+        onSaveTrackLyricsMeta(track, { resolvedLyrics: data });
+      }
+    });
   }, [open, track?.id]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [open, onClose]);
 
   const activeLineIndex = useMemo(() => {
     if (!lyrics || lyrics.syncedLines.length === 0) return -1;
@@ -285,23 +424,74 @@ export const LyricsModal: React.FC<LyricsModalProps> = ({
     activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [open, activeLineIndex]);
 
+  const handleManualLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!track) return;
+    setSavedNote(null);
+
+    const parsed = parseManualLyricsQuery(
+      customQuery || track.title,
+      track.title,
+      track.artist,
+      track.album || track.folderName
+    );
+    const data = await loadLyrics(
+      parsed.trackName,
+      parsed.artistName,
+      track.album,
+      track.durationSec,
+      parsed.query
+    );
+
+    const matchedArtist = data?.found
+      ? cleanLyricsArtistName(data.artistName || '', track.album || track.folderName)
+      : '';
+    const artistToSave =
+      parsed.artistFromInput && matchedArtist && matchedArtist.toLowerCase() === parsed.artistFromInput.toLowerCase()
+        ? matchedArtist
+        : parsed.artistFromInput || matchedArtist;
+
+    if (onSaveTrackLyricsMeta && (data?.found || parsed.artistFromInput)) {
+      const normalizedCustomQuery = parsed.query;
+      onSaveTrackLyricsMeta(track, {
+        ...(artistToSave ? { artist: artistToSave } : {}),
+        lyricsQuery: normalizedCustomQuery,
+        ...(data?.found ? { resolvedLyrics: data } : {}),
+      });
+      if (artistToSave) {
+        setSavedNote(`Saved artist "${artistToSave}" — remembered for seamless lyrics next time.`);
+      } else if (data?.found) {
+        setSavedNote('Saved lyrics search match for next time.');
+      }
+    }
+  };
+
   if (!open) return null;
+
+  const displayMeta = track
+    ? splitEmbeddedArtistTitle(track.title, track.artist, track.album || track.folderName)
+    : null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Synced Lyrics"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div className="hull-panel flex max-h-[88vh] w-full max-w-xl flex-col rounded-t-2xl sm:rounded-2xl shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200/80 px-5 py-4 dark:border-slate-800/80">
           <div className="min-w-0 flex-1 pr-3">
             <h2 className="truncate font-display text-lg font-bold text-slate-900 dark:text-slate-50">
-              {track ? track.title : 'Lyrics'}
+              {displayMeta ? displayMeta.title : 'Lyrics'}
             </h2>
             <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-              {track ? `${track.artist} · Powered by LRCLIB` : 'Play a track to view synced lyrics'}
+              {displayMeta
+                ? `${displayMeta.artist || 'Unknown Artist'} · Powered by LRCLIB`
+                : 'Play a track to view synced lyrics'}
             </p>
           </div>
           <button
@@ -314,35 +504,36 @@ export const LyricsModal: React.FC<LyricsModalProps> = ({
           </button>
         </div>
 
-        {/* Manual Lyric Search Refinement */}
+        {/* Manual Lyric Search Refinement (typing artist after song name saves automatically) */}
         {track && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void loadLyrics(customQuery || track.title, '', '', 0);
-            }}
-            className="flex items-center gap-2 border-b border-slate-200/80 px-5 py-2.5 dark:border-slate-800/80"
-          >
-            <label htmlFor="lyrics-manual-query" className="sr-only">
-              Search lyrics query
-            </label>
-            <input
-              id="lyrics-manual-query"
-              type="text"
-              value={customQuery}
-              onChange={(e) => setCustomQuery(e.target.value)}
-              placeholder="Refine song / artist search..."
-              className="h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
-            />
-            <button
-              type="submit"
-              disabled={loading}
-              className="flex h-9 items-center gap-1 rounded-xl border border-slate-300 px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>Lookup</span>
-            </button>
-          </form>
+          <div className="border-b border-slate-200/80 px-5 py-2.5 dark:border-slate-800/80">
+            <form onSubmit={(e) => void handleManualLookup(e)} className="flex items-center gap-2">
+              <label htmlFor="lyrics-manual-query" className="sr-only">
+                Search lyrics query
+              </label>
+              <input
+                id="lyrics-manual-query"
+                type="text"
+                value={customQuery}
+                onChange={(e) => setCustomQuery(e.target.value)}
+                placeholder="Type artist after song name (auto-saves for next time)..."
+                className="h-9 min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={loading}
+                className="flex h-9 items-center gap-1 rounded-xl border border-slate-300 px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>Lookup</span>
+              </button>
+            </form>
+            {savedNote && (
+              <p className="mt-1.5 font-mono text-[11px] neon-text" role="status">
+                {savedNote}
+              </p>
+            )}
+          </div>
         )}
 
         <div className="flex-1 overflow-y-auto px-5 py-5">
@@ -371,7 +562,7 @@ export const LyricsModal: React.FC<LyricsModalProps> = ({
                     ref={isActive ? activeLineRef : undefined}
                     type="button"
                     onClick={() => onSeek(line.timeSec)}
-                    className={`w-full rounded-xl px-3 py-2 text-left transition-all ${
+                    className={`skytunes-gpu-layer w-full rounded-xl px-3 py-2 text-left transition-colors ${
                       isActive
                         ? 'neon-bg-soft neon-text text-base font-bold scale-[1.01]'
                         : idx < activeLineIndex
@@ -397,7 +588,7 @@ export const LyricsModal: React.FC<LyricsModalProps> = ({
                 No matching lyrics found on LRCLIB for this title yet.
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Edit the search query above to match the official song & artist name.
+                Type the artist name after the song title above and tap Lookup — it will remember it for next time.
               </p>
             </div>
           )}
@@ -444,7 +635,7 @@ export const SleepTimerModal: React.FC<SleepTimerModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Sleep Timer"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div className="hull-panel w-full max-w-md rounded-t-2xl p-5 sm:rounded-2xl shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200/80 pb-3.5 dark:border-slate-800/80">
@@ -603,6 +794,17 @@ export const CastModal: React.FC<CastModalProps> = ({
     })();
   }, [open, currentTrack, resolveTrackStreamUrl]);
 
+  const lanStreamLink = useMemo(() => {
+    if (!directStreamUrl) return lanBaseUrl || '';
+    if (lanBaseUrl && directStreamUrl.includes('localhost')) {
+      return directStreamUrl.replace(/http:\/\/localhost:\d+/, lanBaseUrl);
+    }
+    if (lanBaseUrl && directStreamUrl.includes('127.0.0.1')) {
+      return directStreamUrl.replace(/http:\/\/127\.0\.0\.1:\d+/, lanBaseUrl);
+    }
+    return directStreamUrl;
+  }, [directStreamUrl, lanBaseUrl]);
+
   if (!open) return null;
 
   const isAndroidNative = Boolean(window.SkytunesAndroidBridge?.openCastPicker);
@@ -636,17 +838,6 @@ export const CastModal: React.FC<CastModalProps> = ({
     );
   };
 
-  const lanStreamLink = useMemo(() => {
-    if (!directStreamUrl) return lanBaseUrl || '';
-    if (lanBaseUrl && directStreamUrl.includes('localhost')) {
-      return directStreamUrl.replace(/http:\/\/localhost:\d+/, lanBaseUrl);
-    }
-    if (lanBaseUrl && directStreamUrl.includes('127.0.0.1')) {
-      return directStreamUrl.replace(/http:\/\/127\.0\.0\.1:\d+/, lanBaseUrl);
-    }
-    return directStreamUrl;
-  }, [directStreamUrl, lanBaseUrl]);
-
   const handleCopyUrl = async () => {
     if (!lanStreamLink) return;
     try {
@@ -663,7 +854,7 @@ export const CastModal: React.FC<CastModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Cast to TV or Speaker"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div className="hull-panel w-full max-w-md rounded-t-2xl p-5 sm:rounded-2xl shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200/80 pb-3.5 dark:border-slate-800/80">
@@ -848,7 +1039,7 @@ export const CarModeOverlay: React.FC<CarModeOverlayProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Android Auto Car Mode"
-      className="fixed inset-0 z-50 flex flex-col justify-between bg-[#05070C] p-5 text-slate-50 sm:p-8"
+      className="fixed inset-0 z-[60] flex flex-col justify-between bg-[#05070C] p-5 text-slate-50 sm:p-8"
     >
       {/* Top Bar */}
       <div className="flex items-center justify-between gap-4">
@@ -910,7 +1101,10 @@ export const CarModeOverlay: React.FC<CarModeOverlayProps> = ({
 
         <div className="w-full">
           <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div className="neon-bg h-full transition-all" style={{ width: `${progress}%` }} />
+            <div
+              className="neon-bg skytunes-gpu-layer h-full w-full origin-left will-change-transform transition-transform duration-150"
+              style={{ transform: `scaleX(${Math.min(1, Math.max(0, progress / 100))})` }}
+            />
           </div>
           <div className="mt-2 flex justify-between font-mono text-sm text-slate-400 tabular-nums">
             <span>{formatDuration(currentTime)}</span>

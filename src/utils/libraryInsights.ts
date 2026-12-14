@@ -1,8 +1,16 @@
-import type { LibrarySortMode, ListeningStats, Track } from '../types/skytunes';
+import type {
+  LibrarySortMode,
+  LibraryStorageScope,
+  ListeningStats,
+  Track,
+} from '../types/skytunes';
+
+export type TrackStorageBucket = 'device' | 'cloud';
 
 export interface DuplicateGroup {
   key: string;
   label: string;
+  storageBucket: TrackStorageBucket;
   tracks: Track[];
 }
 
@@ -11,6 +19,18 @@ export interface SmartPlaylistSummary {
   name: string;
   description: string;
   tracks: Track[];
+}
+
+export function getTrackStorageScope(track: Pick<Track, 'sourceType'>): TrackStorageBucket {
+  return track.sourceType === 'local-folder' ? 'device' : 'cloud';
+}
+
+export function filterTracksByScope(
+  tracks: Track[],
+  scope: LibraryStorageScope
+): Track[] {
+  if (scope === 'all') return tracks;
+  return tracks.filter((t) => getTrackStorageScope(t) === scope);
 }
 
 export function normalizeTrackSignature(title: string, artist: string): string {
@@ -34,23 +54,33 @@ export function normalizeTrackSignature(title: string, artist: string): string {
   return `${cleanTitle}::${genericArtist ? '' : cleanArtist}`;
 }
 
+/**
+ * Finds duplicate songs while strictly keeping On-Device tracks and Cloud Storage tracks separate
+ * so identical songs stored locally and in Google Drive never appear as duplicates of each other.
+ */
 export function findDuplicateTracks(tracks: Track[]): DuplicateGroup[] {
-  const groups = new Map<string, Track[]>();
+  const groups = new Map<string, { bucket: TrackStorageBucket; tracks: Track[] }>();
   for (const track of tracks) {
     const sig = normalizeTrackSignature(track.title, track.artist);
     if (!sig || sig === '::') continue;
-    const list = groups.get(sig);
-    if (list) list.push(track);
-    else groups.set(sig, [track]);
+    const bucket = getTrackStorageScope(track);
+    const scopedKey = `${bucket}::${sig}`;
+    const existing = groups.get(scopedKey);
+    if (existing) {
+      existing.tracks.push(track);
+    } else {
+      groups.set(scopedKey, { bucket, tracks: [track] });
+    }
   }
 
   const duplicates: DuplicateGroup[] = [];
-  for (const [key, list] of groups.entries()) {
-    if (list.length > 1) {
+  for (const [key, entry] of groups.entries()) {
+    if (entry.tracks.length > 1) {
       duplicates.push({
         key,
-        label: `${list[0].title}${list[0].artist ? ` — ${list[0].artist}` : ''}`,
-        tracks: list,
+        label: `${entry.tracks[0].title}${entry.tracks[0].artist ? ` — ${entry.tracks[0].artist}` : ''}`,
+        storageBucket: entry.bucket,
+        tracks: entry.tracks,
       });
     }
   }
@@ -61,7 +91,7 @@ export function collectDuplicateIdsToRemove(tracks: Track[]): string[] {
   const groups = findDuplicateTracks(tracks);
   const toRemove: string[] = [];
   for (const group of groups) {
-    // Keep the first copy (or one with known duration), mark subsequent duplicates
+    // Keep the first copy (or one with known duration), mark subsequent duplicates within the same storage bucket
     const sorted = [...group.tracks].sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
     for (let i = 1; i < sorted.length; i++) {
       toRemove.push(sorted[i].id);
@@ -73,10 +103,12 @@ export function collectDuplicateIdsToRemove(tracks: Track[]): string[] {
 export function searchLibraryTracks(
   tracks: Track[],
   query: string,
-  folderId: string
+  folderId: string,
+  scope: LibraryStorageScope = 'all'
 ): Track[] {
   const q = query.trim().toLowerCase();
   return tracks.filter((t) => {
+    if (scope !== 'all' && getTrackStorageScope(t) !== scope) return false;
     if (folderId !== 'all' && t.folderId !== folderId) return false;
     if (!q) return true;
     return (

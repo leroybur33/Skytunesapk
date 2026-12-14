@@ -1,4 +1,4 @@
-export type AppTab = 'library' | 'playlists' | 'extractor' | 'activity' | 'settings';
+export type AppTab = 'library' | 'search' | 'playlists' | 'extractor' | 'activity' | 'settings';
 
 export type ThemeMode = 'auto' | 'dark' | 'light';
 
@@ -16,6 +16,63 @@ export type LibrarySortMode =
   | 'most-played'
   | 'duration-desc';
 
+export type LibraryStorageScope = 'all' | 'device' | 'cloud';
+
+export type VisualizerStyle = 'bars' | 'wave' | 'mirror';
+
+export type AudioOutputRoute = 'speaker' | 'bluetooth' | 'headphones';
+
+export type DetectedAudioOutputType = AudioOutputRoute;
+
+export type AudioOutputTarget = 'auto' | AudioOutputRoute;
+
+export interface AudioOutputStatus {
+  type: DetectedAudioOutputType;
+  label: string;
+  isWiredHeadset: boolean;
+  isBluetoothA2dp: boolean;
+}
+
+export interface AudioOutputProfile {
+  eqEnabled: boolean;
+  activeEqPresetId: string;
+  eqGains: number[];
+  eqPreampDb: number;
+  bassBoostStrength: number; // 0 to 1000
+  virtualizerStrength: number; // 0 to 1000
+  volumeNormalization: boolean;
+  spatializerEnabled: boolean;
+  headTrackingEnabled: boolean;
+}
+
+export interface SpatializerStatus {
+  apiAvailable: boolean;
+  available: boolean;
+  enabled: boolean;
+  headTrackerAvailable: boolean;
+  headTrackingEnabled: boolean;
+  immersiveLevel: 'none' | 'other';
+  reason: string;
+}
+
+export interface NativeEqHardwareInfo {
+  bandCount: number;
+  minDb: number;
+  maxDb: number;
+  centerFreqsHz: number[];
+  bandLevelsDb?: number[];
+}
+
+export interface TrackAudioSpecs {
+  codec?: string;
+  container?: string;
+  bitrateKbps?: number;
+  sampleRateHz?: number;
+  channels?: number;
+  replayGainDb?: number;
+  replayGainPeak?: number;
+}
+
 export type YtDlpFormat = 'mp3' | 'm4a' | 'flac' | 'opus' | 'wav';
 
 export type YtDlpBitrate = '320' | '256' | '192' | '128';
@@ -24,6 +81,7 @@ export interface DriveFolderSource {
   id: string;
   name: string;
   url: string;
+  localTreeUri?: string;
   isBuiltin?: boolean;
   isSessionOnly?: boolean;
   addedAt: string;
@@ -46,9 +104,11 @@ export interface Track {
   streamUrl: string;
   downloadUrl: string;
   artworkUrl: string;
-  sourceType: 'drive-public' | 'station-relay' | 'drive-picker';
+  sourceType: 'drive-public' | 'station-relay' | 'drive-picker' | 'local-folder';
   driveFileId?: string;
   addedAt?: string;
+  lyricsQuery?: string;
+  audioSpecs?: TrackAudioSpecs;
 }
 
 export interface Playlist {
@@ -77,14 +137,40 @@ export interface SkytunesSettings {
   themeMode: ThemeMode;
   neonColorHex: string;
   pulseSpeed: number; // 0 to 3.0 (0 = static)
-  crossfadeSeconds: number; // 0 to 12
+  crossfadeSeconds: number; // 0 to 12 (0 = gapless)
   streamQuality: StreamQuality;
   lowPowerBackground: boolean;
   volumeNormalization: boolean;
+  streamCacheEnabled: boolean;
+  streamCacheLimitMb: number; // 50 to 500 MB max
   eqEnabled: boolean;
   activeEqPresetId: string;
   eqGains: number[];
+  eqPreampDb: number; // -12 to +12 dB
+  stereoBalance: number; // -1 (Left) to +1 (Right)
+  playbackRate: number; // 0.5 to 2.0
+  visualizerStyle: VisualizerStyle;
   customEqPresets: EqPreset[];
+  firestickMode: boolean;
+  bassBoostStrength: number; // 0 to 1000
+  virtualizerStrength: number; // 0 to 1000
+  spatializerEnabled: boolean;
+  headTrackingEnabled: boolean;
+  perOutputMemoryEnabled: boolean;
+  audioOutputTarget: AudioOutputTarget;
+  perOutputProfiles: Partial<Record<AudioOutputRoute, AudioOutputProfile>>;
+}
+
+export interface StreamCacheStats {
+  totalBytes: number;
+  trackCount: number;
+  cachedTrackIds: string[];
+}
+
+export interface BatchDownloadRequest {
+  scope: 'library' | 'folder' | 'playlist';
+  label: string;
+  tracks: Track[];
 }
 
 export interface SleepTimerState {

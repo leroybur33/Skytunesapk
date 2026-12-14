@@ -16,16 +16,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: "20"
-          cache: "npm"
+          node-version: "22"
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: "temurin"
           java-version: "17"
@@ -38,7 +37,7 @@ jobs:
           sudo ln -sf /usr/share/java/com.android.android-23.jar /usr/lib/android-sdk/platforms/android-23/android.jar
 
       - name: Install Node dependencies
-        run: npm ci || npm install
+        run: npm install --no-audit --no-fund
 
       - name: TypeScript lint & unit tests
         run: |
@@ -53,13 +52,13 @@ jobs:
         run: |
           VERSION_NAME=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android-app/AndroidManifest.xml | head -n 1)
           VERSION_CODE=$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' android-app/AndroidManifest.xml | head -n 1)
-          echo "version_name=${VERSION_NAME:-1.5.0}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE:-17}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME:-1.5.5}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE:-22}" >> "$GITHUB_OUTPUT"
           aapt dump badging android-dist/skytunes.apk | head -n 25
-          cp android-dist/skytunes.apk "android-dist/Skytunes-v${VERSION_NAME:-1.5.0}.apk"
+          cp android-dist/skytunes.apk "android-dist/Skytunes-v${VERSION_NAME:-1.5.5}.apk"
 
       - name: Upload APK workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Skytunes-Android-APK-v${{ steps.apk_meta.outputs.version_name }}
           path: |

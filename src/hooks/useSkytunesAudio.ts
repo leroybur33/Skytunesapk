@@ -1,7 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getDriveAccessToken } from '../services/driveAuth';
-import type { RepeatMode, ShuffleMode, SleepTimerState, Track } from '../types/skytunes';
-import { calculateCrossfadeGains, EQ_BANDS } from '../utils/audioMath';
+import type {
+  AudioOutputStatus,
+  AudioOutputTarget,
+  NativeEqHardwareInfo,
+  RepeatMode,
+  ShuffleMode,
+  SleepTimerState,
+  SpatializerStatus,
+  Track,
+  TrackAudioSpecs,
+} from '../types/skytunes';
+import {
+  calculateCrossfadeGains,
+  calculateNormalizationGainDb,
+  clampAudioFxStrength,
+  clampCrossfadeSeconds,
+  clampPlaybackRate,
+  clampStereoBalance,
+  computeAudioFxDspParams,
+  computeCrossfadeSchedule,
+  computeSleepTimerFadeFactor,
+  computeSpatialMatrixWeights,
+  dbToLinearGain,
+  EQ_BANDS,
+  evaluateTrackFailureSkip,
+} from '../utils/audioMath';
 import {
   evaluateAudioHeartbeat,
   isWaveformSilent,
@@ -13,13 +37,59 @@ import {
   pickNextShuffledIndex,
   stripSmartDiscoveryTracks,
 } from '../utils/smartShuffle';
+import { loadJsonStorage, saveJsonStorage } from '../utils/persistentStorage';
+import {
+  cacheAudioTrackInBackground,
+  getCachedAudioObjectUrl,
+  syncNativeStreamCacheConfig,
+} from '../utils/streamCache';
+import {
+  handleVisualizerPrePromptConfirm,
+  resolveResumePermissionTransition,
+  resolveVisualizerPermissionStatus,
+  type VisualizerPermissionStatus,
+} from '../utils/visualizerPermission';
+
+const PLAYBACK_PREFS_KEY = 'skytunes.playbackPrefs';
+
+interface SavedPlaybackPrefs {
+  shuffleMode?: ShuffleMode;
+  repeat?: RepeatMode;
+}
+
+function loadSavedPlaybackPrefs(): { shuffleMode: ShuffleMode; repeat: RepeatMode } {
+  const saved = loadJsonStorage<SavedPlaybackPrefs>(PLAYBACK_PREFS_KEY, {});
+  const shuffleMode: ShuffleMode =
+    saved.shuffleMode === 'shuffle' || saved.shuffleMode === 'smart' || saved.shuffleMode === 'off'
+      ? saved.shuffleMode
+      : 'off';
+  const repeat: RepeatMode =
+    saved.repeat === 'off' || saved.repeat === 'all' || saved.repeat === 'one'
+      ? saved.repeat
+      : 'all';
+  return { shuffleMode, repeat };
+}
+
+function savePlaybackPrefs(shuffleMode: ShuffleMode, repeat: RepeatMode): void {
+  saveJsonStorage<SavedPlaybackPrefs>(PLAYBACK_PREFS_KEY, { shuffleMode, repeat });
+}
 
 interface UseSkytunesAudioOptions {
   eqEnabled: boolean;
   eqGains: number[];
+  eqPreampDb?: number;
+  stereoBalance?: number;
+  playbackRate?: number;
   crossfadeSeconds: number;
   lowPowerBackground: boolean;
   volumeNormalization?: boolean;
+  bassBoostStrength?: number;
+  virtualizerStrength?: number;
+  spatializerEnabled?: boolean;
+  headTrackingEnabled?: boolean;
+  audioOutputTarget?: AudioOutputTarget;
+  streamCacheEnabled?: boolean;
+  streamCacheLimitMb?: number;
   allTracks?: Track[];
   initialTrack?: Track | null;
   initialQueue?: Track[];
@@ -27,6 +97,7 @@ interface UseSkytunesAudioOptions {
   onTrackStarted?: (track: Track) => void;
   onListeningTick?: (track: Track, deltaSec: number) => void;
   onFavoriteToggle?: (track: Track) => void;
+  onTrackAudioSpecsDiscovered?: (trackId: string, specs: TrackAudioSpecs, durationSec?: number) => void;
 }
 
 interface NativeSyncSnapshot {
@@ -50,6 +121,12 @@ interface NativeSyncSnapshot {
   sleepEndsAtMs?: number | null;
   sleepDurationMin?: number | null;
   sleepFadeOut?: boolean;
+  spatializer?: SpatializerStatus | null;
+  nativeEqHardware?: NativeEqHardwareInfo | null;
+  audioSpecs?: TrackAudioSpecs | null;
+  visualizerPermissionGranted?: boolean;
+  visualizerInitFailed?: boolean;
+  visualizerError?: string;
 }
 
 interface SkytunesAndroidBridgeApi {
@@ -80,6 +157,8 @@ interface SkytunesAndroidBridgeApi {
   startVoiceRecognition?: () => void;
   updateWidgetFavorites?: (isFavorite: boolean) => void;
   shareInstalledApk?: () => void;
+  saveInstalledApkToDownloads?: () => void;
+  downloadAndInstallApkUpdate?: (url: string, fileName: string) => void;
   syncPlaybackState: (
     title: string,
     artist: string,
@@ -100,6 +179,22 @@ interface SkytunesAndroidBridgeApi {
   saveAudioUrl?: (url: string, fileName: string, mimeType: string) => void;
   getInstalledAppVersion?: () => string;
   openExternalUrl?: (url: string) => void;
+  pickLocalAudioFolder?: () => void;
+  getNativeStreamCacheStats?: () => string;
+  clearNativeStreamCache?: () => void;
+  setNativeStreamCacheConfig?: (enabled: boolean, limitMb: number) => void;
+  isFireTvDevice?: () => boolean;
+  getAutoSaveFolder?: () => string;
+  pickAutoSaveFolder?: () => void;
+  clearAutoSaveFolder?: () => void;
+  setDolbyConfig?: (configJson: string) => void;
+  setAudioFxConfig?: (configJson: string) => void;
+  hasVisualizerPermission?: () => boolean;
+  getVisualizerPermissionStatus?: () => string;
+  requestVisualizerPermission?: () => void;
+  openAppSettings?: () => void;
+  setVisualizerScreenOpen?: (open: boolean) => void;
+  getAudioOutputStatus?: () => string;
 }
 
 export interface WatchdogPingResult {
@@ -114,8 +209,14 @@ declare global {
     SkytunesAndroidBridge?: SkytunesAndroidBridgeApi;
     __skytunesMediaAction?: (action: string, valueMs?: number) => void;
     __skytunesNativeSync?: (snapshot: NativeSyncSnapshot) => void;
+    __skytunesNativeFft?: (bins: number[]) => void;
     __skytunesWatchdogPing?: () => WatchdogPingResult;
     __skytunesVoiceResult?: (transcript: string) => void;
+    __skytunesLocalFolderPicked?: (treeUri: string) => void;
+    __skytunesAutoSaveFolderPicked?: (infoJson: string) => void;
+    __skytunesApkInstallStatus?: (statusJson: string) => void;
+    __skytunesOutputChanged?: (outputJson: string) => void;
+    __skytunesVisualizerPermChanged?: (permJson: string) => void;
   }
 }
 
@@ -145,12 +246,58 @@ function hasNativeAndroidPlayer(): boolean {
   }
 }
 
+function parseAudioOutputStatusJson(raw: string | null | undefined): AudioOutputStatus {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<AudioOutputStatus>;
+      const type =
+        parsed.type === 'bluetooth' || parsed.type === 'headphones' || parsed.type === 'speaker'
+          ? parsed.type
+          : parsed.isBluetoothA2dp
+            ? 'bluetooth'
+            : parsed.isWiredHeadset
+              ? 'headphones'
+              : 'speaker';
+      return {
+        type,
+        label:
+          parsed.label ||
+          (type === 'bluetooth'
+            ? 'Bluetooth Audio Connected'
+            : type === 'headphones'
+              ? 'Wired Headphones / DAC'
+              : 'Device Speakers'),
+        isWiredHeadset: Boolean(parsed.isWiredHeadset),
+        isBluetoothA2dp: Boolean(parsed.isBluetoothA2dp),
+      };
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  return {
+    type: 'speaker',
+    label: 'Device Speakers',
+    isWiredHeadset: false,
+    isBluetoothA2dp: false,
+  };
+}
+
 export function useSkytunesAudio({
   eqEnabled,
   eqGains,
+  eqPreampDb = 0,
+  stereoBalance = 0,
+  playbackRate = 1,
   crossfadeSeconds,
   lowPowerBackground,
   volumeNormalization = true,
+  bassBoostStrength = 0,
+  virtualizerStrength = 0,
+  spatializerEnabled = false,
+  headTrackingEnabled = false,
+  audioOutputTarget = 'auto',
+  streamCacheEnabled = true,
+  streamCacheLimitMb = 500,
   allTracks = [],
   initialTrack = null,
   initialQueue = [],
@@ -158,6 +305,7 @@ export function useSkytunesAudio({
   onTrackStarted,
   onListeningTick,
   onFavoriteToggle,
+  onTrackAudioSpecsDiscovered,
 }: UseSkytunesAudioOptions) {
   const initialIndex =
     initialTrack && initialQueue.length > 0
@@ -174,6 +322,8 @@ export function useSkytunesAudio({
       ? initialPositionSec
       : 0;
 
+  const initialPrefs = loadSavedPlaybackPrefs();
+
   const [state, setState] = useState<AudioEngineState>({
     currentTrack: initialTrack,
     queue: initialQueue.length > 0 ? initialQueue : initialTrack ? [initialTrack] : [],
@@ -184,10 +334,10 @@ export function useSkytunesAudio({
     duration: initialTrack?.durationSec || 0,
     volume: 0.85,
     isMuted: false,
-    shuffle: false,
-    shuffleMode: 'off',
+    shuffle: initialPrefs.shuffleMode !== 'off',
+    shuffleMode: initialPrefs.shuffleMode,
     isSmartPick: false,
-    repeat: 'all',
+    repeat: initialPrefs.repeat,
     isCrossfading: false,
     playbackError: null,
   });
@@ -200,7 +350,73 @@ export function useSkytunesAudio({
   });
   const [sleepRemainingSec, setSleepRemainingSec] = useState(0);
 
-  // Dual HTML5 audio decks for browser/PWA playback & crossfading
+  const [detectedOutput, setDetectedOutput] = useState<AudioOutputStatus>(() => {
+    try {
+      return parseAudioOutputStatusJson(window.SkytunesAndroidBridge?.getAudioOutputStatus?.());
+    } catch {
+      return parseAudioOutputStatusJson(null);
+    }
+  });
+
+  const [spatializerStatus, setSpatializerStatus] = useState<SpatializerStatus>(() => ({
+    apiAvailable: false,
+    available: false,
+    enabled: false,
+    headTrackerAvailable: false,
+    headTrackingEnabled: false,
+    immersiveLevel: 'none',
+    reason: hasNativeAndroidPlayer()
+      ? 'Checking Android Spatializer capability...'
+      : 'Android Spatializer API is only available inside the Android APK on Android 13 (API 33) or newer hardware.',
+  }));
+  const [nativeEqHardware, setNativeEqHardware] = useState<NativeEqHardwareInfo | null>(null);
+  const [activeTrackSpecs, setActiveTrackSpecs] = useState<TrackAudioSpecs | null>(
+    () => initialTrack?.audioSpecs ?? null
+  );
+  const readNativeVisualizerPermStatus = useCallback((): VisualizerPermissionStatus => {
+    const isNative = hasNativeAndroidPlayer();
+    if (!isNative) return 'granted';
+    try {
+      const raw = window.SkytunesAndroidBridge?.getVisualizerPermissionStatus?.();
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          granted?: boolean;
+          askedBefore?: boolean;
+          shouldShowRationale?: boolean;
+        };
+        return resolveVisualizerPermissionStatus({
+          isNativeAndroid: true,
+          granted: Boolean(parsed.granted),
+          askedBefore: Boolean(parsed.askedBefore),
+          shouldShowRationale: Boolean(parsed.shouldShowRationale),
+        });
+      }
+      const fallbackGranted = Boolean(window.SkytunesAndroidBridge?.hasVisualizerPermission?.());
+      return resolveVisualizerPermissionStatus({
+        isNativeAndroid: true,
+        granted: fallbackGranted,
+        askedBefore: false,
+        shouldShowRationale: false,
+      });
+    } catch {
+      return 'prompt_required';
+    }
+  }, []);
+
+  const [visualizerPermissionStatus, setVisualizerPermissionStatus] =
+    useState<VisualizerPermissionStatus>(() => readNativeVisualizerPermStatus());
+  const visualizerPermissionGranted = visualizerPermissionStatus === 'granted';
+  const [visualizerPrePromptOpen, setVisualizerPrePromptOpen] = useState(false);
+  const [visualizerInitFailed, setVisualizerInitFailed] = useState(false);
+  const [visualizerError, setVisualizerError] = useState('');
+  const pendingSettingsReturnRef = useRef(false);
+  const visualizerScreenOpenRef = useRef(false);
+  const visualizerPermStatusRef = useRef<VisualizerPermissionStatus>(visualizerPermissionStatus);
+  useEffect(() => {
+    visualizerPermStatusRef.current = visualizerPermissionStatus;
+  }, [visualizerPermissionStatus]);
+
+  // Dual HTML5 audio decks for browser/PWA playback & crossfading / gapless preloading
   const deckARef = useRef<HTMLAudioElement | null>(null);
   const deckBRef = useRef<HTMLAudioElement | null>(null);
   const activeDeckRef = useRef<'A' | 'B'>('A');
@@ -208,17 +424,32 @@ export function useSkytunesAudio({
   const crossfadeTimerRef = useRef<number | null>(null);
   const crossfadeDeadlineRef = useRef<number>(0);
   const crossfadeOutgoingRef = useRef<'A' | 'B' | null>(null);
+  const gaplessPreloadedRef = useRef<{ trackId: string; src: string; deckKey: 'A' | 'B' } | null>(null);
+  const consecutiveFailuresRef = useRef(0);
+  const nativeFftBinsRef = useRef<Uint8Array | null>(null);
 
   // Cached short-lived ticket for authenticated Google Picker streaming via HTTP Range proxy
   const streamTicketRef = useRef<{ token: string; ticket: string; expiresAt: number } | null>(null);
 
-  // Web Audio API EQ, Volume Normalization Compressor, Sleep Fade, Master Gain & Analyzer graph
+  // Web Audio API EQ, BassBoost/Virtualizer AudioFX, Volume Normalization, Sleep Fade, Master Gain & Analyzer graph
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainARef = useRef<GainNode | null>(null);
   const gainBRef = useRef<GainNode | null>(null);
+  const preampGainRef = useRef<GainNode | null>(null);
+  const bassBoostFilterRef = useRef<BiquadFilterNode | null>(null);
+  const spatialLLGainRef = useRef<GainNode | null>(null);
+  const spatialLRGainRef = useRef<GainNode | null>(null);
+  const spatialRLGainRef = useRef<GainNode | null>(null);
+  const spatialRRGainRef = useRef<GainNode | null>(null);
+  const crossfeedDelayLRef = useRef<DelayNode | null>(null);
+  const crossfeedDelayRRef = useRef<DelayNode | null>(null);
+  const crossfeedGainLRef = useRef<GainNode | null>(null);
+  const crossfeedGainRRef = useRef<GainNode | null>(null);
   const compressorRef = useRef<DynamicsCompressorNode | null>(null);
   const makeupGainRef = useRef<GainNode | null>(null);
+  const safetyLimiterRef = useRef<DynamicsCompressorNode | null>(null);
   const sleepFadeGainRef = useRef<GainNode | null>(null);
+  const pannerRef = useRef<StereoPannerNode | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
   const eqFiltersRef = useRef<BiquadFilterNode[]>([]);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -243,6 +474,8 @@ export function useSkytunesAudio({
   const watchdogSampleBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const webRetryCountRef = useRef(0);
   const reinitiateRef = useRef<((resumeAtSec: number) => Promise<void>) | null>(null);
+  const lastUiTimeUpdateAtRef = useRef(0);
+  const lastEmittedTimeRef = useRef(-1);
 
   // Smart Shuffle tracking refs (no-repeat cycle, history stack for Prev, discovery pool)
   const playedIdsRef = useRef<Set<string>>(new Set());
@@ -254,14 +487,50 @@ export function useSkytunesAudio({
   // Latest state refs for event handlers & MediaSession callbacks
   const stateRef = useRef(state);
   stateRef.current = state;
-  const crossfadeSecondsRef = useRef(crossfadeSeconds);
-  crossfadeSecondsRef.current = crossfadeSeconds;
+  const crossfadeSecondsRef = useRef(clampCrossfadeSeconds(crossfadeSeconds));
+  crossfadeSecondsRef.current = clampCrossfadeSeconds(crossfadeSeconds);
   const eqEnabledRef = useRef(eqEnabled);
   eqEnabledRef.current = eqEnabled;
   const eqGainsRef = useRef(eqGains);
   eqGainsRef.current = eqGains;
+  const eqPreampDbRef = useRef(eqPreampDb);
+  eqPreampDbRef.current = eqPreampDb;
+  const stereoBalanceRef = useRef(stereoBalance);
+  stereoBalanceRef.current = stereoBalance;
+  const playbackRateRef = useRef(clampPlaybackRate(playbackRate));
+  playbackRateRef.current = clampPlaybackRate(playbackRate);
   const volumeNormRef = useRef(volumeNormalization);
   volumeNormRef.current = volumeNormalization;
+  const audioFxParamsRef = useRef(
+    computeAudioFxDspParams(
+      {
+        bassBoostStrength,
+        virtualizerStrength,
+        volumeNormalization,
+        spatializerEnabled,
+        headTrackingEnabled,
+        audioOutputTarget,
+        stereoBalance,
+      },
+      detectedOutput.type
+    )
+  );
+  audioFxParamsRef.current = computeAudioFxDspParams(
+    {
+      bassBoostStrength,
+      virtualizerStrength,
+      volumeNormalization,
+      spatializerEnabled,
+      headTrackingEnabled,
+      audioOutputTarget,
+      stereoBalance,
+    },
+    detectedOutput.type
+  );
+  const streamCacheEnabledRef = useRef(streamCacheEnabled);
+  streamCacheEnabledRef.current = streamCacheEnabled;
+  const streamCacheLimitMbRef = useRef(streamCacheLimitMb);
+  streamCacheLimitMbRef.current = streamCacheLimitMb;
   const allTracksRef = useRef(allTracks);
   allTracksRef.current = allTracks;
   const onTrackStartedRef = useRef(onTrackStarted);
@@ -270,6 +539,72 @@ export function useSkytunesAudio({
   onListeningTickRef.current = onListeningTick;
   const onFavoriteToggleRef = useRef(onFavoriteToggle);
   onFavoriteToggleRef.current = onFavoriteToggle;
+  const onTrackAudioSpecsDiscoveredRef = useRef(onTrackAudioSpecsDiscovered);
+  onTrackAudioSpecsDiscoveredRef.current = onTrackAudioSpecsDiscovered;
+
+  const rescanAudioOutput = useCallback(async () => {
+    try {
+      const nativeRaw = window.SkytunesAndroidBridge?.getAudioOutputStatus?.();
+      if (nativeRaw) {
+        const next = parseAudioOutputStatusJson(nativeRaw);
+        setDetectedOutput(next);
+        return next;
+      }
+    } catch {
+      // fallback to browser enumerateDevices
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const outputs = devices.filter((d) => d.kind === 'audiooutput');
+        const labels = outputs.map((d) => d.label || '').filter(Boolean);
+        const joined = labels.join(' | ').toLowerCase();
+        if (/bluetooth|airpods|galaxy buds|bose|sony wh|sony wf|jbl|beats|a2dp|wireless/.test(joined)) {
+          const next: AudioOutputStatus = {
+            type: 'bluetooth',
+            label: labels[0] || 'Bluetooth Audio Connected',
+            isWiredHeadset: false,
+            isBluetoothA2dp: true,
+          };
+          setDetectedOutput(next);
+          return next;
+        }
+        if (/headphone|headset|earphone|earbud|usb|dac|aux/.test(joined)) {
+          const next: AudioOutputStatus = {
+            type: 'headphones',
+            label: labels[0] || 'Headphones / Wired DAC',
+            isWiredHeadset: true,
+            isBluetoothA2dp: false,
+          };
+          setDetectedOutput(next);
+          return next;
+        }
+      }
+    } catch {
+      // browser blocked enumerateDevices
+    }
+    const fallback = parseAudioOutputStatusJson(null);
+    setDetectedOutput(fallback);
+    return fallback;
+  }, []);
+
+  useEffect(() => {
+    window.__skytunesOutputChanged = (outputJson: string) => {
+      setDetectedOutput(parseAudioOutputStatusJson(outputJson));
+    };
+    void rescanAudioOutput();
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const onDeviceChange = () => {
+      void rescanAudioOutput();
+    };
+    mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
+    return () => {
+      mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+      if (window.__skytunesOutputChanged) {
+        delete window.__skytunesOutputChanged;
+      }
+    };
+  }, [rescanAudioOutput]);
 
   const getActiveDeck = () =>
     activeDeckRef.current === 'A' ? deckARef.current : deckBRef.current;
@@ -306,6 +641,16 @@ export function useSkytunesAudio({
 
   const resolveTrackStreamUrl = useCallback(
     async (track: Track): Promise<string> => {
+      if (
+        streamCacheEnabledRef.current &&
+        !hasNativeAndroidPlayer() &&
+        track.sourceType !== 'local-folder'
+      ) {
+        const cachedObjectUrl = await getCachedAudioObjectUrl(track.id);
+        if (cachedObjectUrl) {
+          return cachedObjectUrl;
+        }
+      }
       if (track.sourceType === 'drive-picker' && track.driveFileId) {
         const fileName = encodeURIComponent(track.fileName || `${track.title}.mp3`);
         const fileId = encodeURIComponent(track.driveFileId);
@@ -323,19 +668,30 @@ export function useSkytunesAudio({
     [obtainDriveStreamTicket]
   );
 
+  useEffect(() => {
+    if (hasNativeAndroidPlayer()) {
+      syncNativeStreamCacheConfig(streamCacheEnabled, streamCacheLimitMb);
+    }
+  }, [streamCacheEnabled, streamCacheLimitMb]);
+
   const initAudioElementsIfNeeded = useCallback(() => {
+    const rate = playbackRateRef.current;
     if (!deckARef.current) {
       const a = new Audio();
       a.crossOrigin = 'anonymous';
       a.preload = 'metadata';
-      (a as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+      a.playbackRate = rate;
+      (a as HTMLAudioElement & { playsInline?: boolean; preservesPitch?: boolean }).playsInline = true;
+      (a as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
       deckARef.current = a;
     }
     if (!deckBRef.current) {
       const b = new Audio();
       b.crossOrigin = 'anonymous';
       b.preload = 'metadata';
-      (b as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+      b.playbackRate = rate;
+      (b as HTMLAudioElement & { playsInline?: boolean; preservesPitch?: boolean }).playsInline = true;
+      (b as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
       deckBRef.current = b;
     }
   }, []);
@@ -366,7 +722,12 @@ export function useSkytunesAudio({
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!Ctx) return;
 
-      const ctx = new Ctx();
+      let ctx: AudioContext;
+      try {
+        ctx = new Ctx({ latencyHint: 'playback' });
+      } catch {
+        ctx = new Ctx();
+      }
       audioCtxRef.current = ctx;
 
       ctx.addEventListener('statechange', () => {
@@ -374,6 +735,8 @@ export function useSkytunesAudio({
           void ctx.resume().catch(() => {});
         }
       });
+
+      const fx = audioFxParamsRef.current;
 
       const srcA = ctx.createMediaElementSource(deckARef.current);
       const srcB = ctx.createMediaElementSource(deckBRef.current);
@@ -384,6 +747,10 @@ export function useSkytunesAudio({
       gainB.gain.value = 1;
       gainARef.current = gainA;
       gainBRef.current = gainB;
+
+      const preampGain = ctx.createGain();
+      preampGain.gain.value = eqEnabledRef.current ? dbToLinearGain(eqPreampDbRef.current) : 1;
+      preampGainRef.current = preampGain;
 
       const filters: BiquadFilterNode[] = EQ_BANDS.map((band, index) => {
         const filter = ctx.createBiquadFilter();
@@ -397,22 +764,99 @@ export function useSkytunesAudio({
       });
       eqFiltersRef.current = filters;
 
+      // BassBoost Low-Shelf Filter (matches Android BassBoost slider when in browser/PWA mode)
+      const bassBoostFilter = ctx.createBiquadFilter();
+      bassBoostFilter.type = 'lowshelf';
+      bassBoostFilter.frequency.value = 75;
+      bassBoostFilter.gain.value = Number.isFinite(fx.subBassDb) ? fx.subBassDb : 0;
+      bassBoostFilterRef.current = bassBoostFilter;
+
+      const initThreshold = Math.min(
+        -0.5,
+        Number.isFinite(fx.levelerThresholdDb) ? fx.levelerThresholdDb : -0.5
+      );
+      const initRatio = Math.max(
+        1.0,
+        Number.isFinite(fx.levelerRatio) ? fx.levelerRatio : 1.0
+      );
+      const trackNorm = calculateNormalizationGainDb({
+        enabled: Boolean(volumeNormRef.current),
+        trackGainDb: stateRef.current.currentTrack?.audioSpecs?.replayGainDb,
+        trackPeak: stateRef.current.currentTrack?.audioSpecs?.replayGainPeak,
+        preampDb: eqPreampDbRef.current,
+      });
+      const initMakeup = volumeNormRef.current ? trackNorm.linearGain : 1.0;
+
       const compressor = ctx.createDynamicsCompressor();
-      const normOn = volumeNormRef.current;
-      compressor.threshold.value = normOn ? -18 : 0;
-      compressor.knee.value = normOn ? 18 : 0;
-      compressor.ratio.value = normOn ? 5 : 1;
+      compressor.threshold.value = initThreshold;
+      compressor.knee.value = initRatio > 1 ? 18 : 0;
+      compressor.ratio.value = initRatio;
       compressor.attack.value = 0.004;
       compressor.release.value = 0.22;
       compressorRef.current = compressor;
 
       const makeupGain = ctx.createGain();
-      makeupGain.gain.value = normOn ? 1.22 : 1.0;
+      makeupGain.gain.value = initMakeup;
+      makeupGain.channelCountMode = 'explicit';
+      makeupGain.channelCount = 2;
+      makeupGain.channelInterpretation = 'speakers';
       makeupGainRef.current = makeupGain;
+
+      // Virtualizer M/S stereo width + headphone crossfeed delay matrix
+      const splitter = ctx.createChannelSplitter(2);
+      const merger = ctx.createChannelMerger(2);
+      const { directW, crossW } = computeSpatialMatrixWeights(fx.stereoWidth);
+
+      const spatialLLGain = ctx.createGain();
+      const spatialLRGain = ctx.createGain();
+      const spatialRLGain = ctx.createGain();
+      const spatialRRGain = ctx.createGain();
+      spatialLLGain.gain.value = directW;
+      spatialLRGain.gain.value = crossW;
+      spatialRLGain.gain.value = crossW;
+      spatialRRGain.gain.value = directW;
+      spatialLLGainRef.current = spatialLLGain;
+      spatialLRGainRef.current = spatialLRGain;
+      spatialRLGainRef.current = spatialRLGain;
+      spatialRRGainRef.current = spatialRRGain;
+
+      const crossfeedDelayL = ctx.createDelay(0.05);
+      const crossfeedDelayR = ctx.createDelay(0.05);
+      crossfeedDelayL.delayTime.value = 0.00045;
+      crossfeedDelayR.delayTime.value = 0.00045;
+      crossfeedDelayLRef.current = crossfeedDelayL;
+      crossfeedDelayRRef.current = crossfeedDelayR;
+
+      const crossfeedGainL = ctx.createGain();
+      const crossfeedGainR = ctx.createGain();
+      const initCrossGain = Math.max(
+        0,
+        Math.min(0.22, Number.isFinite(fx.crossfeedGain) ? fx.crossfeedGain : 0)
+      );
+      crossfeedGainL.gain.value = initCrossGain;
+      crossfeedGainR.gain.value = initCrossGain;
+      crossfeedGainLRef.current = crossfeedGainL;
+      crossfeedGainRRef.current = crossfeedGainR;
+
+      // Soft peak guard limiter prevents digital distortion on heavy bass/EDM EQ + Dolby + Preamp boosts
+      const safetyLimiter = ctx.createDynamicsCompressor();
+      safetyLimiter.threshold.value = -1.5;
+      safetyLimiter.knee.value = 6;
+      safetyLimiter.ratio.value = 12;
+      safetyLimiter.attack.value = 0.002;
+      safetyLimiter.release.value = 0.12;
+      safetyLimiterRef.current = safetyLimiter;
 
       const sleepFadeGain = ctx.createGain();
       sleepFadeGain.gain.value = 1.0;
       sleepFadeGainRef.current = sleepFadeGain;
+
+      const panner =
+        typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+      if (panner) {
+        panner.pan.value = clampStereoBalance(stereoBalanceRef.current);
+      }
+      pannerRef.current = panner;
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 128;
@@ -425,50 +869,169 @@ export function useSkytunesAudio({
 
       srcA.connect(gainA);
       srcB.connect(gainB);
-      gainA.connect(filters[0]);
-      gainB.connect(filters[0]);
+      gainA.connect(preampGain);
+      gainB.connect(preampGain);
+      preampGain.connect(filters[0]);
       for (let i = 0; i < filters.length - 1; i++) {
         filters[i].connect(filters[i + 1]);
       }
-      filters[filters.length - 1].connect(compressor);
+      filters[filters.length - 1].connect(bassBoostFilter);
+      bassBoostFilter.connect(compressor);
       compressor.connect(makeupGain);
-      makeupGain.connect(sleepFadeGain);
-      sleepFadeGain.connect(analyser);
+
+      // M/S Spatializer + Crossfeed matrix
+      makeupGain.connect(splitter);
+      splitter.connect(spatialLLGain, 0);
+      splitter.connect(spatialLRGain, 1);
+      splitter.connect(spatialRLGain, 0);
+      splitter.connect(spatialRRGain, 1);
+      spatialLLGain.connect(merger, 0, 0);
+      spatialLRGain.connect(merger, 0, 0);
+      spatialRLGain.connect(merger, 0, 1);
+      spatialRRGain.connect(merger, 0, 1);
+
+      splitter.connect(crossfeedDelayL, 0);
+      splitter.connect(crossfeedDelayR, 1);
+      crossfeedDelayL.connect(crossfeedGainL);
+      crossfeedDelayR.connect(crossfeedGainR);
+      crossfeedGainL.connect(merger, 0, 1); // L -> R crossfeed
+      crossfeedGainR.connect(merger, 0, 0); // R -> L crossfeed
+
+      merger.connect(safetyLimiter);
+      safetyLimiter.connect(sleepFadeGain);
+      if (panner) {
+        sleepFadeGain.connect(panner);
+        panner.connect(analyser);
+      } else {
+        sleepFadeGain.connect(analyser);
+      }
       analyser.connect(masterGain);
       masterGain.connect(ctx.destination);
 
       graphConnectedRef.current = true;
       await resumeCtx(ctx);
-    } catch {
-      // Fallback to native HTMLAudioElement playback without WebAudio interception
+    } catch (err) {
+      console.warn('[Skytunes WebAudio] Falling back to native audio deck:', err);
     }
   }, [initAudioElementsIfNeeded]);
 
-  // Apply real-time EQ band gain updates, crossfade & volume normalization settings on both Web and Native Android engines
+  // Apply real-time EQ band gains, preamp, stereo balance, BassBoost/Virtualizer, Spatializer & Normalization
   useEffect(() => {
+    const targetRate = clampPlaybackRate(playbackRate);
+    const fx = computeAudioFxDspParams(
+      {
+        bassBoostStrength,
+        virtualizerStrength,
+        volumeNormalization,
+        spatializerEnabled,
+        headTrackingEnabled,
+        audioOutputTarget,
+        stereoBalance,
+      },
+      detectedOutput.type
+    );
+    audioFxParamsRef.current = fx;
+
+    const currentSpecs = state.currentTrack?.audioSpecs ?? activeTrackSpecs;
+    const normCalc = calculateNormalizationGainDb({
+      enabled: Boolean(volumeNormalization),
+      trackGainDb: currentSpecs?.replayGainDb,
+      trackPeak: currentSpecs?.replayGainPeak,
+      preampDb: eqPreampDb,
+    });
+
+    if (!hasNativeAndroidPlayer()) {
+      for (const deck of [deckARef.current, deckBRef.current]) {
+        if (deck) {
+          deck.playbackRate = targetRate;
+          (deck as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+        }
+      }
+    }
+
     if (hasNativeAndroidPlayer()) {
       try {
         window.SkytunesAndroidBridge?.updateNativeSettings?.(
-          crossfadeSeconds,
+          clampCrossfadeSeconds(crossfadeSeconds),
           stateRef.current.shuffle,
-          stateRef.current.shuffleMode,
-          stateRef.current.repeat,
+          '',
+          '',
           eqEnabled,
           JSON.stringify(eqGains)
         );
         window.SkytunesAndroidBridge?.setNormalization?.(volumeNormalization);
+        const fxJson = JSON.stringify({
+          bassBoostStrength: fx.bassBoostStrength,
+          virtualizerStrength: fx.virtualizerStrength,
+          loudnessTargetMb: normCalc.loudnessEnhancerMb,
+          spatializerEnabled: fx.spatializerEnabled,
+          headTrackingEnabled: fx.headTrackingEnabled,
+          eqPreampDb,
+          stereoBalance,
+        });
+        window.SkytunesAndroidBridge?.setAudioFxConfig?.(fxJson);
+        window.SkytunesAndroidBridge?.setDolbyConfig?.(fxJson);
       } catch {
         // ignore
       }
       return;
     }
 
-    if (compressorRef.current && makeupGainRef.current && audioCtxRef.current) {
+    if (audioCtxRef.current) {
       const now = audioCtxRef.current.currentTime;
-      compressorRef.current.threshold.setTargetAtTime(volumeNormalization ? -18 : 0, now, 0.04);
-      compressorRef.current.ratio.setTargetAtTime(volumeNormalization ? 5 : 1, now, 0.04);
-      compressorRef.current.knee.setTargetAtTime(volumeNormalization ? 18 : 0, now, 0.04);
-      makeupGainRef.current.gain.setTargetAtTime(volumeNormalization ? 1.22 : 1.0, now, 0.04);
+      if (preampGainRef.current) {
+        preampGainRef.current.gain.setTargetAtTime(
+          eqEnabled ? dbToLinearGain(eqPreampDb) : 1,
+          now,
+          0.03
+        );
+      }
+      if (bassBoostFilterRef.current) {
+        bassBoostFilterRef.current.gain.setTargetAtTime(
+          Number.isFinite(fx.subBassDb) ? fx.subBassDb : 0,
+          now,
+          0.035
+        );
+      }
+      const { directW, crossW } = computeSpatialMatrixWeights(fx.stereoWidth);
+      if (
+        spatialLLGainRef.current &&
+        spatialLRGainRef.current &&
+        spatialRLGainRef.current &&
+        spatialRRGainRef.current
+      ) {
+        spatialLLGainRef.current.gain.setTargetAtTime(directW, now, 0.04);
+        spatialLRGainRef.current.gain.setTargetAtTime(crossW, now, 0.04);
+        spatialRLGainRef.current.gain.setTargetAtTime(crossW, now, 0.04);
+        spatialRRGainRef.current.gain.setTargetAtTime(directW, now, 0.04);
+      }
+      if (
+        crossfeedDelayLRef.current &&
+        crossfeedDelayRRef.current &&
+        crossfeedGainLRef.current &&
+        crossfeedGainRRef.current
+      ) {
+        const safeCrossGain = Math.max(
+          0,
+          Math.min(0.22, Number.isFinite(fx.crossfeedGain) ? fx.crossfeedGain : 0)
+        );
+        crossfeedDelayLRef.current.delayTime.setTargetAtTime(0.00045, now, 0.03);
+        crossfeedDelayRRef.current.delayTime.setTargetAtTime(0.00045, now, 0.03);
+        crossfeedGainLRef.current.gain.setTargetAtTime(safeCrossGain, now, 0.04);
+        crossfeedGainRRef.current.gain.setTargetAtTime(safeCrossGain, now, 0.04);
+      }
+      if (pannerRef.current) {
+        pannerRef.current.pan.setTargetAtTime(clampStereoBalance(stereoBalance), now, 0.03);
+      }
+      if (compressorRef.current && makeupGainRef.current) {
+        const safeThreshold = volumeNormalization ? -18 : -0.5;
+        const safeRatio = volumeNormalization ? 4.0 : 1.0;
+        const safeMakeup = volumeNormalization ? Math.max(0.25, Math.min(2.0, normCalc.linearGain)) : 1.0;
+        compressorRef.current.threshold.setTargetAtTime(safeThreshold, now, 0.04);
+        compressorRef.current.ratio.setTargetAtTime(safeRatio, now, 0.04);
+        compressorRef.current.knee.setTargetAtTime(safeRatio > 1 ? 18 : 0, now, 0.04);
+        makeupGainRef.current.gain.setTargetAtTime(safeMakeup, now, 0.04);
+      }
     }
 
     if (eqFiltersRef.current.length === 0) return;
@@ -480,11 +1043,70 @@ export function useSkytunesAudio({
         filter.gain.value = targetGain;
       }
     });
-  }, [eqEnabled, eqGains, crossfadeSeconds, volumeNormalization]);
+  }, [
+    eqEnabled,
+    eqGains,
+    eqPreampDb,
+    stereoBalance,
+    playbackRate,
+    crossfadeSeconds,
+    volumeNormalization,
+    bassBoostStrength,
+    virtualizerStrength,
+    spatializerEnabled,
+    headTrackingEnabled,
+    audioOutputTarget,
+    detectedOutput.type,
+    activeTrackSpecs,
+    state.currentTrack?.audioSpecs,
+  ]);
 
-  // Listen for bidirectional state snapshots from native Android MediaPlayer PlaybackService
+  // Listen for bidirectional state snapshots & real FFT bytes from native Android PlaybackService
   useEffect(() => {
+    window.__skytunesNativeFft = (bins: number[]) => {
+      if (!Array.isArray(bins) || bins.length === 0) return;
+      if (!nativeFftBinsRef.current || nativeFftBinsRef.current.length !== bins.length) {
+        nativeFftBinsRef.current = new Uint8Array(bins.length);
+      }
+      for (let i = 0; i < bins.length; i++) {
+        const v = Number(bins[i]);
+        nativeFftBinsRef.current[i] = Number.isFinite(v) ? Math.max(0, Math.min(255, v)) : 0;
+      }
+    };
+
     window.__skytunesNativeSync = (snapshot: NativeSyncSnapshot) => {
+      if (snapshot.spatializer) {
+        setSpatializerStatus(snapshot.spatializer);
+      }
+      if (snapshot.nativeEqHardware) {
+        setNativeEqHardware(snapshot.nativeEqHardware);
+      }
+      if (typeof snapshot.visualizerPermissionGranted === 'boolean') {
+        if (snapshot.visualizerPermissionGranted) {
+          setVisualizerPermissionStatus('granted');
+          setVisualizerPrePromptOpen(false);
+        } else if (hasNativeAndroidPlayer()) {
+          const fresh = readNativeVisualizerPermStatus();
+          setVisualizerPermissionStatus(fresh);
+        }
+      }
+      if (typeof snapshot.visualizerInitFailed === 'boolean') {
+        setVisualizerInitFailed(snapshot.visualizerInitFailed);
+      }
+      if (typeof snapshot.visualizerError === 'string') {
+        setVisualizerError(snapshot.visualizerError);
+      }
+      if (snapshot.audioSpecs) {
+        setActiveTrackSpecs(snapshot.audioSpecs);
+        if (snapshot.trackId) {
+          onTrackAudioSpecsDiscoveredRef.current?.(
+            snapshot.trackId,
+            snapshot.audioSpecs,
+            typeof snapshot.duration === 'number' && snapshot.duration > 0 ? snapshot.duration : undefined
+          );
+        }
+      }
+
       setState((prev) => {
         let matchedTrack = prev.currentTrack;
         let nextQueue = prev.queue;
@@ -533,6 +1155,11 @@ export function useSkytunesAudio({
               ? (snapshot.shuffle ? (prev.shuffleMode === 'smart' ? 'smart' : 'shuffle') : 'off')
               : prev.shuffleMode;
 
+        const nextRepeat: RepeatMode = snapshot.repeat || prev.repeat;
+        if (snapshot.trackId || nextShuffleMode !== 'off') {
+          savePlaybackPrefs(nextShuffleMode, nextRepeat);
+        }
+
         if (snapshot.sleepMode) {
           setSleepTimerState({
             mode: snapshot.sleepMode,
@@ -557,22 +1184,82 @@ export function useSkytunesAudio({
           shuffle: nextShuffleMode !== 'off',
           shuffleMode: nextShuffleMode,
           isSmartPick: matchedTrack ? smartPickIdsRef.current.has(matchedTrack.id) : false,
-          repeat: snapshot.repeat || prev.repeat,
+          repeat: nextRepeat,
           playbackError: snapshot.playbackError !== undefined ? (snapshot.playbackError || null) : prev.playbackError,
         };
       });
     };
 
-    try {
-      window.SkytunesAndroidBridge?.requestSync?.();
-    } catch {
-      // ignore
-    }
+    window.__skytunesVisualizerPermChanged = (permJson: string) => {
+      try {
+        const parsed = JSON.parse(permJson) as {
+          granted?: boolean;
+          askedBefore?: boolean;
+          shouldShowRationale?: boolean;
+        };
+        const nextStatus = resolveVisualizerPermissionStatus({
+          isNativeAndroid: hasNativeAndroidPlayer(),
+          granted: Boolean(parsed.granted),
+          askedBefore: Boolean(parsed.askedBefore),
+          shouldShowRationale: Boolean(parsed.shouldShowRationale),
+        });
+        const transition = resolveResumePermissionTransition({
+          wasOpenOnSettings: pendingSettingsReturnRef.current,
+          prevStatus: visualizerPermStatusRef.current,
+          nextStatus,
+          isPlaying: stateRef.current.isPlaying,
+        });
+        pendingSettingsReturnRef.current = false;
+        setVisualizerPermissionStatus(transition.nextStatus);
+        if (transition.nextStatus === 'granted') {
+          setVisualizerPrePromptOpen(false);
+          if (visualizerScreenOpenRef.current) {
+            window.SkytunesAndroidBridge?.setVisualizerScreenOpen?.(true);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const requestNativeSync = () => {
+      try {
+        const nextStatus = readNativeVisualizerPermStatus();
+        const transition = resolveResumePermissionTransition({
+          wasOpenOnSettings: pendingSettingsReturnRef.current,
+          prevStatus: visualizerPermStatusRef.current,
+          nextStatus,
+          isPlaying: stateRef.current.isPlaying,
+        });
+        pendingSettingsReturnRef.current = false;
+        setVisualizerPermissionStatus(transition.nextStatus);
+        if (transition.nextStatus === 'granted' && visualizerScreenOpenRef.current) {
+          window.SkytunesAndroidBridge?.setVisualizerScreenOpen?.(true);
+        }
+        window.SkytunesAndroidBridge?.requestSync?.();
+      } catch {
+        // ignore
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        requestNativeSync();
+      }
+    };
+
+    requestNativeSync();
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', requestNativeSync);
 
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', requestNativeSync);
       delete window.__skytunesNativeSync;
+      delete window.__skytunesNativeFft;
+      delete window.__skytunesVisualizerPermChanged;
     };
-  }, []);
+  }, [readNativeVisualizerPermStatus]);
 
   const finishCrossfadeCleanup = useCallback(() => {
     if (crossfadeTimerRef.current !== null) {
@@ -654,6 +1341,7 @@ export function useSkytunesAudio({
         resetCycle?: boolean;
         overrideShuffleMode?: ShuffleMode;
         seekToSec?: number;
+        gaplessDeckKey?: 'A' | 'B';
       }
     ) => {
       if (index < 0 || index >= nextQueue.length) return;
@@ -663,6 +1351,8 @@ export function useSkytunesAudio({
       watchdogStallsRef.current = 0;
       watchdogSilentTicksRef.current = 0;
       watchdogLastPingAtRef.current = Date.now();
+      lastUiTimeUpdateAtRef.current = 0;
+      lastEmittedTimeRef.current = -1;
       const track = nextQueue[index];
       const prevTrack = stateRef.current.currentTrack;
       const initialSeek =
@@ -670,6 +1360,7 @@ export function useSkytunesAudio({
           ? options.seekToSec
           : 0;
       pendingResumeSeekRef.current = null;
+      setActiveTrackSpecs(track.audioSpecs ?? null);
 
       if (sleepFadeGainRef.current && audioCtxRef.current && sleepTimerRef.current.mode === 'off') {
         sleepFadeGainRef.current.gain.setValueAtTime(1, audioCtxRef.current.currentTime);
@@ -680,6 +1371,7 @@ export function useSkytunesAudio({
         historyIdsRef.current = [];
         smartPickIdsRef.current.clear();
         playedSinceDiscoveryRef.current = 0;
+        consecutiveFailuresRef.current = 0;
       } else if (!options?.isBackNavigation && prevTrack && prevTrack.id !== track.id) {
         historyIdsRef.current.push(prevTrack.id);
         if (historyIdsRef.current.length > 60) {
@@ -747,6 +1439,24 @@ export function useSkytunesAudio({
             JSON.stringify(eqGainsRef.current)
           );
           window.SkytunesAndroidBridge.setNormalization?.(volumeNormRef.current);
+          const liveFx = audioFxParamsRef.current;
+          const normCalc = calculateNormalizationGainDb({
+            enabled: Boolean(volumeNormRef.current),
+            trackGainDb: track.audioSpecs?.replayGainDb,
+            trackPeak: track.audioSpecs?.replayGainPeak,
+            preampDb: eqPreampDbRef.current,
+          });
+          const fxPayload = JSON.stringify({
+            bassBoostStrength: liveFx.bassBoostStrength,
+            virtualizerStrength: liveFx.virtualizerStrength,
+            loudnessTargetMb: normCalc.loudnessEnhancerMb,
+            spatializerEnabled: liveFx.spatializerEnabled,
+            headTrackingEnabled: liveFx.headTrackingEnabled,
+            eqPreampDb: eqPreampDbRef.current,
+            stereoBalance: stereoBalanceRef.current,
+          });
+          window.SkytunesAndroidBridge.setAudioFxConfig?.(fxPayload);
+          window.SkytunesAndroidBridge.setDolbyConfig?.(fxPayload);
           if (initialSeek > 0.5) {
             window.setTimeout(() => {
               if (attemptId === playAttemptIdRef.current) {
@@ -773,26 +1483,41 @@ export function useSkytunesAudio({
       const masterVol = stateRef.current.isMuted ? 0 : stateRef.current.volume;
       const currentDeckKey = activeDeckRef.current;
       const currentDeck = getActiveDeck();
-      const targetDeck =
-        useCrossfade && currentDeck && !currentDeck.paused ? getInactiveDeck() : currentDeck;
+      const preloadedMatch =
+        options?.gaplessDeckKey &&
+        gaplessPreloadedRef.current &&
+        gaplessPreloadedRef.current.trackId === track.id &&
+        gaplessPreloadedRef.current.deckKey === options.gaplessDeckKey
+          ? gaplessPreloadedRef.current
+          : null;
+
+      const targetDeck = preloadedMatch
+        ? preloadedMatch.deckKey === 'A'
+          ? deckARef.current
+          : deckBRef.current
+        : useCrossfade && currentDeck && !currentDeck.paused
+          ? getInactiveDeck()
+          : currentDeck;
 
       if (!targetDeck) return;
 
       clearCrossfadeTimer();
 
       const shouldCrossfade = Boolean(
-        useCrossfade &&
+        !preloadedMatch &&
+          useCrossfade &&
           currentDeck &&
           targetDeck !== currentDeck &&
           crossfadeSecondsRef.current > 0
       );
 
-      if (!shouldCrossfade && currentDeck && targetDeck === currentDeck) {
+      if (!shouldCrossfade && !preloadedMatch && currentDeck && targetDeck === currentDeck) {
         const other = getInactiveDeck();
         if (other) {
           other.pause();
           other.removeAttribute('src');
         }
+        gaplessPreloadedRef.current = null;
       }
 
       const targetDeckKey: 'A' | 'B' = targetDeck === deckARef.current ? 'A' : 'B';
@@ -807,47 +1532,106 @@ export function useSkytunesAudio({
         shuffle: activeShuffleMode !== 'off',
         shuffleMode: activeShuffleMode,
         isSmartPick: isSmartPickTrack,
-        isBuffering: true,
+        isBuffering: !preloadedMatch,
         isCrossfading: shouldCrossfade,
         playbackError: null,
         currentTime: 0,
         duration: track.durationSec || 0,
       }));
 
-      const resolvedSrc = await resolveTrackStreamUrl(track);
+      const resolvedSrc = preloadedMatch?.src || (await resolveTrackStreamUrl(track));
       if (attemptId !== playAttemptIdRef.current) return;
 
       if (!resolvedSrc) {
         clearCrossfadeTimer();
+        gaplessPreloadedRef.current = null;
+        const skipDecision = evaluateTrackFailureSkip({
+          queueLength: nextQueue.length,
+          currentIndex: index,
+          consecutiveFailures: consecutiveFailuresRef.current,
+          trackTitle: track.title,
+        });
+        consecutiveFailuresRef.current = skipDecision.shouldSkip ? skipDecision.nextConsecutiveFailures : 0;
         setState((prev) => ({
           ...prev,
           isPlaying: false,
           isBuffering: false,
           isCrossfading: false,
-          playbackError: 'No audio stream URL is available for this track.',
+          playbackError: skipDecision.statusMessage,
         }));
+        if (skipDecision.shouldSkip && skipDecision.nextIndex >= 0) {
+          window.setTimeout(() => {
+            if (attemptId === playAttemptIdRef.current) {
+              void startTrackAtIndex(nextQueue, skipDecision.nextIndex, false);
+            }
+          }, 180);
+        }
         return;
+      }
+
+      // Probe genuine server-side audio metadata header when streaming local /api/* audio
+      if (resolvedSrc.startsWith('/api/')) {
+        void fetch(resolvedSrc, { method: 'HEAD' })
+          .then((res) => {
+            const rawSpecs = res.headers.get('X-Skytunes-Audio-Specs');
+            if (!rawSpecs || attemptId !== playAttemptIdRef.current) return;
+            const parsed = JSON.parse(rawSpecs) as TrackAudioSpecs & { durationSec?: number };
+            if (parsed && (parsed.codec || parsed.sampleRateHz || parsed.bitrateKbps)) {
+              const cleanSpecs: TrackAudioSpecs = {
+                codec: parsed.codec,
+                bitrateKbps: parsed.bitrateKbps,
+                sampleRateHz: parsed.sampleRateHz,
+                channels: parsed.channels,
+                container: parsed.container,
+                replayGainDb: parsed.replayGainDb,
+                replayGainPeak: parsed.replayGainPeak,
+              };
+              setActiveTrackSpecs(cleanSpecs);
+              onTrackAudioSpecsDiscoveredRef.current?.(track.id, cleanSpecs, parsed.durationSec);
+            }
+          })
+          .catch(() => {
+            // Non-fatal: header may not exist for all sources
+          });
       }
 
       const ctx = audioCtxRef.current;
       const usingGainNodes = Boolean(graphConnectedRef.current && ctx && gainARef.current && gainBRef.current);
 
-      targetDeck.src = resolvedSrc;
-      if (initialSeek > 0.5) {
-        const applyInitialSeek = () => {
-          targetDeck.removeEventListener('loadedmetadata', applyInitialSeek);
-          if (attemptId !== playAttemptIdRef.current) return;
-          if (!Number.isFinite(targetDeck.duration) || initialSeek < targetDeck.duration - 0.5) {
-            try {
-              targetDeck.currentTime = initialSeek;
-            } catch {
-              // ignore unseekable stream
-            }
-          }
-        };
-        targetDeck.addEventListener('loadedmetadata', applyInitialSeek);
+      targetDeck.playbackRate = playbackRateRef.current;
+      (targetDeck as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+
+      if (preloadedMatch) {
+        activeDeckRef.current = targetDeckKey;
+        gaplessPreloadedRef.current = null;
+        if (currentDeck && currentDeck !== targetDeck) {
+          currentDeck.pause();
+          currentDeck.removeAttribute('src');
+        }
+        try {
+          targetDeck.currentTime = 0;
+        } catch {
+          // ignore
+        }
       } else {
-        targetDeck.currentTime = 0;
+        gaplessPreloadedRef.current = null;
+        targetDeck.src = resolvedSrc;
+        if (initialSeek > 0.5) {
+          const applyInitialSeek = () => {
+            targetDeck.removeEventListener('loadedmetadata', applyInitialSeek);
+            if (attemptId !== playAttemptIdRef.current) return;
+            if (!Number.isFinite(targetDeck.duration) || initialSeek < targetDeck.duration - 0.5) {
+              try {
+                targetDeck.currentTime = initialSeek;
+              } catch {
+                // ignore unseekable stream
+              }
+            }
+          };
+          targetDeck.addEventListener('loadedmetadata', applyInitialSeek);
+        } else {
+          targetDeck.currentTime = 0;
+        }
       }
 
       if (usingGainNodes && ctx) {
@@ -864,6 +1648,7 @@ export function useSkytunesAudio({
       const beginPlay = async () => {
         await targetDeck.play();
         if (attemptId !== playAttemptIdRef.current) return;
+        consecutiveFailuresRef.current = 0;
         if (initialSeek > 0.5 && targetDeck.currentTime < initialSeek - 1.5) {
           try {
             targetDeck.currentTime = initialSeek;
@@ -916,7 +1701,18 @@ export function useSkytunesAudio({
           ...prev,
           isPlaying: true,
           isBuffering: false,
+          playbackError: null,
         }));
+
+        if (
+          streamCacheEnabledRef.current &&
+          !hasNativeAndroidPlayer() &&
+          resolvedSrc &&
+          !resolvedSrc.startsWith('blob:') &&
+          track.sourceType !== 'local-folder'
+        ) {
+          void cacheAudioTrackInBackground(track, resolvedSrc, streamCacheLimitMbRef.current);
+        }
       };
 
       try {
@@ -930,17 +1726,35 @@ export function useSkytunesAudio({
             await beginPlay();
             return;
           } catch {
-            // fall through to error state below
+            // fall through to corrupt/missing skip evaluation
           }
         }
         clearCrossfadeTimer();
+        const skipDecision = evaluateTrackFailureSkip({
+          queueLength: nextQueue.length,
+          currentIndex: index,
+          consecutiveFailures: consecutiveFailuresRef.current,
+          trackTitle: track.title,
+        });
+        consecutiveFailuresRef.current = skipDecision.shouldSkip ? skipDecision.nextConsecutiveFailures : 0;
+        const message =
+          skipDecision.shouldSkip || !(err instanceof Error)
+            ? skipDecision.statusMessage
+            : err.message;
         setState((prev) => ({
           ...prev,
           isPlaying: false,
           isBuffering: false,
           isCrossfading: false,
-          playbackError: err instanceof Error ? err.message : 'Unable to stream this track.',
+          playbackError: message,
         }));
+        if (skipDecision.shouldSkip && skipDecision.nextIndex >= 0) {
+          window.setTimeout(() => {
+            if (attemptId === playAttemptIdRef.current) {
+              void startTrackAtIndex(nextQueue, skipDecision.nextIndex, false);
+            }
+          }, 180);
+        }
       }
     },
     [
@@ -970,6 +1784,7 @@ export function useSkytunesAudio({
   const startSmartShuffle = useCallback(
     (list: Track[]) => {
       if (list.length === 0) return;
+      savePlaybackPrefs('smart', stateRef.current.repeat);
       const startIndex = pickInitialSmartIndex(list, recentIdsRef.current);
       const safeIdx = startIndex >= 0 ? startIndex : 0;
       const shouldFade = Boolean(
@@ -1044,7 +1859,14 @@ export function useSkytunesAudio({
       finishCrossfadeCleanup();
       const other = getInactiveDeck();
       if (other && !other.paused) other.pause();
-      setState((prev) => ({ ...prev, isPlaying: false, isCrossfading: false }));
+      lastUiTimeUpdateAtRef.current = 0;
+      lastEmittedTimeRef.current = Number.isFinite(deck.currentTime) ? deck.currentTime : 0;
+      setState((prev) => ({
+        ...prev,
+        isPlaying: false,
+        isCrossfading: false,
+        currentTime: Number.isFinite(deck.currentTime) ? deck.currentTime : prev.currentTime,
+      }));
     }
   }, [ensureWebAudioGraph, finishCrossfadeCleanup, initAudioElementsIfNeeded, startTrackAtIndex]);
 
@@ -1094,6 +1916,8 @@ export function useSkytunesAudio({
     if (hasNativeAndroidPlayer() && window.SkytunesAndroidBridge?.nativeControl) {
       const clampedMs = Math.max(0, Math.round(seconds * 1000));
       window.SkytunesAndroidBridge.nativeControl('seek', clampedMs);
+      lastUiTimeUpdateAtRef.current = 0;
+      lastEmittedTimeRef.current = clampedMs / 1000;
       setState((prev) => ({ ...prev, currentTime: clampedMs / 1000 }));
       return;
     }
@@ -1101,6 +1925,8 @@ export function useSkytunesAudio({
     if (!deck) return;
     const clamped = Math.max(0, Math.min(seconds, deck.duration || seconds));
     deck.currentTime = clamped;
+    lastUiTimeUpdateAtRef.current = 0;
+    lastEmittedTimeRef.current = clamped;
     setState((prev) => ({ ...prev, currentTime: clamped }));
   }, []);
 
@@ -1147,6 +1973,7 @@ export function useSkytunesAudio({
   }, []);
 
   const applyShuffleMode = useCallback((nextMode: ShuffleMode) => {
+    savePlaybackPrefs(nextMode, stateRef.current.repeat);
     setState((prev) => {
       let nextQueue = prev.queue;
       let nextIndex = prev.queueIndex;
@@ -1175,24 +2002,30 @@ export function useSkytunesAudio({
   }, []);
 
   const toggleShuffle = useCallback(() => {
+    const nextMode = cycleShuffleMode(stateRef.current.shuffleMode);
+    savePlaybackPrefs(nextMode, stateRef.current.repeat);
     if (hasNativeAndroidPlayer() && window.SkytunesAndroidBridge?.nativeControl) {
       window.SkytunesAndroidBridge.nativeControl('shuffle', 0);
+      setState((prev) => ({
+        ...prev,
+        shuffle: nextMode !== 'off',
+        shuffleMode: nextMode,
+      }));
       return;
     }
-    const nextMode = cycleShuffleMode(stateRef.current.shuffleMode);
     applyShuffleMode(nextMode);
   }, [applyShuffleMode]);
 
   const cycleRepeat = useCallback(() => {
+    const nextRepeat: RepeatMode =
+      stateRef.current.repeat === 'off' ? 'all' : stateRef.current.repeat === 'all' ? 'one' : 'off';
+    savePlaybackPrefs(stateRef.current.shuffleMode, nextRepeat);
     if (hasNativeAndroidPlayer() && window.SkytunesAndroidBridge?.nativeControl) {
       window.SkytunesAndroidBridge.nativeControl('repeat', 0);
+      setState((prev) => ({ ...prev, repeat: nextRepeat }));
       return;
     }
-    setState((prev) => {
-      const next: RepeatMode =
-        prev.repeat === 'off' ? 'all' : prev.repeat === 'all' ? 'one' : 'off';
-      return { ...prev, repeat: next };
-    });
+    setState((prev) => ({ ...prev, repeat: nextRepeat }));
   }, []);
 
   // Wire HTMLAudioElement timeupdate, ended, buffering, and background-safe auto-crossfade triggers (Browser/PWA)
@@ -1218,17 +2051,56 @@ export function useSkytunesAudio({
         finishCrossfadeCleanup();
       }
 
-      setState((prev) => ({
-        ...prev,
-        currentTime: cur,
-        duration: dur || prev.duration,
-      }));
+      const now = performance.now();
+      const prevDuration = stateRef.current.duration;
+      const durChanged = dur > 0 && Math.abs(dur - prevDuration) >= 0.5;
+      const nearEnd = dur > 0 && dur - cur <= crossfadeSecondsRef.current + 0.5;
+      const elapsed = now - lastUiTimeUpdateAtRef.current;
+      const movedEnough = Math.abs(cur - lastEmittedTimeRef.current) >= 0.05;
+      if (durChanged || nearEnd || lastUiTimeUpdateAtRef.current === 0 || (elapsed >= 240 && movedEnough)) {
+        lastUiTimeUpdateAtRef.current = now;
+        lastEmittedTimeRef.current = cur;
+        setState((prev) => ({
+          ...prev,
+          currentTime: cur,
+          duration: dur || prev.duration,
+        }));
+      }
 
-      const fadeSec = crossfadeSecondsRef.current;
-      if (
-        fadeSec > 0 &&
-        dur > fadeSec + 2 &&
-        cur >= dur - fadeSec &&
+      const schedule = computeCrossfadeSchedule(crossfadeSecondsRef.current, dur);
+      if (schedule.mode === 'gapless') {
+        if (
+          dur > 3 &&
+          cur >= dur - schedule.preloadLeadSec &&
+          !crossfadingRef.current &&
+          !deck.paused &&
+          stateRef.current.repeat !== 'one'
+        ) {
+          const { nextQueue, nextIndex } = advanceQueueSelection(false);
+          const upcoming = nextIndex >= 0 ? nextQueue[nextIndex] : null;
+          const inactive = getInactiveDeck();
+          const inactiveKey: 'A' | 'B' = activeDeckRef.current === 'A' ? 'B' : 'A';
+          if (
+            upcoming &&
+            inactive &&
+            gaplessPreloadedRef.current?.trackId !== upcoming.id
+          ) {
+            gaplessPreloadedRef.current = { trackId: upcoming.id, src: '', deckKey: inactiveKey };
+            void resolveTrackStreamUrl(upcoming).then((url) => {
+              if (!url || activeDeckRef.current === inactiveKey) return;
+              if (gaplessPreloadedRef.current?.trackId !== upcoming.id) return;
+              gaplessPreloadedRef.current = { trackId: upcoming.id, src: url, deckKey: inactiveKey };
+              inactive.pause();
+              inactive.crossOrigin = 'anonymous';
+              inactive.preload = 'auto';
+              inactive.src = url;
+              inactive.load();
+            });
+          }
+        }
+      } else if (
+        dur > schedule.effectiveSeconds + 2 &&
+        cur >= dur - schedule.triggerAtRemainingSec &&
         !crossfadingRef.current &&
         !deck.paused
       ) {
@@ -1266,7 +2138,15 @@ export function useSkytunesAudio({
       }
       const { nextQueue, nextIndex } = advanceQueueSelection(false);
       if (nextIndex >= 0) {
-        void startTrackAtIndex(nextQueue, nextIndex, false);
+        const nextTrackItem = nextQueue[nextIndex];
+        const preloaded =
+          crossfadeSecondsRef.current === 0 &&
+          gaplessPreloadedRef.current &&
+          gaplessPreloadedRef.current.trackId === nextTrackItem?.id &&
+          gaplessPreloadedRef.current.src
+            ? gaplessPreloadedRef.current.deckKey
+            : undefined;
+        void startTrackAtIndex(nextQueue, nextIndex, false, { gaplessDeckKey: preloaded });
       } else {
         setState((prev) => ({ ...prev, isPlaying: false, currentTime: 0 }));
       }
@@ -1282,13 +2162,13 @@ export function useSkytunesAudio({
         void deck.play().catch(() => {});
         return;
       }
-      if (webRetryCountRef.current < 3 && stateRef.current.currentTrack) {
+      if (webRetryCountRef.current < 2 && stateRef.current.currentTrack) {
         webRetryCountRef.current += 1;
         const attempt = playAttemptIdRef.current;
         const resumePos = Number.isFinite(deck.currentTime) && deck.currentTime > 0
           ? deck.currentTime
           : stateRef.current.currentTime;
-        const delay = 700 * webRetryCountRef.current;
+        const delay = 600 * webRetryCountRef.current;
         setState((prev) => ({
           ...prev,
           isBuffering: true,
@@ -1301,17 +2181,35 @@ export function useSkytunesAudio({
         }, delay);
         return;
       }
+      const skipDecision = evaluateTrackFailureSkip({
+        queueLength: stateRef.current.queue.length,
+        currentIndex: stateRef.current.queueIndex,
+        consecutiveFailures: consecutiveFailuresRef.current,
+        trackTitle: stateRef.current.currentTrack?.title,
+      });
+      consecutiveFailuresRef.current = skipDecision.shouldSkip ? skipDecision.nextConsecutiveFailures : 0;
+      const attempt = playAttemptIdRef.current;
       setState((prev) => ({
         ...prev,
         isPlaying: false,
         isBuffering: false,
-        playbackError: 'Unable to stream audio file. Verify the Drive folder or track is shared publicly.',
+        isCrossfading: false,
+        playbackError: skipDecision.statusMessage,
       }));
+      if (skipDecision.shouldSkip && skipDecision.nextIndex >= 0) {
+        const snapshotQueue = stateRef.current.queue;
+        window.setTimeout(() => {
+          if (attempt === playAttemptIdRef.current) {
+            void startTrackAtIndex(snapshotQueue, skipDecision.nextIndex, false);
+          }
+        }, 200);
+      }
     };
 
     const handleCanPlay = (deckName: 'A' | 'B') => () => {
       if (activeDeckRef.current !== deckName) return;
       webRetryCountRef.current = 0;
+      consecutiveFailuresRef.current = 0;
       setState((prev) => (prev.isBuffering ? { ...prev, isBuffering: false } : prev));
     };
 
@@ -1792,6 +2690,21 @@ export function useSkytunesAudio({
     void syncQueueToNative(nextQueue, queueIndex);
   }, [syncQueueToNative]);
 
+  const shuffleUpcomingQueue = useCallback(() => {
+    const { queue, queueIndex } = stateRef.current;
+    const headCount = Math.max(0, queueIndex + 1);
+    if (queue.length - headCount <= 1) return;
+    const head = queue.slice(0, headCount);
+    const upcoming = [...queue.slice(headCount)];
+    for (let i = upcoming.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [upcoming[i], upcoming[j]] = [upcoming[j], upcoming[i]];
+    }
+    const nextQueue = [...head, ...upcoming];
+    setState((prev) => ({ ...prev, queue: nextQueue }));
+    void syncQueueToNative(nextQueue, queueIndex);
+  }, [syncQueueToNative]);
+
   const jumpToQueueIndex = useCallback(
     (index: number) => {
       const { queue } = stateRef.current;
@@ -1799,6 +2712,32 @@ export function useSkytunesAudio({
       void startTrackAtIndex(queue, index, stateRef.current.isPlaying && crossfadeSecondsRef.current > 0);
     },
     [startTrackAtIndex]
+  );
+
+  const updateTrackMetadata = useCallback(
+    (trackId: string, patch: Partial<Track>) => {
+      const { queue, queueIndex, currentTrack } = stateRef.current;
+      let changed = false;
+      const nextQueue = queue.map((item) => {
+        if (item.id !== trackId) return item;
+        changed = true;
+        return { ...item, ...patch };
+      });
+      const nextCurrent =
+        currentTrack && currentTrack.id === trackId
+          ? { ...currentTrack, ...patch }
+          : currentTrack;
+      if (!changed && nextCurrent === currentTrack) return;
+      setState((prev) => ({
+        ...prev,
+        queue: nextQueue,
+        currentTrack: nextCurrent,
+      }));
+      if (changed) {
+        void syncQueueToNative(nextQueue, queueIndex);
+      }
+    },
+    [syncQueueToNative]
   );
 
   // Sleep Timer Controls (10/15/30/60 min countdown + fade out + end-of-song)
@@ -1839,7 +2778,8 @@ export function useSkytunesAudio({
     const tick = () => {
       const ends = sleepTimer.endsAtMs;
       if (!ends) return;
-      const remMs = ends - Date.now();
+      const nowMs = Date.now();
+      const remMs = ends - nowMs;
       const remSec = Math.max(0, Math.ceil(remMs / 1000));
       setSleepRemainingSec(remSec);
 
@@ -1848,9 +2788,9 @@ export function useSkytunesAudio({
         return;
       }
 
-      // 15-second gentle logarithmic fade out before sleep stop
+      // 15-second gentle fade out before sleep stop
       if (sleepTimer.fadeOut && remMs > 0 && remMs <= 15_000 && stateRef.current.isPlaying) {
-        const factor = Math.max(0.04, remMs / 15_000);
+        const factor = Math.max(0.04, computeSleepTimerFadeFactor(remMs, 15_000, sleepTimer.fadeOut));
         if (sleepFadeGainRef.current && audioCtxRef.current) {
           sleepFadeGainRef.current.gain.setTargetAtTime(factor, audioCtxRef.current.currentTime, 0.15);
         } else {
@@ -1884,14 +2824,119 @@ export function useSkytunesAudio({
     return () => window.clearInterval(id);
   }, [finishCrossfadeCleanup, sleepTimer.endsAtMs, sleepTimer.fadeOut, sleepTimer.mode]);
 
+  const recheckVisualizerPermission = useCallback(() => {
+    const nextStatus = readNativeVisualizerPermStatus();
+    const transition = resolveResumePermissionTransition({
+      wasOpenOnSettings: pendingSettingsReturnRef.current,
+      prevStatus: visualizerPermStatusRef.current,
+      nextStatus,
+      isPlaying: stateRef.current.isPlaying,
+    });
+    pendingSettingsReturnRef.current = false;
+    setVisualizerPermissionStatus(transition.nextStatus);
+    if (transition.nextStatus === 'granted') {
+      setVisualizerPrePromptOpen(false);
+      if (visualizerScreenOpenRef.current) {
+        window.SkytunesAndroidBridge?.setVisualizerScreenOpen?.(true);
+      }
+      window.SkytunesAndroidBridge?.requestSync?.();
+    }
+    return transition.nextStatus;
+  }, [readNativeVisualizerPermStatus]);
+
+  const openVisualizerPermissionFlow = useCallback(() => {
+    const fresh = recheckVisualizerPermission();
+    if (fresh === 'granted') {
+      window.SkytunesAndroidBridge?.setVisualizerScreenOpen?.(true);
+      return;
+    }
+    setVisualizerPrePromptOpen(true);
+  }, [recheckVisualizerPermission]);
+
+  const confirmVisualizerSystemPrompt = useCallback(() => {
+    const action = handleVisualizerPrePromptConfirm({
+      isNativeAndroid: hasNativeAndroidPlayer(),
+      status: visualizerPermStatusRef.current,
+    });
+    setVisualizerPrePromptOpen(false);
+    if (action === 'already_granted') {
+      window.SkytunesAndroidBridge?.setVisualizerScreenOpen?.(true);
+      return;
+    }
+    if (action === 'open_settings') {
+      pendingSettingsReturnRef.current = true;
+      window.SkytunesAndroidBridge?.openAppSettings?.();
+      return;
+    }
+    try {
+      window.SkytunesAndroidBridge?.requestVisualizerPermission?.();
+      window.setTimeout(() => {
+        recheckVisualizerPermission();
+      }, 450);
+    } catch {
+      // ignore
+    }
+  }, [recheckVisualizerPermission]);
+
+  const dismissVisualizerPrePrompt = useCallback(() => {
+    setVisualizerPrePromptOpen(false);
+  }, []);
+
+  const openAppSettingsForVisualizer = useCallback(() => {
+    setVisualizerPrePromptOpen(false);
+    pendingSettingsReturnRef.current = true;
+    try {
+      window.SkytunesAndroidBridge?.openAppSettings?.();
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setVisualizerScreenOpen = useCallback(
+    (open: boolean) => {
+      visualizerScreenOpenRef.current = open;
+      if (open) {
+        recheckVisualizerPermission();
+      }
+      try {
+        window.SkytunesAndroidBridge?.setVisualizerScreenOpen?.(open);
+      } catch {
+        // ignore
+      }
+    },
+    [recheckVisualizerPermission]
+  );
+
+  const requestNativeVisualizerPermission = useCallback(() => {
+    openVisualizerPermissionFlow();
+  }, [openVisualizerPermissionFlow]);
+
   return {
     ...state,
     analyserRef,
+    nativeFftBinsRef,
     deckARef,
     deckBRef,
     activeDeckRef,
     sleepTimer,
     sleepRemainingSec,
+    detectedOutput,
+    spatializerStatus,
+    nativeEqHardware,
+    activeTrackSpecs,
+    visualizerPermissionGranted,
+    visualizerPermissionStatus,
+    visualizerPrePromptOpen,
+    visualizerInitFailed,
+    visualizerError,
+    requestNativeVisualizerPermission,
+    openVisualizerPermissionFlow,
+    confirmVisualizerSystemPrompt,
+    dismissVisualizerPrePrompt,
+    openAppSettingsForVisualizer,
+    recheckVisualizerPermission,
+    setVisualizerScreenOpen,
+    rescanAudioOutput,
     setSleepTimer,
     playTrack,
     startSmartShuffle,
@@ -1910,7 +2955,9 @@ export function useSkytunesAudio({
     reorderQueue,
     removeFromQueue,
     clearUpcomingQueue,
+    shuffleUpcomingQueue,
     jumpToQueueIndex,
+    updateTrackMetadata,
     resolveTrackStreamUrl,
   };
 }

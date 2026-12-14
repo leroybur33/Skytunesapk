@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.app.DownloadManager;
 import android.app.SearchManager;
+import android.app.UiModeManager;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -14,7 +15,9 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -28,6 +31,7 @@ import android.speech.RecognizerIntent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
@@ -59,11 +63,36 @@ public class MainActivity extends Activity {
     private static final String PENDING_QUEUE_FILE = "pending_native_queue.json";
     private static final int FILE_CHOOSER_REQ_CODE = 2042;
     private static final int VOICE_REQ_CODE = 2043;
+    private static final int LOCAL_FOLDER_REQ_CODE = 2044;
+    private static final int AUTO_SAVE_FOLDER_REQ_CODE = 2045;
+    private static final int VISUALIZER_PERM_REQ_CODE = 2046;
+    private static final String PREF_VISUALIZER_PERM_ASKED = "visualizer_perm_asked";
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileCallback;
     private boolean receiversRegistered = false;
+    private boolean outputReceiverRegistered = false;
     private boolean webPageReady = false;
     private String pendingVoiceQuery = null;
+    private boolean visualizerUiOpen = false;
+    private boolean pendingSettingsReturn = false;
+
+    private final BroadcastReceiver outputRouteReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            final String outputJson = buildAudioOutputStatusJson();
+            final String jsSafe = outputJson.replace("\\", "\\\\").replace("'", "\\'");
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "window.__skytunesOutputChanged && window.__skytunesOutputChanged('" + jsSafe + "');",
+                                null);
+                    }
+                }
+            });
+        }
+    };
 
     private final BroadcastReceiver audioSyncReceiver = new BroadcastReceiver() {
         @Override
@@ -94,6 +123,19 @@ public class MainActivity extends Activity {
                             if (webView != null) {
                                 String js = "window.__skytunesMediaAction && window.__skytunesMediaAction('"
                                         + safeAction + "', " + valueMs + ");";
+                                webView.evaluateJavascript(js, null);
+                            }
+                        }
+                    });
+                }
+            } else if (PlaybackService.BROADCAST_FFT_DATA.equals(action)) {
+                final String binsJson = intent.getStringExtra(PlaybackService.EXTRA_FFT_BINS_JSON);
+                if (binsJson != null && !binsJson.isEmpty()) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (webView != null) {
+                                String js = "window.__skytunesNativeFft && window.__skytunesNativeFft(" + binsJson + ");";
                                 webView.evaluateJavascript(js, null);
                             }
                         }
@@ -155,8 +197,12 @@ public class MainActivity extends Activity {
             svc.setAction(PlaybackService.ACTION_UPDATE_SETTINGS);
             svc.putExtra(PlaybackService.EXTRA_CROSSFADE_SEC, crossfadeSec);
             svc.putExtra(PlaybackService.EXTRA_SHUFFLE, shuffle);
-            svc.putExtra(PlaybackService.EXTRA_SHUFFLE_MODE, shuffleMode != null ? shuffleMode : (shuffle ? "shuffle" : "off"));
-            svc.putExtra(PlaybackService.EXTRA_REPEAT, repeatMode);
+            if (shuffleMode != null && !shuffleMode.isEmpty()) {
+                svc.putExtra(PlaybackService.EXTRA_SHUFFLE_MODE, shuffleMode);
+            }
+            if (repeatMode != null && !repeatMode.isEmpty()) {
+                svc.putExtra(PlaybackService.EXTRA_REPEAT, repeatMode);
+            }
             svc.putExtra(PlaybackService.EXTRA_EQ_ENABLED, eqEnabled);
             svc.putExtra(PlaybackService.EXTRA_EQ_GAINS_JSON, eqGainsJson);
             startAudioServiceSafely(svc, false);
@@ -280,8 +326,34 @@ public class MainActivity extends Activity {
                 return "{\"versionName\":\"" + String.valueOf(info.versionName).replace("\"", "")
                         + "\",\"versionCode\":" + code + "}";
             } catch (Throwable ignored) {
-                return "{\"versionName\":\"1.5.0\",\"versionCode\":17}";
+                return "{\"versionName\":\"1.6.7\",\"versionCode\":34}";
             }
+        }
+
+        @JavascriptInterface
+        public boolean isFireTvDevice() {
+            return isRunningOnFireTvDevice();
+        }
+
+        @JavascriptInterface
+        public String getNativeStreamCacheStats() {
+            return readNativeDiskCacheStatsJson();
+        }
+
+        @JavascriptInterface
+        public void clearNativeStreamCache() {
+            clearNativeDiskCacheFiles();
+            postJsonToLocalServerAsync("/api/native-cache/clear", "{}");
+        }
+
+        @JavascriptInterface
+        public void setNativeStreamCacheConfig(final boolean enabled, final int limitMb) {
+            final int clampedMb = Math.max(50, Math.min(500, limitMb));
+            writeNativeDiskCacheConfigFile(enabled, clampedMb);
+            postJsonToLocalServerAsync(
+                    "/api/native-cache/config",
+                    "{\"enabled\":" + enabled + ",\"limitMb\":" + clampedMb + "}"
+            );
         }
 
         @JavascriptInterface
@@ -290,6 +362,90 @@ public class MainActivity extends Activity {
             svc.setAction(PlaybackService.ACTION_SET_NORMALIZATION);
             svc.putExtra(PlaybackService.EXTRA_NORMALIZATION_ENABLED, enabled);
             startAudioServiceSafely(svc, false);
+        }
+
+        @JavascriptInterface
+        public void setDolbyConfig(final String configJson) {
+            setAudioFxConfig(configJson);
+        }
+
+        @JavascriptInterface
+        public void setAudioFxConfig(final String configJson) {
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_SET_AUDIO_FX_CONFIG);
+            svc.putExtra(PlaybackService.EXTRA_AUDIO_FX_CONFIG_JSON, configJson != null ? configJson : "{}");
+            startAudioServiceSafely(svc, false);
+        }
+
+        @JavascriptInterface
+        public boolean hasVisualizerPermission() {
+            return hasRecordAudioPermission();
+        }
+
+        @JavascriptInterface
+        public String getVisualizerPermissionStatus() {
+            return buildVisualizerPermissionJson();
+        }
+
+        @JavascriptInterface
+        public void setVisualizerScreenOpen(final boolean open) {
+            visualizerUiOpen = open;
+            sendVisualizerActiveToService(open);
+            dispatchVisualizerPermissionToWeb();
+        }
+
+        @JavascriptInterface
+        public void openAppSettings() {
+            pendingSettingsReturn = true;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                        intent.setData(Uri.fromParts("package", getPackageName(), null));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Throwable err1) {
+                        try {
+                            Intent fallback = new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS);
+                            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(fallback);
+                        } catch (Throwable ignored) {
+                            Toast.makeText(MainActivity.this, "Open Android Settings -> Apps -> Skytunes -> Permissions -> Microphone.", Toast.LENGTH_LONG).show();
+                        }
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void requestVisualizerPermission() {
+            if (Build.VERSION.SDK_INT >= 23 && !hasRecordAudioPermission()) {
+                try {
+                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                    prefs.edit().putBoolean(PREF_VISUALIZER_PERM_ASKED, true).apply();
+                } catch (Throwable ignored) {
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Method m = Activity.class.getMethod("requestPermissions", String[].class, int.class);
+                            m.invoke(MainActivity.this, new String[]{"android.permission.RECORD_AUDIO"}, VISUALIZER_PERM_REQ_CODE);
+                        } catch (Throwable ignored) {
+                            dispatchVisualizerPermissionToWeb();
+                        }
+                    }
+                });
+            } else {
+                sendVisualizerRefreshToService();
+                dispatchVisualizerPermissionToWeb();
+            }
+        }
+
+        @JavascriptInterface
+        public String getAudioOutputStatus() {
+            return buildAudioOutputStatusJson();
         }
 
         @JavascriptInterface
@@ -374,6 +530,16 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void saveInstalledApkToDownloads() {
+            saveInstalledApkFileToDownloads();
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstallApkUpdate(final String downloadUrl, final String fileName) {
+            installApkUpdateFromUrl(downloadUrl, fileName);
+        }
+
+        @JavascriptInterface
         public void openExternalUrl(final String url) {
             if (url == null || url.trim().isEmpty()) return;
             runOnUiThread(new Runnable() {
@@ -385,6 +551,64 @@ public class MainActivity extends Activity {
                         startActivity(intent);
                     } catch (Throwable err) {
                         Toast.makeText(MainActivity.this, "Could not open browser link.", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void pickLocalAudioFolder() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (Build.VERSION.SDK_INT < 21) {
+                        dispatchLocalFolderPicked("");
+                        Toast.makeText(MainActivity.this, "Folder picker requires Android 5.0 or higher.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    try {
+                        Intent intent = new Intent("android.intent.action.OPEN_DOCUMENT_TREE");
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                        startActivityForResult(intent, LOCAL_FOLDER_REQ_CODE);
+                    } catch (Throwable err) {
+                        dispatchLocalFolderPicked("");
+                        Toast.makeText(MainActivity.this, "Unable to open device or cloud folder picker.", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String getAutoSaveFolder() {
+            return SkytunesAutoSaveHelper.getFolderInfoJson(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void clearAutoSaveFolder() {
+            SkytunesAutoSaveHelper.clearTreeFolder(MainActivity.this);
+            dispatchAutoSaveFolderPicked();
+        }
+
+        @JavascriptInterface
+        public void pickAutoSaveFolder() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (Build.VERSION.SDK_INT < 21) {
+                        Toast.makeText(MainActivity.this, "Custom save folder requires Android 5.0 or higher.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    try {
+                        Intent intent = new Intent("android.intent.action.OPEN_DOCUMENT_TREE");
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                        startActivityForResult(intent, AUTO_SAVE_FOLDER_REQ_CODE);
+                    } catch (Throwable err) {
+                        Toast.makeText(MainActivity.this, "Unable to open storage folder picker.", Toast.LENGTH_SHORT).show();
                     }
                 }
             });
@@ -442,6 +666,9 @@ public class MainActivity extends Activity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         Window window = getWindow();
+        window.setFlags(
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
         if (Build.VERSION.SDK_INT >= 21) {
             window.setStatusBarColor(Color.parseColor("#080B12"));
             window.setNavigationBarColor(Color.parseColor("#080B12"));
@@ -451,8 +678,13 @@ public class MainActivity extends Activity {
         startAndPingAudioService();
 
         webView = new WebView(this);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        webView.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
         webView.setBackgroundColor(Color.parseColor("#080B12"));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
+        webView.requestFocus();
 
         applyRendererPriority(webView, true);
 
@@ -465,6 +697,14 @@ public class MainActivity extends Activity {
         settings.setAllowContentAccess(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setSupportMultipleWindows(true);
+        setRenderPriorityHigh(settings);
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                Method preRasterMethod = WebSettings.class.getMethod("setOffscreenPreRaster", boolean.class);
+                preRasterMethod.invoke(settings, true);
+            } catch (Throwable ignored) {
+            }
+        }
         String defaultUa = settings.getUserAgentString();
         if (defaultUa != null) {
             settings.setUserAgentString(defaultUa.replace("; wv", "").replace(" wv", ""));
@@ -549,12 +789,27 @@ public class MainActivity extends Activity {
                     return false;
                 }
                 final Dialog oauthDialog = new Dialog(MainActivity.this, android.R.style.Theme_DeviceDefault_NoActionBar);
+                if (oauthDialog.getWindow() != null) {
+                    oauthDialog.getWindow().setFlags(
+                            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+                }
                 final WebView popupWebView = new WebView(MainActivity.this);
+                popupWebView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                applyRendererPriority(popupWebView, true);
                 WebSettings ps = popupWebView.getSettings();
                 ps.setJavaScriptEnabled(true);
                 ps.setDomStorageEnabled(true);
                 ps.setDatabaseEnabled(true);
                 ps.setJavaScriptCanOpenWindowsAutomatically(true);
+                setRenderPriorityHigh(ps);
+                if (Build.VERSION.SDK_INT >= 23) {
+                    try {
+                        Method preRasterMethod = WebSettings.class.getMethod("setOffscreenPreRaster", boolean.class);
+                        preRasterMethod.invoke(ps, true);
+                    } catch (Throwable ignored) {
+                    }
+                }
                 String ua = ps.getUserAgentString();
                 if (ua != null) {
                     ps.setUserAgentString(ua.replace("; wv", "").replace(" wv", ""));
@@ -699,20 +954,30 @@ public class MainActivity extends Activity {
                     InputStream in = conn.getInputStream();
 
                     boolean saved = false;
-                    String savedNotice = "Saved " + safeName + " to Downloads/Skytunes";
+                    String savedNotice = "Saved " + safeName + " to " + SkytunesAutoSaveHelper.getActiveFolderLabel(MainActivity.this);
 
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        saved = writeViaMediaStoreDownloads(in, safeName, effMime);
+                    Uri customDocUri = SkytunesAutoSaveHelper.createDocumentUriInCustomFolder(
+                            MainActivity.this, safeName, effMime);
+                    if (customDocUri != null) {
+                        long written = SkytunesAutoSaveHelper.writeStreamToDocumentUri(
+                                MainActivity.this, customDocUri, in);
+                        saved = written > 0L;
                     }
                     if (!saved) {
-                        File outFile = writeToLegacyDownloads(in, safeName);
-                        if (outFile != null) {
-                            saved = true;
-                            MediaScannerConnection.scanFile(
-                                    MainActivity.this,
-                                    new String[]{outFile.getAbsolutePath()},
-                                    new String[]{effMime},
-                                    null);
+                        savedNotice = "Saved " + safeName + " to Downloads/Skytunes";
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            saved = writeViaMediaStoreDownloads(in, safeName, effMime);
+                        }
+                        if (!saved) {
+                            File outFile = writeToLegacyDownloads(in, safeName);
+                            if (outFile != null) {
+                                saved = true;
+                                MediaScannerConnection.scanFile(
+                                        MainActivity.this,
+                                        new String[]{outFile.getAbsolutePath()},
+                                        new String[]{effMime},
+                                        null);
+                            }
                         }
                     }
 
@@ -940,6 +1205,15 @@ public class MainActivity extends Activity {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private void setRenderPriorityHigh(WebSettings settings) {
+        if (settings == null) return;
+        try {
+            settings.setRenderPriority(WebSettings.RenderPriority.HIGH);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void requestNotificationsIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33) {
             try {
@@ -954,33 +1228,117 @@ public class MainActivity extends Activity {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private String buildAudioOutputStatusJson() {
+        boolean isBluetooth = false;
+        boolean isWired = false;
+        String label = "Device Speakers";
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    AudioDeviceInfo[] devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                    if (devices != null) {
+                        for (AudioDeviceInfo dev : devices) {
+                            int t = dev.getType();
+                            CharSequence productName = dev.getProductName();
+                            String pName = productName != null ? productName.toString().trim() : "";
+                            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                                isBluetooth = true;
+                                label = pName.isEmpty() ? "Bluetooth Audio Connected" : pName;
+                                break;
+                            }
+                            if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                                    || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                                    || t == 22 /* AudioDeviceInfo.TYPE_USB_HEADSET (API 26+) */
+                                    || t == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                                isWired = true;
+                                label = pName.isEmpty() ? "Wired Headphones / DAC" : pName;
+                            }
+                        }
+                    }
+                }
+                if (!isBluetooth && !isWired) {
+                    try {
+                        if (am.isBluetoothA2dpOn()) {
+                            isBluetooth = true;
+                            label = "Bluetooth Audio Connected";
+                        } else if (am.isWiredHeadsetOn()) {
+                            isWired = true;
+                            label = "Wired Headphones";
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String type = isBluetooth ? "bluetooth" : (isWired ? "headphones" : "speaker");
+        String safeLabel = label.replace("\\", "\\\\").replace("\"", "");
+        return "{\"type\":\"" + type + "\",\"label\":\"" + safeLabel + "\",\"isWiredHeadset\":"
+                + isWired + ",\"isBluetoothA2dp\":" + isBluetooth + "}";
+    }
+
     private void registerSyncReceiver() {
-        if (receiversRegistered) return;
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(PlaybackService.BROADCAST_NATIVE_SNAPSHOT);
-        filter.addAction(PlaybackService.BROADCAST_MEDIA_ACTION);
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                Method m = Context.class.getMethod(
-                        "registerReceiver", BroadcastReceiver.class, IntentFilter.class, int.class);
-                // 4 = RECEIVER_NOT_EXPORTED
-                m.invoke(this, audioSyncReceiver, filter, 4);
+        if (!receiversRegistered) {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(PlaybackService.BROADCAST_NATIVE_SNAPSHOT);
+            filter.addAction(PlaybackService.BROADCAST_MEDIA_ACTION);
+            filter.addAction(PlaybackService.BROADCAST_FFT_DATA);
+            if (Build.VERSION.SDK_INT >= 33) {
+                try {
+                    Method m = Context.class.getMethod(
+                            "registerReceiver", BroadcastReceiver.class, IntentFilter.class, int.class);
+                    // 4 = RECEIVER_NOT_EXPORTED
+                    m.invoke(this, audioSyncReceiver, filter, 4);
+                    receiversRegistered = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!receiversRegistered) {
+                registerReceiver(audioSyncReceiver, filter);
                 receiversRegistered = true;
-                return;
+            }
+        }
+        if (!outputReceiverRegistered) {
+            IntentFilter outFilter = new IntentFilter();
+            outFilter.addAction(AudioManager.ACTION_HEADSET_PLUG);
+            outFilter.addAction("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED");
+            outFilter.addAction("android.media.AUDIO_BECOMING_NOISY");
+            if (Build.VERSION.SDK_INT >= 33) {
+                try {
+                    Method m = Context.class.getMethod(
+                            "registerReceiver", BroadcastReceiver.class, IntentFilter.class, int.class);
+                    // 2 = RECEIVER_EXPORTED for system audio/BT broadcasts
+                    m.invoke(this, outputRouteReceiver, outFilter, 2);
+                    outputReceiverRegistered = true;
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                registerReceiver(outputRouteReceiver, outFilter);
+                outputReceiverRegistered = true;
             } catch (Throwable ignored) {
             }
         }
-        registerReceiver(audioSyncReceiver, filter);
-        receiversRegistered = true;
     }
 
     private void unregisterSyncReceiver() {
-        if (!receiversRegistered) return;
-        try {
-            unregisterReceiver(audioSyncReceiver);
-        } catch (Throwable ignored) {
+        if (receiversRegistered) {
+            try {
+                unregisterReceiver(audioSyncReceiver);
+            } catch (Throwable ignored) {
+            }
+            receiversRegistered = false;
         }
-        receiversRegistered = false;
+        if (outputReceiverRegistered) {
+            try {
+                unregisterReceiver(outputRouteReceiver);
+            } catch (Throwable ignored) {
+            }
+            outputReceiverRegistered = false;
+        }
     }
 
     private void shareInstalledApkFile() {
@@ -1004,7 +1362,7 @@ public class MainActivity extends Activity {
                     if (!sourceApk.exists() || !sourceApk.isFile()) {
                         throw new RuntimeException("APK file not accessible");
                     }
-                    String verName = "1.5.0";
+                    String verName = "1.6.7";
                     try {
                         PackageInfo pkg = getPackageManager().getPackageInfo(getPackageName(), 0);
                         if (pkg != null && pkg.versionName != null && !pkg.versionName.trim().isEmpty()) {
@@ -1064,6 +1422,234 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private void dispatchApkInstallStatus(final String state, final String message) {
+        final String safeState = (state == null ? "idle" : state).replace("\"", "");
+        final String safeMessage = (message == null ? "" : message)
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", " ")
+                .replace("\r", " ");
+        final String payload = "{\"state\":\"" + safeState + "\",\"message\":\"" + safeMessage + "\"}";
+        final String jsSafe = payload.replace("\\", "\\\\").replace("'", "\\'");
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "window.__skytunesApkInstallStatus && window.__skytunesApkInstallStatus('" + jsSafe + "');",
+                            null);
+                }
+            }
+        });
+    }
+
+    private void installApkUpdateFromUrl(final String rawDownloadUrl, final String rawFileName) {
+        final String resolvedUrl = resolveLocalLoopbackUrl(rawDownloadUrl != null ? rawDownloadUrl.trim() : "");
+        if (resolvedUrl.isEmpty()) {
+            dispatchApkInstallStatus("error", "Missing APK update URL.");
+            return;
+        }
+        final String safeName = sanitizeLocalFileName(rawFileName, "Skytunes-update.apk");
+        dispatchApkInstallStatus("downloading", "Downloading " + safeName + " in-app...");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                FileOutputStream fos = null;
+                try {
+                    File apkDir = new File(getCacheDir(), "shared-apk");
+                    if (!apkDir.exists()) apkDir.mkdirs();
+                    File target = new File(apkDir, safeName);
+                    File tempTarget = new File(apkDir, safeName + ".part");
+
+                    String currentUrl = resolvedUrl;
+                    for (int hop = 0; hop < 6; hop++) {
+                        conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(10000);
+                        conn.setReadTimeout(30000);
+                        int code = conn.getResponseCode();
+                        if (code >= 300 && code < 400) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (loc == null || loc.trim().isEmpty()) {
+                                throw new RuntimeException("Broken redirect during APK download");
+                            }
+                            currentUrl = new URL(new URL(currentUrl), loc.trim()).toString();
+                            continue;
+                        }
+                        if (code < 200 || code >= 300) {
+                            throw new RuntimeException("HTTP " + code);
+                        }
+                        break;
+                    }
+                    if (conn == null) {
+                        throw new RuntimeException("Too many redirects fetching APK");
+                    }
+
+                    String ct = conn.getContentType();
+                    if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                        throw new RuntimeException("Update server returned HTML instead of APK package");
+                    }
+
+                    InputStream in = conn.getInputStream();
+                    byte[] header = new byte[4];
+                    int headerRead = 0;
+                    while (headerRead < 4) {
+                        int r = in.read(header, headerRead, 4 - headerRead);
+                        if (r < 0) break;
+                        headerRead += r;
+                    }
+                    if (headerRead < 2 || header[0] != 'P' || header[1] != 'K') {
+                        throw new RuntimeException("Downloaded file is not a valid Android APK package");
+                    }
+
+                    fos = new FileOutputStream(tempTarget, false);
+                    fos.write(header, 0, headerRead);
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                    }
+                    fos.flush();
+                    fos.close();
+                    fos = null;
+
+                    if (target.exists()) target.delete();
+                    if (!tempTarget.renameTo(target)) {
+                        throw new RuntimeException("Failed to finalize APK package file");
+                    }
+
+                    final Uri contentUri = Uri.parse(
+                            "content://" + SkytunesShareProvider.AUTHORITY + "/apk/" + Uri.encode(safeName));
+                    dispatchApkInstallStatus("ready", "Launching Android installer for " + safeName + "...");
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                                startActivity(installIntent);
+                            } catch (Throwable err1) {
+                                try {
+                                    Intent fallbackInstall = new Intent("android.intent.action.INSTALL_PACKAGE");
+                                    fallbackInstall.setData(contentUri);
+                                    fallbackInstall.putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true);
+                                    fallbackInstall.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                                    startActivity(fallbackInstall);
+                                } catch (Throwable err2) {
+                                    dispatchApkInstallStatus("error", "Opening browser to finish APK install...");
+                                    try {
+                                        Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(resolvedUrl));
+                                        browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        startActivity(browserIntent);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        }
+                    });
+                } catch (final Throwable err) {
+                    dispatchApkInstallStatus("error", "Update failed: " + err.getMessage());
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, "APK update failed: " + err.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                } finally {
+                    if (fos != null) {
+                        try {
+                            fos.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        }).start();
+    }
+
+    private void saveInstalledApkFileToDownloads() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Toast.makeText(MainActivity.this, "Saving Skytunes APK to Downloads...", Toast.LENGTH_SHORT).show();
+            }
+        });
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                FileInputStream fis = null;
+                try {
+                    ApplicationInfo appInfo = getApplicationInfo();
+                    if (appInfo == null || appInfo.publicSourceDir == null) {
+                        throw new RuntimeException("Installed APK path unavailable");
+                    }
+                    File sourceApk = new File(appInfo.publicSourceDir);
+                    if (!sourceApk.exists() || !sourceApk.isFile()) {
+                        throw new RuntimeException("APK file not accessible");
+                    }
+                    String verName = "1.6.7";
+                    try {
+                        PackageInfo pkg = getPackageManager().getPackageInfo(getPackageName(), 0);
+                        if (pkg != null && pkg.versionName != null && !pkg.versionName.trim().isEmpty()) {
+                            verName = pkg.versionName.trim();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    final String apkFileName = sanitizeLocalFileName("Skytunes-v" + verName + ".apk", "Skytunes.apk");
+                    final String apkMime = "application/vnd.android.package-archive";
+                    fis = new FileInputStream(sourceApk);
+
+                    boolean saved = false;
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        saved = writeViaMediaStoreDownloads(fis, apkFileName, apkMime);
+                    }
+                    if (!saved) {
+                        try { fis.close(); } catch (Throwable ignored) {}
+                        fis = new FileInputStream(sourceApk);
+                        File outFile = writeToLegacyDownloads(fis, apkFileName);
+                        if (outFile != null) {
+                            saved = true;
+                            MediaScannerConnection.scanFile(
+                                    MainActivity.this,
+                                    new String[]{outFile.getAbsolutePath()},
+                                    new String[]{apkMime},
+                                    null);
+                        }
+                    }
+                    final String msg = saved
+                            ? "Saved " + apkFileName + " to Downloads/Skytunes"
+                            : "Could not write APK to Downloads folder";
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                } catch (final Throwable err) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, "APK save failed: " + err.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                } finally {
+                    if (fis != null) {
+                        try {
+                            fis.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }).start();
+    }
+
     private void dispatchVoiceTranscriptToWeb(final String rawTranscript) {
         final String safe = (rawTranscript == null ? "" : rawTranscript)
                 .replace("\\", "\\\\")
@@ -1097,8 +1683,72 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void dispatchLocalFolderPicked(final String rawTreeUri) {
+        final String safe = (rawTreeUri == null ? "" : rawTreeUri)
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "")
+                .replace("\r", "")
+                .trim();
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript("window.__skytunesLocalFolderPicked && window.__skytunesLocalFolderPicked('" + safe + "');", null);
+                }
+            }
+        });
+    }
+
+    private void dispatchAutoSaveFolderPicked() {
+        final String infoJson = SkytunesAutoSaveHelper.getFolderInfoJson(this)
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "")
+                .replace("\r", "");
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "window.__skytunesAutoSaveFolderPicked && window.__skytunesAutoSaveFolderPicked('" + infoJson + "');",
+                            null);
+                }
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == AUTO_SAVE_FOLDER_REQ_CODE) {
+            if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(
+                            treeUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Throwable ignored) {
+                }
+                SkytunesAutoSaveHelper.saveTreeFolder(this, treeUri);
+            }
+            dispatchAutoSaveFolderPicked();
+            return;
+        }
+        if (requestCode == LOCAL_FOLDER_REQ_CODE) {
+            String pickedTree = "";
+            if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(
+                            treeUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Throwable ignored) {
+                }
+                pickedTree = treeUri.toString();
+            }
+            dispatchLocalFolderPicked(pickedTree);
+            return;
+        }
         if (requestCode == VOICE_REQ_CODE) {
             String transcript = "";
             if (resultCode == Activity.RESULT_OK && data != null) {
@@ -1136,6 +1786,105 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
+    private boolean hasRecordAudioPermission() {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        try {
+            Method m = Context.class.getMethod("checkSelfPermission", String.class);
+            Object res = m.invoke(this, "android.permission.RECORD_AUDIO");
+            return (res instanceof Integer) && ((Integer) res) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean shouldShowRecordAudioRationale() {
+        if (Build.VERSION.SDK_INT < 23) return false;
+        try {
+            Method m = Activity.class.getMethod("shouldShowRequestPermissionRationale", String.class);
+            Object res = m.invoke(this, "android.permission.RECORD_AUDIO");
+            return (res instanceof Boolean) && ((Boolean) res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private String buildVisualizerPermissionJson() {
+        boolean granted = hasRecordAudioPermission();
+        boolean askedBefore = false;
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            askedBefore = prefs.getBoolean(PREF_VISUALIZER_PERM_ASKED, false);
+        } catch (Throwable ignored) {
+        }
+        boolean shouldShow = !granted && shouldShowRecordAudioRationale();
+        if (shouldShow && !askedBefore) {
+            askedBefore = true;
+        }
+        String status;
+        if (granted) {
+            status = "granted";
+        } else if (!askedBefore) {
+            status = "prompt_required";
+        } else if (shouldShow) {
+            status = "denied";
+        } else {
+            status = "permanently_denied";
+        }
+        return "{\"granted\":" + granted
+                + ",\"askedBefore\":" + askedBefore
+                + ",\"shouldShowRationale\":" + shouldShow
+                + ",\"status\":\"" + status + "\"}";
+    }
+
+    private void dispatchVisualizerPermissionToWeb() {
+        final String permJson = buildVisualizerPermissionJson();
+        final String jsSafe = permJson.replace("\\", "\\\\").replace("'", "\\'");
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "window.__skytunesVisualizerPermChanged && window.__skytunesVisualizerPermChanged('" + jsSafe + "');",
+                            null);
+                }
+            }
+        });
+    }
+
+    private void sendVisualizerActiveToService(boolean active) {
+        try {
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_SET_VISUALIZER_ACTIVE);
+            svc.putExtra(PlaybackService.EXTRA_VISUALIZER_ACTIVE, active);
+            startAudioServiceSafely(svc, false);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void sendVisualizerRefreshToService() {
+        try {
+            Intent svc = new Intent(MainActivity.this, PlaybackService.class);
+            svc.setAction(PlaybackService.ACTION_REFRESH_VISUALIZER);
+            startAudioServiceSafely(svc, false);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == VISUALIZER_PERM_REQ_CODE) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().putBoolean(PREF_VISUALIZER_PERM_ASKED, true).apply();
+            } catch (Throwable ignored) {
+            }
+            dispatchVisualizerPermissionToWeb();
+            sendVisualizerRefreshToService();
+            sendSyncRequestToService();
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -1158,6 +1907,12 @@ public class MainActivity extends Activity {
             webView.onResume();
             webView.resumeTimers();
         }
+        pendingSettingsReturn = false;
+        if (visualizerUiOpen) {
+            sendVisualizerActiveToService(true);
+        }
+        sendVisualizerRefreshToService();
+        dispatchVisualizerPermissionToWeb();
         sendSyncRequestToService();
     }
 
@@ -1173,6 +1928,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         unregisterSyncReceiver();
+        sendVisualizerActiveToService(false);
         if (webView != null) {
             // Allow OS to reclaim WebView memory first when user opens heavy apps, leaving :audio untouched
             applyRendererPriority(webView, false);
@@ -1198,5 +1954,121 @@ public class MainActivity extends Activity {
             webView = null;
         }
         super.onDestroy();
+    }
+
+    private File getNativeStreamCacheDir() {
+        File dir = new File(getCacheDir(), "skytunes-stream-cache");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private String readNativeDiskCacheStatsJson() {
+        try {
+            File dir = getNativeStreamCacheDir();
+            File[] files = dir.listFiles();
+            long totalBytes = 0L;
+            int trackCount = 0;
+            StringBuilder ids = new StringBuilder("[");
+            if (files != null) {
+                for (File f : files) {
+                    if (f != null && f.isFile() && f.getName().endsWith(".audio") && f.length() > 0L) {
+                        totalBytes += f.length();
+                        if (trackCount > 0) ids.append(',');
+                        String name = f.getName();
+                        String cleanId = name.substring(0, name.length() - ".audio".length()).replace("\"", "");
+                        ids.append('"').append(cleanId).append('"');
+                        trackCount++;
+                    }
+                }
+            }
+            ids.append(']');
+            return "{\"totalBytes\":" + totalBytes + ",\"trackCount\":" + trackCount + ",\"cachedTrackIds\":" + ids.toString() + "}";
+        } catch (Throwable ignored) {
+            return "{\"totalBytes\":0,\"trackCount\":0,\"cachedTrackIds\":[]}";
+        }
+    }
+
+    private void clearNativeDiskCacheFiles() {
+        try {
+            File dir = getNativeStreamCacheDir();
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f != null && f.isFile() && (f.getName().endsWith(".audio") || f.getName().endsWith(".tmp"))) {
+                        f.delete();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void writeNativeDiskCacheConfigFile(boolean enabled, int limitMb) {
+        FileOutputStream fos = null;
+        try {
+            File cfg = new File(getNativeStreamCacheDir(), "config.json");
+            fos = new FileOutputStream(cfg, false);
+            String json = "{\"enabled\":" + enabled + ",\"limitMb\":" + limitMb + "}";
+            fos.write(json.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+        } catch (Throwable ignored) {
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void postJsonToLocalServerAsync(final String path, final String jsonBody) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    String target = resolveLocalLoopbackUrl(path);
+                    conn = (HttpURLConnection) new URL(target).openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(2500);
+                    conn.setReadTimeout(3000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setDoOutput(true);
+                    OutputStream os = conn.getOutputStream();
+                    os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    conn.getResponseCode();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        }).start();
+    }
+
+    private boolean isRunningOnFireTvDevice() {
+        try {
+            String mfg = Build.MANUFACTURER != null ? Build.MANUFACTURER.toLowerCase(Locale.US) : "";
+            String model = Build.MODEL != null ? Build.MODEL.toUpperCase(Locale.US) : "";
+            String product = Build.PRODUCT != null ? Build.PRODUCT.toLowerCase(Locale.US) : "";
+            if (mfg.contains("amazon") && (model.startsWith("AFT") || model.contains("FIRE") || product.contains("mantis") || product.contains("sheldon") || product.contains("kara"))) {
+                return true;
+            }
+            if (getPackageManager().hasSystemFeature("amazon.hardware.fire_tv")) {
+                return true;
+            }
+            UiModeManager um = (UiModeManager) getSystemService(Context.UI_MODE_SERVICE);
+            if (um != null && um.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) {
+                return true;
+            }
+            if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 }

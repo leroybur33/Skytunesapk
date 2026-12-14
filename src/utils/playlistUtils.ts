@@ -28,7 +28,7 @@ export const DEFAULT_VIEW_STATE: SavedViewState = {
   lastQueueTrackIds: [],
 };
 
-const VALID_TABS: readonly AppTab[] = ['library', 'playlists', 'extractor', 'activity', 'settings'];
+const VALID_TABS: readonly AppTab[] = ['library', 'search', 'playlists', 'extractor', 'activity', 'settings'];
 const VALID_SORT_MODES: readonly LibrarySortMode[] = [
   'default',
   'title-asc',
@@ -156,13 +156,16 @@ export function filterOutBuiltinSamples(
   playlists: Playlist[];
 } {
   const cleanFolders = folders.filter(
-    (f) => f.id !== SAMPLE_FOLDER_ID && !f.isBuiltin
+    (f) => f.id !== SAMPLE_FOLDER_ID && !f.isBuiltin && !f.isSessionOnly
   );
+  const validFolderIds = new Set(cleanFolders.map((f) => f.id));
   const cleanTracks = tracks.filter(
     (t) =>
       t.folderId !== SAMPLE_FOLDER_ID &&
       t.sourceType !== 'station-relay' &&
-      !SAMPLE_TRACK_IDS.has(t.id)
+      !SAMPLE_TRACK_IDS.has(t.id) &&
+      !t.streamUrl.startsWith('blob:') &&
+      (validFolderIds.size === 0 || validFolderIds.has(t.folderId) || t.sourceType !== 'local-folder')
   );
   const cleanPlaylists = playlists
     .map((pl) => ({

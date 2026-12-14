@@ -66,17 +66,32 @@ export async function listUserDriveFolders(accessToken: string): Promise<DriveFo
   const query = encodeURIComponent(
     "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
   );
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&orderBy=modifiedTime desc&pageSize=50`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
+  const folders: DriveFolderItem[] = [];
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < 20; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${query}&fields=nextPageToken,files(id,name)&orderBy=modifiedTime desc&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true${tokenParam}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to list Drive folders (${res.status})`);
     }
-  );
-  if (!res.ok) {
-    throw new Error(`Failed to list Drive folders (${res.status})`);
+    const data = (await res.json()) as {
+      files?: DriveFolderItem[];
+      nextPageToken?: string;
+    };
+    if (data.files && data.files.length > 0) {
+      folders.push(...data.files);
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
   }
-  const data = (await res.json()) as { files?: DriveFolderItem[] };
-  return data.files ?? [];
+
+  return folders;
 }
 
 export interface DriveAudioFileMeta {
@@ -92,19 +107,38 @@ export async function listAudioFilesInDriveFolder(
 ): Promise<DriveAudioFileMeta[]> {
   const safeId = folderId.replace(/[^a-zA-Z0-9_-]/g, '');
   const query = encodeURIComponent(
-    `'${safeId}' in parents and trashed = false and (mimeType contains 'audio/' or name contains '.mp3' or name contains '.m4a' or name contains '.wav' or name contains '.flac' or name contains '.ogg')`
+    `'${safeId}' in parents and trashed = false and (mimeType contains 'audio/' or name contains '.mp3' or name contains '.m4a' or name contains '.wav' or name contains '.flac' or name contains '.ogg' or name contains '.opus' or name contains '.aac')`
   );
-  const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name,mimeType,size)&orderBy=name&pageSize=100`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
+
+  const allFiles: DriveAudioFileMeta[] = [];
+  const seenIds = new Set<string>();
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < 50; page++) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${query}&fields=nextPageToken,files(id,name,mimeType,size)&orderBy=name&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${tokenParam}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to list folder audio files (${res.status})`);
     }
-  );
-  if (!res.ok) {
-    throw new Error(`Failed to list folder audio files (${res.status})`);
+    const data = (await res.json()) as {
+      files?: DriveAudioFileMeta[];
+      nextPageToken?: string;
+    };
+    for (const file of data.files ?? []) {
+      if (!file?.id || seenIds.has(file.id)) continue;
+      seenIds.add(file.id);
+      allFiles.push(file);
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
   }
-  const data = (await res.json()) as { files?: DriveAudioFileMeta[] };
-  return data.files ?? [];
+
+  return allFiles;
 }
 
 export async function createUserDriveFolder(

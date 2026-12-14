@@ -67,18 +67,34 @@ export function extractDriveFileId(input: string): string | null {
   return null;
 }
 
+const TITLE_NOISE_BRACKETS_RE =
+  /\s*[\[(](?:[^\]\)]*(?:official|audio|video|lyric|lyrics|visualizer|hd|hq|4k|explicit|clean|remaster(?:ed)?|kbps|mp3|m4a|flac|public\s+drive|drive\s+folder|y2mate|ytmate)[^\]\)]*)[\])]/gi;
+const DRIVE_BOILERPLATE_RE =
+  /\b(?:public\s+drive\s+(?:folder|archive)|google\s+drive\s*(?:picker|folder|archive)?|drive\s+(?:stream|archive)|y2mate\.com|ytmate)\b/gi;
+
 export function cleanTrackMetadata(fileName: string): { title: string; artist: string } {
   const withoutExt = fileName.replace(AUDIO_EXTENSION_RE, '').trim();
-  const normalized = withoutExt.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  const normalized = withoutExt
+    .replace(/_/g, ' ')
+    .replace(TITLE_NOISE_BRACKETS_RE, '')
+    .replace(DRIVE_BOILERPLATE_RE, ' ')
+    .replace(/^\d{1,2}\s*[.)_-]+\s+(?=\S)/, '')
+    .replace(/\s*-\s*\d{2,3}\s*kbps\b/gi, '')
+    .replace(/^[\s\-_|]+|[\s\-_|]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
   const dashIdx = normalized.indexOf(' - ');
   if (dashIdx > 0 && dashIdx < normalized.length - 3) {
+    const artistPart = normalized.slice(0, dashIdx).trim();
+    const titlePart = normalized.slice(dashIdx + 3).trim();
     return {
-      artist: normalized.slice(0, dashIdx).trim(),
-      title: normalized.slice(dashIdx + 3).trim(),
+      artist: artistPart || 'Unknown Artist',
+      title: titlePart || normalized || 'Untitled Track',
     };
   }
   return {
-    artist: 'Public Drive Archive',
+    artist: 'Unknown Artist',
     title: normalized || 'Untitled Track',
   };
 }

@@ -25,6 +25,9 @@ import {
   dbToLinearGain,
   EQ_BANDS,
   evaluateTrackFailureSkip,
+  generateSoftClipCurve,
+  NORMALIZATION_HEADROOM_LINEAR,
+  TRUE_PEAK_LIMITER_CEILING_DB,
 } from '../utils/audioMath';
 import {
   evaluateAudioHeartbeat,
@@ -436,6 +439,7 @@ export function useSkytunesAudio({
   const gainARef = useRef<GainNode | null>(null);
   const gainBRef = useRef<GainNode | null>(null);
   const preampGainRef = useRef<GainNode | null>(null);
+  const headroomGainRef = useRef<GainNode | null>(null);
   const bassBoostFilterRef = useRef<BiquadFilterNode | null>(null);
   const spatialLLGainRef = useRef<GainNode | null>(null);
   const spatialLRGainRef = useRef<GainNode | null>(null);
@@ -448,6 +452,7 @@ export function useSkytunesAudio({
   const compressorRef = useRef<DynamicsCompressorNode | null>(null);
   const makeupGainRef = useRef<GainNode | null>(null);
   const safetyLimiterRef = useRef<DynamicsCompressorNode | null>(null);
+  const softClipperRef = useRef<WaveShaperNode | null>(null);
   const sleepFadeGainRef = useRef<GainNode | null>(null);
   const pannerRef = useRef<StereoPannerNode | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
@@ -752,6 +757,11 @@ export function useSkytunesAudio({
       preampGain.gain.value = eqEnabledRef.current ? dbToLinearGain(eqPreampDbRef.current) : 1;
       preampGainRef.current = preampGain;
 
+      // Requirement 2: Dedicated -6 dB headroom stage before EQ/bass boost/effects
+      const headroomGain = ctx.createGain();
+      headroomGain.gain.value = volumeNormRef.current ? NORMALIZATION_HEADROOM_LINEAR : 1.0;
+      headroomGainRef.current = headroomGain;
+
       const filters: BiquadFilterNode[] = EQ_BANDS.map((band, index) => {
         const filter = ctx.createBiquadFilter();
         if (index === 0) filter.type = 'lowshelf';
@@ -771,29 +781,26 @@ export function useSkytunesAudio({
       bassBoostFilter.gain.value = Number.isFinite(fx.subBassDb) ? fx.subBassDb : 0;
       bassBoostFilterRef.current = bassBoostFilter;
 
-      const initThreshold = Math.min(
-        -0.5,
-        Number.isFinite(fx.levelerThresholdDb) ? fx.levelerThresholdDb : -0.5
-      );
-      const initRatio = Math.max(
-        1.0,
-        Number.isFinite(fx.levelerRatio) ? fx.levelerRatio : 1.0
-      );
+      // Requirement 4: Tune compressor to sane broadcast values (-14 dB threshold, 2.5:1 ratio, 10 dB knee)
+      // Requirement 3: 8 ms attack and 200 ms release for smooth transparent leveling without pumping or transient crackle
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = volumeNormRef.current ? -14.0 : -0.5;
+      compressor.knee.value = volumeNormRef.current ? 10.0 : 0.0;
+      compressor.ratio.value = volumeNormRef.current ? 2.5 : 1.0;
+      compressor.attack.value = 0.008; // 8 ms smooth attack (no transient crackle)
+      compressor.release.value = 0.20; // 200 ms smooth release (no pumping)
+      compressorRef.current = compressor;
+
       const trackNorm = calculateNormalizationGainDb({
         enabled: Boolean(volumeNormRef.current),
         trackGainDb: stateRef.current.currentTrack?.audioSpecs?.replayGainDb,
         trackPeak: stateRef.current.currentTrack?.audioSpecs?.replayGainPeak,
         preampDb: eqPreampDbRef.current,
       });
-      const initMakeup = volumeNormRef.current ? trackNorm.linearGain : 1.0;
-
-      const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.value = initThreshold;
-      compressor.knee.value = initRatio > 1 ? 18 : 0;
-      compressor.ratio.value = initRatio;
-      compressor.attack.value = 0.004;
-      compressor.release.value = 0.22;
-      compressorRef.current = compressor;
+      // Requirement 2: Cap makeup gain at +6 dB max (linear <= 1.9953)
+      const initMakeup = volumeNormRef.current
+        ? Math.max(0.25, Math.min(1.9953, trackNorm.linearGain))
+        : 1.0;
 
       const makeupGain = ctx.createGain();
       makeupGain.gain.value = initMakeup;
@@ -838,14 +845,20 @@ export function useSkytunesAudio({
       crossfeedGainLRef.current = crossfeedGainL;
       crossfeedGainRRef.current = crossfeedGainR;
 
-      // Soft peak guard limiter prevents digital distortion on heavy bass/EDM EQ + Dolby + Preamp boosts
+      // Requirement 1: True-peak limiter after normalization (ceiling -1 dB) with soft clipping
       const safetyLimiter = ctx.createDynamicsCompressor();
-      safetyLimiter.threshold.value = -1.5;
-      safetyLimiter.knee.value = 6;
-      safetyLimiter.ratio.value = 12;
-      safetyLimiter.attack.value = 0.002;
-      safetyLimiter.release.value = 0.12;
+      safetyLimiter.threshold.value = TRUE_PEAK_LIMITER_CEILING_DB; // -1.0 dBFS
+      safetyLimiter.knee.value = 2.0;
+      safetyLimiter.ratio.value = 20.0; // Brickwall limiting ratio
+      safetyLimiter.attack.value = 0.001; // 1 ms fast peak catch
+      safetyLimiter.release.value = 0.060; // 60 ms smooth recovery
       safetyLimiterRef.current = safetyLimiter;
+
+      // Soft-clipping WaveShaperNode prevents output from ever exceeding 0 dBFS
+      const softClipper = ctx.createWaveShaper();
+      softClipper.curve = generateSoftClipCurve(4096, TRUE_PEAK_LIMITER_CEILING_DB, -3.0) as unknown as Float32Array<ArrayBuffer>;
+      softClipper.oversample = '4x';
+      softClipperRef.current = softClipper;
 
       const sleepFadeGain = ctx.createGain();
       sleepFadeGain.gain.value = 1.0;
@@ -871,7 +884,9 @@ export function useSkytunesAudio({
       srcB.connect(gainB);
       gainA.connect(preampGain);
       gainB.connect(preampGain);
-      preampGain.connect(filters[0]);
+      // Requirement 2: -6 dB headroom stage before EQ/bass boost/effects
+      preampGain.connect(headroomGain);
+      headroomGain.connect(filters[0]);
       for (let i = 0; i < filters.length - 1; i++) {
         filters[i].connect(filters[i + 1]);
       }
@@ -897,8 +912,10 @@ export function useSkytunesAudio({
       crossfeedGainL.connect(merger, 0, 1); // L -> R crossfeed
       crossfeedGainR.connect(merger, 0, 0); // R -> L crossfeed
 
+      // Requirement 1: True-peak limiter + soft clipper
       merger.connect(safetyLimiter);
-      safetyLimiter.connect(sleepFadeGain);
+      safetyLimiter.connect(softClipper);
+      softClipper.connect(sleepFadeGain);
       if (panner) {
         sleepFadeGain.connect(panner);
         panner.connect(analyser);
@@ -983,8 +1000,13 @@ export function useSkytunesAudio({
         preampGainRef.current.gain.setTargetAtTime(
           eqEnabled ? dbToLinearGain(eqPreampDb) : 1,
           now,
-          0.03
+          0.04
         );
+      }
+      if (headroomGainRef.current) {
+        // Requirement 2: Dedicated -6 dB headroom stage before EQ/bass boost/effects
+        const targetHeadroom = volumeNormalization ? NORMALIZATION_HEADROOM_LINEAR : 1.0;
+        headroomGainRef.current.gain.setTargetAtTime(targetHeadroom, now, 0.04);
       }
       if (bassBoostFilterRef.current) {
         bassBoostFilterRef.current.gain.setTargetAtTime(
@@ -1024,13 +1046,23 @@ export function useSkytunesAudio({
         pannerRef.current.pan.setTargetAtTime(clampStereoBalance(stereoBalance), now, 0.03);
       }
       if (compressorRef.current && makeupGainRef.current) {
-        const safeThreshold = volumeNormalization ? -18 : -0.5;
-        const safeRatio = volumeNormalization ? 4.0 : 1.0;
-        const safeMakeup = volumeNormalization ? Math.max(0.25, Math.min(2.0, normCalc.linearGain)) : 1.0;
+        // Requirement 4: Tune compressor threshold, ratio, knee to sane broadcast values
+        const safeThreshold = volumeNormalization ? -14.0 : -0.5;
+        const safeRatio = volumeNormalization ? 2.5 : 1.0;
+        const safeKnee = volumeNormalization ? 10.0 : 0.0;
+        // Requirement 2: Cap normalization boost at +6 dB max (linear <= 1.9953)
+        // Requirement 3: Smooth attack/release transitions without transient crackle
+        const safeMakeup = volumeNormalization
+          ? Math.max(0.25, Math.min(1.9953, normCalc.linearGain))
+          : 1.0;
         compressorRef.current.threshold.setTargetAtTime(safeThreshold, now, 0.04);
         compressorRef.current.ratio.setTargetAtTime(safeRatio, now, 0.04);
-        compressorRef.current.knee.setTargetAtTime(safeRatio > 1 ? 18 : 0, now, 0.04);
+        compressorRef.current.knee.setTargetAtTime(safeKnee, now, 0.04);
         makeupGainRef.current.gain.setTargetAtTime(safeMakeup, now, 0.04);
+      }
+      if (safetyLimiterRef.current) {
+        // Requirement 1: True-peak limiter ceiling -1 dB
+        safetyLimiterRef.current.threshold.setTargetAtTime(TRUE_PEAK_LIMITER_CEILING_DB, now, 0.04);
       }
     }
 

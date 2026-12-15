@@ -321,18 +321,68 @@ export function computeCrossfadeSchedule(
   };
 }
 
+export const NORMALIZATION_MAX_BOOST_DB = 6.0;
+export const NORMALIZATION_HEADROOM_DB = -6.0;
+export const NORMALIZATION_HEADROOM_LINEAR = 0.501187; // 10^(-6/20)
+export const TRUE_PEAK_LIMITER_CEILING_DB = -1.0;
+export const TRUE_PEAK_LIMITER_CEILING_LINEAR = 0.891251; // 10^(-1/20)
+export const SANE_LOUDNESS_ENHANCER_MB = 180; // Sane tuned LoudnessEnhancer target (+1.8 dB)
+export const MAX_LOUDNESS_ENHANCER_MB = 600; // Capped at +6.0 dB max
+
 export interface NormalizationGainResult {
   appliedGainDb: number;
   linearGain: number;
   loudnessEnhancerMb: number;
   limiterCeilingDb: number;
   clippedLimited: boolean;
+  headroomDb: number;
+  headroomLinear: number;
 }
 
 /**
- * ReplayGain-style normalization gain calculation with hard peak-safety ceiling.
- * Uses track ReplayGain tags when present, otherwise applies gentle -14 LUFS loudness compensation
- * for LoudnessEnhancer (Android) and DynamicsCompressor + Gain (Web Audio).
+ * Studio soft-clipping transfer function with true-peak ceiling (-1.0 dBFS / 0.89125).
+ * Below knee (-3.0 dBFS / 0.7079), function is strictly 100% linear (zero distortion).
+ * Between knee and ceiling, uses continuous C1 hyperbolic tangent curve.
+ * Output mathematically NEVER exceeds ceilingDb (and never exceeds 0 dBFS / 1.0).
+ */
+export function softClipSample(
+  sample: number,
+  ceilingDb = TRUE_PEAK_LIMITER_CEILING_DB,
+  kneeDb = -3.0
+): number {
+  if (!Number.isFinite(sample)) return 0;
+  const ceiling = Math.pow(10, ceilingDb / 20); // ~0.89125 for -1 dB
+  const knee = Math.pow(10, kneeDb / 20);       // ~0.70795 for -3 dB
+  const abs = Math.abs(sample);
+  if (abs <= knee) {
+    return sample;
+  }
+  const diff = ceiling - knee;
+  const saturated = knee + diff * Math.tanh((abs - knee) / diff);
+  return (sample < 0 ? -1 : 1) * Math.min(ceiling, saturated);
+}
+
+/**
+ * Generates an anti-aliased soft-clipping curve table for Web Audio WaveShaperNode.
+ * Output samples are strictly bounded to [-ceiling, ceiling] where ceiling = 10^(ceilingDb / 20) <= 0.89125 (-1 dBFS).
+ */
+export function generateSoftClipCurve(
+  sampleCount = 4096,
+  ceilingDb = TRUE_PEAK_LIMITER_CEILING_DB,
+  kneeDb = -3.0
+): Float32Array {
+  const curve = new Float32Array(sampleCount);
+  const half = (sampleCount - 1) / 2;
+  for (let i = 0; i < sampleCount; i++) {
+    const x = (i - half) / half; // ranges from -1.0 to +1.0
+    curve[i] = Math.abs(x) < 1e-9 ? 0 : softClipSample(x, ceilingDb, kneeDb);
+  }
+  return curve;
+}
+
+/**
+ * ReplayGain-style normalization gain calculation with true-peak safety ceiling and -6 dB headroom stage.
+ * Uses track ReplayGain tags when present, capped at +6 dB max boost with -6 dB headroom before EQ/effects.
  */
 export function calculateNormalizationGainDb(input: {
   enabled: boolean;
@@ -351,21 +401,27 @@ export function calculateNormalizationGainDb(input: {
       loudnessEnhancerMb: 0,
       limiterCeilingDb: 0,
       clippedLimited: false,
+      headroomDb: 0,
+      headroomLinear: 1.0,
     };
   }
 
   const targetLufs = Number.isFinite(input.targetLufs) ? Number(input.targetLufs) : -14;
-  const maxBoostDb = Number.isFinite(input.maxBoostDb) ? Math.max(0, Number(input.maxBoostDb)) : 6;
-  const maxCutDb = Number.isFinite(input.maxCutDb) ? Math.min(0, Number(input.maxCutDb)) : -12;
+  // Requirement 2: Cap normalization boost at +6 dB max
+  const maxBoostDb = Number.isFinite(input.maxBoostDb)
+    ? Math.min(NORMALIZATION_MAX_BOOST_DB, Math.max(0, Number(input.maxBoostDb)))
+    : NORMALIZATION_MAX_BOOST_DB;
+  const maxCutDb = Number.isFinite(input.maxCutDb) ? Math.min(0, Number(input.maxCutDb)) : -12.0;
   const preampDb = clampEqGain(input.preampDb ?? 0);
 
-  let desiredDb = 3.0; // Default conservative LoudnessEnhancer boost when track lacks RG metadata
+  // Requirement 4: Tune target gain to sane values, not max (+1.8 dB default conservative boost instead of +3 to +8 dB)
+  let desiredDb = 1.8;
   if (Number.isFinite(input.trackGainDb)) {
     desiredDb = Number(input.trackGainDb) + preampDb;
   } else if (Number.isFinite(input.measuredIntegratedLufs)) {
     desiredDb = targetLufs - Number(input.measuredIntegratedLufs) + preampDb;
   } else {
-    desiredDb = 3.0 + preampDb * 0.5;
+    desiredDb = 1.8 + preampDb * 0.3;
   }
 
   let boundedDb = Math.max(maxCutDb, Math.min(maxBoostDb, desiredDb));
@@ -373,29 +429,35 @@ export function calculateNormalizationGainDb(input: {
 
   if (Number.isFinite(input.trackPeak) && Number(input.trackPeak) > 0) {
     const peak = Number(input.trackPeak);
-    const maxSafeDbBeforeClip = -20 * Math.log10(peak) - 0.5; // keep -0.5 dBFS headroom
+    const maxSafeDbBeforeClip = -20 * Math.log10(peak) - 0.5; // keep safety margin
     if (boundedDb > maxSafeDbBeforeClip) {
-      boundedDb = Math.max(maxCutDb, maxSafeDbBeforeClip);
+      boundedDb = Math.max(maxCutDb, Math.min(maxBoostDb, maxSafeDbBeforeClip));
       clippedLimited = true;
     }
   }
 
   const appliedGainDb = Number(boundedDb.toFixed(2));
   const linearGain = Number(Math.pow(10, appliedGainDb / 20).toFixed(4));
-  const loudnessEnhancerMb = Math.max(0, Math.min(800, Math.round(Math.max(0, appliedGainDb) * 100)));
+  // Requirement 2 & 4: Cap LoudnessEnhancer target gain at +6 dB max (600 mB) and tune to sane values
+  const loudnessEnhancerMb = Math.max(
+    0,
+    Math.min(MAX_LOUDNESS_ENHANCER_MB, Math.round(Math.max(0, appliedGainDb) * 100))
+  );
 
   return {
     appliedGainDb,
     linearGain,
     loudnessEnhancerMb,
-    limiterCeilingDb: -1.0,
+    limiterCeilingDb: TRUE_PEAK_LIMITER_CEILING_DB,
     clippedLimited,
+    headroomDb: NORMALIZATION_HEADROOM_DB,
+    headroomLinear: NORMALIZATION_HEADROOM_LINEAR,
   };
 }
 
-export function dbGainToLoudnessEnhancerMb(gainDb: number): number {
+export function dbGainToLoudnessEnhancerMb(gainDb: number, maxMb = MAX_LOUDNESS_ENHANCER_MB): number {
   if (!Number.isFinite(gainDb) || gainDb <= 0) return 0;
-  return Math.max(0, Math.min(800, Math.round(gainDb * 100)));
+  return Math.max(0, Math.min(maxMb, Math.round(gainDb * 100)));
 }
 
 export function computeSleepTimerFadeFactor(
@@ -567,8 +629,11 @@ export interface ComputedAudioFxDspParams {
   crossfeedGain: number;
   levelerThresholdDb: number;
   levelerRatio: number;
+  levelerKneeDb: number;
+  headroomDb: number;
+  headroomLinear: number;
   makeupGain: number;
-  loudnessTargetMb: number; // 0..800 for Android LoudnessEnhancer
+  loudnessTargetMb: number; // 0..600 for Android LoudnessEnhancer
   spatializerEnabled: boolean;
   headTrackingEnabled: boolean;
   stereoBalance: number;
@@ -622,9 +687,15 @@ export function computeAudioFxDspParams(
     subBassDb,
     stereoWidth,
     crossfeedGain,
-    levelerThresholdDb: settings.volumeNormalization ? -18 : 0,
-    levelerRatio: settings.volumeNormalization ? 4 : 1,
-    makeupGain: norm.linearGain,
+    // Requirement 4: Tune compressor threshold, ratio, knee to sane broadcast values
+    levelerThresholdDb: settings.volumeNormalization ? -14.0 : 0,
+    levelerRatio: settings.volumeNormalization ? 2.5 : 1.0,
+    levelerKneeDb: settings.volumeNormalization ? 10.0 : 0,
+    headroomDb: settings.volumeNormalization ? NORMALIZATION_HEADROOM_DB : 0,
+    headroomLinear: settings.volumeNormalization ? NORMALIZATION_HEADROOM_LINEAR : 1.0,
+    // Requirement 2: Cap makeup gain at +6 dB max (1.9953 linear)
+    makeupGain: settings.volumeNormalization ? Math.min(1.9953, norm.linearGain) : 1.0,
+    // Requirement 2 & 4: Cap LoudnessEnhancer target gain at 600 mB max and tune to sane values
     loudnessTargetMb: norm.loudnessEnhancerMb,
     spatializerEnabled: Boolean(settings.spatializerEnabled),
     headTrackingEnabled: Boolean(settings.headTrackingEnabled),

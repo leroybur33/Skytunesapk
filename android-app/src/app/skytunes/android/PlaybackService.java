@@ -212,13 +212,19 @@ public class PlaybackService extends MediaBrowserService {
     private boolean shuffleEnabled = false;
     private String shuffleMode = "off"; // "off" | "shuffle" | "smart"
     private String repeatMode = "all"; // "off" | "all" | "one"
+    // Audio normalization headroom, ceiling, and LoudnessEnhancer tuning constants
+    public static final float NORMALIZATION_HEADROOM_GAIN = 0.501187f; // -6.0 dB headroom stage
+    public static final float TRUE_PEAK_CEILING_GAIN = 0.891251f;      // -1.0 dB true-peak ceiling
+    public static final int MAX_NORMALIZATION_BOOST_MB = 600;          // +6.0 dB max boost cap
+    public static final int SANE_DEFAULT_LOUDNESS_MB = 180;            // Sane tuned LoudnessEnhancer target (+1.8 dB)
+
     private boolean eqEnabled = false;
     private boolean normalizationEnabled = true;
     private final float[] eqGains = new float[10];
     private float eqPreampDb = 0.0f;
     private int fxBassBoostStrength = 0;
     private int fxVirtualizerStrength = 0;
-    private int fxLoudnessTargetMb = 300;
+    private int fxLoudnessTargetMb = SANE_DEFAULT_LOUDNESS_MB;
     private boolean fxSpatializerEnabled = false;
     private boolean fxHeadTrackingEnabled = false;
     private float fxStereoBalance = 0.0f;
@@ -2244,9 +2250,12 @@ public class PlaybackService extends MediaBrowserService {
 
     private float effectiveVolume() {
         if (isMuted) return 0.0f;
-        float raw = masterVolume * focusDuckFactor * sleepFadeFactor;
-        if (Float.isNaN(raw) || Float.isInfinite(raw)) return 0.85f;
-        return Math.max(0.0f, Math.min(1.0f, raw));
+        // Requirement 2: Apply -6 dB headroom stage before EQ/bass boost/effects when normalization is active
+        float headroomFactor = normalizationEnabled ? NORMALIZATION_HEADROOM_GAIN : 1.0f;
+        float raw = masterVolume * focusDuckFactor * sleepFadeFactor * headroomFactor;
+        if (Float.isNaN(raw) || Float.isInfinite(raw)) return 0.85f * headroomFactor;
+        // Requirement 1: True-peak ceiling (-1.0 dBFS = 0.891251f). Output must never exceed 0 dBFS.
+        return Math.max(0.0f, Math.min(TRUE_PEAK_CEILING_GAIN, raw));
     }
 
     private void applyDeckVolumes() {
@@ -2278,7 +2287,7 @@ public class PlaybackService extends MediaBrowserService {
             lastAudioFxConfigJson = fxJson;
             fxBassBoostStrength = Math.max(0, Math.min(1000, o.optInt("bassBoostStrength", 0)));
             fxVirtualizerStrength = Math.max(0, Math.min(1000, o.optInt("virtualizerStrength", 0)));
-            fxLoudnessTargetMb = Math.max(0, Math.min(800, o.optInt("loudnessTargetMb", 300)));
+            fxLoudnessTargetMb = Math.max(0, Math.min(MAX_NORMALIZATION_BOOST_MB, o.optInt("loudnessTargetMb", SANE_DEFAULT_LOUDNESS_MB)));
             fxSpatializerEnabled = o.optBoolean("spatializerEnabled", false);
             fxHeadTrackingEnabled = o.optBoolean("headTrackingEnabled", false);
             eqPreampDb = (float) Math.max(-12.0, Math.min(12.0, safeJsonDouble(o, "eqPreampDb", 0.0)));
@@ -2428,7 +2437,10 @@ public class PlaybackService extends MediaBrowserService {
             Class<?> leClass = loudnessEnhancer.getClass();
             Method setTarget = leClass.getMethod("setTargetGain", int.class);
             Method setEnabled = leClass.getMethod("setEnabled", boolean.class);
-            int targetMb = normalizationEnabled ? Math.min(800, Math.max(0, fxLoudnessTargetMb)) : 0;
+            // Requirement 2 & 4: Cap normalization boost at +6 dB max (600 mB) and tune to sane values
+            int targetMb = normalizationEnabled
+                    ? Math.min(MAX_NORMALIZATION_BOOST_MB, Math.max(0, fxLoudnessTargetMb))
+                    : 0;
             boolean enabled = targetMb > 0;
             setTarget.invoke(loudnessEnhancer, targetMb);
             Object res = setEnabled.invoke(loudnessEnhancer, enabled);

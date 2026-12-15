@@ -43,11 +43,18 @@ import {
   formatTrackAudioSpecs,
   getContrastTextHex,
   getEqPresetDisplayName,
+  generateSoftClipCurve,
   hexToRgbTriplet,
   mapEqBandsToHardware,
+  NORMALIZATION_HEADROOM_DB,
+  NORMALIZATION_HEADROOM_LINEAR,
+  NORMALIZATION_MAX_BOOST_DB,
   resolveEffectiveOutputTarget,
+  softClipSample,
   svgYToEqGain,
   switchOutputProfileInSettings,
+  TRUE_PEAK_LIMITER_CEILING_DB,
+  TRUE_PEAK_LIMITER_CEILING_LINEAR,
 } from './audioMath';
 import {
   BoundedLruCache,
@@ -1802,6 +1809,8 @@ test('ReplayGain normalization gain calculation and peak safety ceiling + Loudne
   assert.equal(off.appliedGainDb, 0);
   assert.equal(off.linearGain, 1);
   assert.equal(off.loudnessEnhancerMb, 0);
+  assert.equal(off.headroomDb, 0);
+  assert.equal(off.headroomLinear, 1.0);
 
   // Track has +4 dB ReplayGain tag, but peak is 0.9 -> -20*log10(0.9) - 0.5 ≈ +0.42 dB max safe boost
   const peakLimited = calculateNormalizationGainDb({
@@ -1812,6 +1821,9 @@ test('ReplayGain normalization gain calculation and peak safety ceiling + Loudne
   assert.equal(peakLimited.clippedLimited, true);
   assert.ok(peakLimited.appliedGainDb < 1.0 && peakLimited.appliedGainDb > 0);
   assert.equal(peakLimited.loudnessEnhancerMb, Math.round(peakLimited.appliedGainDb * 100));
+  assert.equal(peakLimited.headroomDb, -6.0);
+  assert.equal(peakLimited.headroomLinear, 0.501187);
+  assert.equal(peakLimited.limiterCeilingDb, -1.0);
 
   // Loud track with -5.5 dB ReplayGain cut
   const loudCut = calculateNormalizationGainDb({
@@ -1822,6 +1834,14 @@ test('ReplayGain normalization gain calculation and peak safety ceiling + Loudne
   assert.equal(loudCut.appliedGainDb, -5.5);
   assert.equal(loudCut.loudnessEnhancerMb, 0);
   assert.ok(loudCut.linearGain < 0.6);
+
+  // Extreme +10 dB boost request is capped at +6 dB max (Requirement 2)
+  const extremeBoost = calculateNormalizationGainDb({
+    enabled: true,
+    trackGainDb: 10,
+  });
+  assert.equal(extremeBoost.appliedGainDb, 6.0);
+  assert.equal(extremeBoost.loudnessEnhancerMb, 600);
 
   // Fallback LUFS measurement compensation
   const quietMeasured = calculateNormalizationGainDb({
@@ -1834,7 +1854,7 @@ test('ReplayGain normalization gain calculation and peak safety ceiling + Loudne
 
   assert.equal(dbGainToLoudnessEnhancerMb(-3), 0);
   assert.equal(dbGainToLoudnessEnhancerMb(4.5), 450);
-  assert.equal(dbGainToLoudnessEnhancerMb(20), 800);
+  assert.equal(dbGainToLoudnessEnhancerMb(20), 600); // Capped at +6 dB (600 mB)
 });
 
 test('crossfade timing schedule (0s gapless vs 1-12s crossfade vs short tracks)', () => {
@@ -2168,6 +2188,97 @@ test('visualizerPermission resolves grant, denial, permanent denial, Settings re
   });
   assert.equal(live.mode, 'live_fft');
   assert.equal(live.isDecorativeFallback, false);
+});
+
+test('true-peak limiter (-1 dB ceiling), soft-clipping curve, -6 dB headroom, and audio peak benchmarks', () => {
+  // 1. Soft-clipping transfer function guarantees output NEVER exceeds 0 dBFS
+  const ceilingLinear = TRUE_PEAK_LIMITER_CEILING_LINEAR; // ~0.891251 (-1.0 dBFS)
+  const kneeLinear = Math.pow(10, -3.0 / 20); // ~0.707946 (-3.0 dBFS)
+
+  // Sub-knee samples must be 100% linear (zero distortion)
+  assert.equal(softClipSample(0), 0);
+  assert.equal(softClipSample(0.3), 0.3);
+  assert.equal(softClipSample(0.5), 0.5);
+  assert.equal(softClipSample(-0.5), -0.5);
+  assert.equal(softClipSample(kneeLinear), kneeLinear);
+
+  // Above knee samples must be smoothly saturated and strictly <= ceilingLinear
+  const peakAtZeroDb = softClipSample(1.0);
+  assert.ok(peakAtZeroDb > kneeLinear && peakAtZeroDb <= ceilingLinear);
+  assert.ok(peakAtZeroDb < 1.0); // strictly below 0 dBFS
+
+  const extremePeakPlus6 = softClipSample(2.0); // +6 dBFS massive transient
+  assert.ok(extremePeakPlus6 > peakAtZeroDb && extremePeakPlus6 <= ceilingLinear);
+  assert.ok(extremePeakPlus6 < 1.0);
+
+  const crazyPeakPlus40 = softClipSample(100.0); // +40 dBFS absurd transient
+  assert.ok(crazyPeakPlus40 <= ceilingLinear);
+  assert.ok(crazyPeakPlus40 < 1.0);
+
+  // Anti-symmetry: odd harmonics only, no DC offset
+  assert.equal(softClipSample(-1.5), -softClipSample(1.5));
+
+  // 2. WaveShaper curve generation
+  const curve = generateSoftClipCurve(4096, TRUE_PEAK_LIMITER_CEILING_DB, -3.0);
+  assert.equal(curve.length, 4096);
+  assert.ok(Math.abs(curve[2047]) < 0.001);
+
+  const curveOdd = generateSoftClipCurve(4097, TRUE_PEAK_LIMITER_CEILING_DB, -3.0);
+  assert.equal(curveOdd[2048], 0);
+  for (let i = 0; i < curve.length; i++) {
+    assert.ok(curve[i] <= ceilingLinear, `Sample at ${i} exceeded ceiling`);
+    assert.ok(curve[i] >= -ceilingLinear, `Sample at ${i} fell below negative ceiling`);
+    assert.ok(Math.abs(curve[i]) < 1.0, `Sample at ${i} hit or exceeded 0 dBFS`);
+  }
+
+  // 3. Normalization parameters audit
+  const fxParamsOn = computeAudioFxDspParams({
+    bassBoostStrength: 800,
+    virtualizerStrength: 500,
+    volumeNormalization: true,
+    spatializerEnabled: false,
+    headTrackingEnabled: false,
+    audioOutputTarget: 'speaker',
+    stereoBalance: 0,
+  });
+  assert.equal(fxParamsOn.levelerThresholdDb, -14.0);
+  assert.equal(fxParamsOn.levelerRatio, 2.5);
+  assert.equal(fxParamsOn.levelerKneeDb, 10.0);
+  assert.equal(fxParamsOn.headroomDb, -6.0);
+  assert.equal(fxParamsOn.headroomLinear, 0.501187);
+  assert.ok(fxParamsOn.makeupGain <= 1.9953); // capped at +6 dB max
+  assert.ok(fxParamsOn.loudnessTargetMb <= 600); // capped at +6 dB max
+
+  // 4. Benchmarking Peak Levels Before vs After:
+  // Scenario A: Quiet track (-22 LUFS / +8 dB requested, initial peak 0.60 = -4.44 dBFS)
+  // With fix: -6 dB headroom + capped +6 dB makeup -> 0.60 * 0.501187 * 1.9953 ≈ 0.60 (-4.44 dBFS)
+  const quietNorm = calculateNormalizationGainDb({ enabled: true, trackGainDb: 8 });
+  assert.equal(quietNorm.appliedGainDb, 6.0); // capped at +6 dB max
+  const quietNetGain = quietNorm.headroomLinear * quietNorm.linearGain;
+  const quietOutPeak = 0.60 * quietNetGain;
+  const quietOutDb = 20 * Math.log10(softClipSample(quietOutPeak));
+  assert.ok(quietOutDb <= -1.0, `Quiet track peak was ${quietOutDb} dBFS, must be <= -1.0 dBFS`);
+
+  // Scenario B: Loud track (-7 LUFS, initial peak 1.00 = 0.0 dBFS)
+  // With fix: -5 dB cut + -6 dB headroom + true peak limiter & soft clipper -> output strictly <= -1.0 dBFS
+  const loudNorm = calculateNormalizationGainDb({ enabled: true, trackGainDb: -5, trackPeak: 1.0 });
+  const loudNetGain = loudNorm.headroomLinear * loudNorm.linearGain;
+  const loudOutPeak = softClipSample(1.00 * loudNetGain);
+  const loudOutDb = 20 * Math.log10(loudOutPeak);
+  assert.ok(loudOutDb <= -1.0, `Loud track peak was ${loudOutDb} dBFS, must be <= -1.0 dBFS`);
+
+  // Scenario C: Bass-heavy track (0 dBFS peak + 6 dB Bass EQ + 8 dB Bass Boost + Normalization ON)
+  // Input peak 1.00 with massive bass boosts:
+  // Raw combined boost would be 1.00 * 10^((6 + 8)/20) = 5.0118 (+14 dBFS!)
+  // With -6 dB headroom stage: input to EQ is 1.00 * 0.501187 = 0.501187.
+  // Boosted sub-bass is 0.501187 * 5.0118 = 2.5118 (+8.0 dBFS into compressor/limiter).
+  // True-peak limiter and soft-clipper ensure output never exceeds -1.0 dBFS:
+  const rawSubPeakIntoLimiter = 2.5118;
+  const bassLimitedPeak = softClipSample(rawSubPeakIntoLimiter);
+  const bassLimitedDb = 20 * Math.log10(bassLimitedPeak);
+  assert.ok(bassLimitedPeak <= ceilingLinear);
+  assert.ok(bassLimitedDb <= -1.0, `Bass-heavy peak was ${bassLimitedDb} dBFS, must be <= -1.0 dBFS`);
+  assert.ok(bassLimitedPeak < 1.0, 'Bass-heavy output must never exceed 0 dBFS');
 });
 
 

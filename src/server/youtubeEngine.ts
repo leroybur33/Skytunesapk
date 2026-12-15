@@ -1,9 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { YtDlpBitrate, YtDlpFormat, YtDlpTrackItem } from '../types/skytunes.ts';
 import {
+  CONVERTER_CHUNK_SIZE_BYTES,
+  MAX_CDN_403_RETRIES,
   buildFfmpegConversionArgs,
   buildYtmateConvertRequestUrl,
   extractInitialJsonObject,
@@ -12,6 +16,8 @@ import {
   formatEtaSec,
   formatSpeedBps,
   formatYouTubeBotGateError,
+  getRetryBackoffMs,
+  isStreamContainerCompatibleForResume,
   parseYtmateBootstrapConfig,
   selectBestAudioStream,
   type YtmateBootstrapConfig,
@@ -22,11 +28,96 @@ import {
   isQuotaOrRateLimitResponse,
 } from './apiKeyPool.ts';
 
-export const ENGINE_BASE_VERSION = '3.0.0';
+export const ENGINE_BASE_VERSION = '3.1.0';
 export const youtubeApiKeyPool = createYouTubeApiKeyPoolFromEnv();
 
 const WEB_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+function getDefaultSecretsDir(): string {
+  const base = process.env.SKYTUNES_DATA_DIR || path.join(os.homedir(), '.skytunes');
+  return path.join(base, 'engine-secrets');
+}
+
+async function getOrCreateCookieKey(secretsDir: string): Promise<Buffer> {
+  await fsp.mkdir(secretsDir, { recursive: true, mode: 0o700 });
+  const keyPath = path.join(secretsDir, 'cookie.key');
+  try {
+    const existing = await fsp.readFile(keyPath);
+    if (existing.length === 32) {
+      return existing;
+    }
+  } catch {
+    // create new key
+  }
+  const key = crypto.randomBytes(32);
+  await fsp.writeFile(keyPath, key, { mode: 0o600 });
+  return key;
+}
+
+export async function saveEncryptedCookies(
+  rawCookies: string,
+  secretsDir = getDefaultSecretsDir()
+): Promise<boolean> {
+  const normalized = parseCookieInput(rawCookies);
+  if (!normalized) return false;
+  try {
+    const key = await getOrCreateCookieKey(secretsDir);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([
+      cipher.update(normalized, 'utf8'),
+      cipher.final(),
+    ]);
+    const tag = cipher.getAuthTag();
+    const payload = JSON.stringify({
+      v: 1,
+      iv: iv.toString('base64'),
+      tag: tag.toString('base64'),
+      data: encrypted.toString('base64'),
+      updatedAt: Date.now(),
+    });
+    await fsp.writeFile(path.join(secretsDir, 'cookies.enc'), payload, {
+      mode: 0o600,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadEncryptedCookies(
+  secretsDir = getDefaultSecretsDir()
+): Promise<string> {
+  try {
+    const keyPath = path.join(secretsDir, 'cookie.key');
+    const encPath = path.join(secretsDir, 'cookies.enc');
+    const [key, rawPayload] = await Promise.all([
+      fsp.readFile(keyPath),
+      fsp.readFile(encPath, 'utf8'),
+    ]);
+    if (key.length !== 32) return '';
+    const parsed = JSON.parse(rawPayload) as {
+      iv?: string;
+      tag?: string;
+      data?: string;
+    };
+    if (!parsed.iv || !parsed.tag || !parsed.data) return '';
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(parsed.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(parsed.data, 'base64')),
+      decipher.final(),
+    ]);
+    return parseCookieInput(decrypted.toString('utf8'));
+  } catch {
+    return '';
+  }
+}
 
 interface InnertubeClientProfile {
   name: string;
@@ -42,7 +133,22 @@ interface InnertubeClientProfile {
   isThirdPartyEmbed?: boolean;
 }
 
+// Primary no-cookie InnerTube clients:
+// ANDROID_VR (Quest 3) returns direct unencrypted audio adaptiveFormats without sign-in or cipher/PO-token blocking.
 const DEFAULT_CLIENTS: InnertubeClientProfile[] = [
+  {
+    name: 'ANDROID_VR_1.61',
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.61.48',
+    clientId: '28',
+    userAgent:
+      'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    osName: 'Android',
+    osVersion: '12L',
+    deviceMake: 'Oculus',
+    deviceModel: 'Quest 3',
+    androidSdkVersion: 32,
+  },
   {
     name: 'ANDROID_VR',
     clientName: 'ANDROID_VR',
@@ -51,7 +157,7 @@ const DEFAULT_CLIENTS: InnertubeClientProfile[] = [
     userAgent:
       'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
     osName: 'Android',
-    osVersion: '12',
+    osVersion: '12L',
     deviceMake: 'Oculus',
     deviceModel: 'Quest 3',
     androidSdkVersion: 32,
@@ -72,27 +178,10 @@ const DEFAULT_CLIENTS: InnertubeClientProfile[] = [
     clientName: 'ANDROID',
     clientVersion: '20.10.38',
     clientId: '3',
-    userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+    userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8) gzip',
     osName: 'Android',
     osVersion: '14',
     androidSdkVersion: 34,
-  },
-  {
-    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-    clientVersion: '2.0',
-    clientId: '85',
-    userAgent:
-      'Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36 TV Safari/537.36',
-    isThirdPartyEmbed: true,
-  },
-  {
-    name: 'MWEB',
-    clientName: 'MWEB',
-    clientVersion: '2.20250312.01.00',
-    clientId: '2',
-    userAgent:
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
   },
 ];
 
@@ -119,6 +208,7 @@ let ytmateConfigsCache: { configs: YtmateBootstrapConfig[]; expiresAt: number } 
 
 export interface ResolvedVideoSource {
   videoId?: string;
+  clientType?: string;
   title: string;
   author?: string;
   durationSec?: number;
@@ -126,6 +216,7 @@ export interface ResolvedVideoSource {
   mimeType: string;
   userAgent: string;
   referer?: string;
+  origin?: string;
 }
 
 export interface InspectedSourceResult {
@@ -216,6 +307,37 @@ async function discoverYtmateConfigs(forceRefresh = false): Promise<YtmateBootst
   ];
 }
 
+async function fetchYouTubeVisitorData(): Promise<string> {
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': WEB_UA,
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: engineState.webClientVersion,
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { responseContext?: { visitorData?: string } };
+      const vd = json.responseContext?.visitorData?.trim();
+      if (vd) return vd;
+    }
+  } catch {
+    // ignore visitor_id fetch error
+  }
+  return '';
+}
+
 export async function refreshYouTubeEngineSignatures(): Promise<{
   ok: boolean;
   updated: boolean;
@@ -226,7 +348,7 @@ export async function refreshYouTubeEngineSignatures(): Promise<{
 }> {
   const previousVersion = engineState.version;
   try {
-    const [ytmateConfigs, ytRes] = await Promise.all([
+    const [ytmateConfigs, ytRes, apiVisitorData] = await Promise.all([
       discoverYtmateConfigs(true),
       fetch('https://www.youtube.com/sw.js_data', {
         headers: {
@@ -235,9 +357,15 @@ export async function refreshYouTubeEngineSignatures(): Promise<{
         },
         signal: AbortSignal.timeout(10000),
       }).catch(() => null),
+      fetchYouTubeVisitorData(),
     ]);
 
     let updated = ytmateConfigs.length > 0;
+    if (apiVisitorData && apiVisitorData !== engineState.visitorData) {
+      engineState.visitorData = apiVisitorData;
+      updated = true;
+    }
+
     if (ytRes?.ok) {
       const getSetCookie = (ytRes.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
       const setCookies = typeof getSetCookie === 'function' ? getSetCookie.call(ytRes.headers) : [];
@@ -257,7 +385,7 @@ export async function refreshYouTubeEngineSignatures(): Promise<{
         engineState.webClientVersion = verMatch[1];
         updated = true;
       }
-      if (visMatch?.[1] && visMatch[1] !== engineState.visitorData) {
+      if (!engineState.visitorData && visMatch?.[1] && visMatch[1] !== engineState.visitorData) {
         engineState.visitorData = visMatch[1];
         updated = true;
       }
@@ -277,7 +405,7 @@ export async function refreshYouTubeEngineSignatures(): Promise<{
       updated,
       previousVersion,
       currentVersion: engineState.version,
-      message: `YTMate Conversion Engine v${engineState.version} active (${mirrorList}).`,
+      message: `Skytunes Engine v${engineState.version} active (ANDROID_VR + ${mirrorList}).`,
     };
   } catch (err: unknown) {
     return {
@@ -358,7 +486,12 @@ async function fetchYouTubeOEmbed(videoId: string): Promise<{ title?: string; au
 
 async function ensureYouTubeSessionReady(): Promise<void> {
   if (!engineState.visitorData) {
-    await refreshYouTubeEngineSignatures().catch(() => {});
+    const vd = await fetchYouTubeVisitorData();
+    if (vd) {
+      engineState.visitorData = vd;
+    } else {
+      await refreshYouTubeEngineSignatures().catch(() => {});
+    }
   }
 }
 
@@ -398,7 +531,7 @@ async function queryInnerTubePlayer(
   if (engineState.visitorData) {
     headers['X-Goog-Visitor-Id'] = engineState.visitorData;
   }
-  const effectiveCookie = cookieHeader || engineState.anonymousCookies;
+  const effectiveCookie = cookieHeader || '';
   if (effectiveCookie) {
     headers.Cookie = effectiveCookie;
   }
@@ -415,12 +548,196 @@ async function queryInnerTubePlayer(
       }),
       signal: AbortSignal.timeout(12000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.warn(`[YTMateEngine] InnerTube client=${profile.name} HTTP=${res.status}`);
+      return null;
+    }
     const json = (await res.json()) as Record<string, unknown>;
     return json;
-  } catch {
+  } catch (err: unknown) {
+    console.warn(
+      `[YTMateEngine] InnerTube client=${profile.name} error=${err instanceof Error ? err.message : 'network error'}`
+    );
     return null;
   }
+}
+
+async function resolveViaTubeApi(
+  videoId: string,
+  fallbackTitle?: string,
+  requestedFormat?: string
+): Promise<ResolvedVideoSource | null> {
+  const oembedPromise = fetchYouTubeOEmbed(videoId);
+  const fmt = requestedFormat?.toLowerCase() === 'mp4' ? 'mp4' : 'mp3';
+  let apiKey = '66d0abdc85f3b52ac9df11d95ebce90a';
+
+  try {
+    const pageRes = await fetch('https://tubeapi.org/', {
+      headers: { 'User-Agent': WEB_UA },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (pageRes.ok) {
+      const html = await pageRes.text();
+      const m = html.match(/apiKey\s*=\s*['"]([a-f0-9]{20,})['"]/);
+      if (m && m[1]) {
+        apiKey = m[1];
+      }
+    }
+  } catch {
+    // use default apiKey
+  }
+
+  const worker1 = 'https://royal-forest-deb8.holy-breeze-fec5.workers.dev';
+  const worker2 = 'https://hidden-sun-3c87.holy-breeze-fec5.workers.dev';
+  let resolvedTitle = fallbackTitle?.trim() || '';
+
+  // 1. Worker 1 (royal-forest-deb8)
+  try {
+    const initRes = await fetch(
+      `${worker1}/?v=${encodeURIComponent(videoId)}&f=${fmt}&e=i&api_key=${encodeURIComponent(apiKey)}&_=${Date.now()}`,
+      {
+        headers: {
+          'User-Agent': WEB_UA,
+          Referer: 'https://tubeapi.org/',
+          Origin: 'https://tubeapi.org',
+        },
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+    if (initRes.ok) {
+      const initJson = (await initRes.json()) as {
+        statusUrl?: string;
+        title?: string;
+        duration?: number;
+        error?: string;
+      };
+      if (initJson.title && initJson.title.trim()) {
+        resolvedTitle = initJson.title.trim();
+      }
+      if (initJson.statusUrl) {
+        let downloadUrl = '';
+        for (let i = 0; i < 28; i++) {
+          const pollTarget = Buffer.from(initJson.statusUrl).toString('base64');
+          const pollRes = await fetch(
+            `${worker1}/?u=${encodeURIComponent(pollTarget)}&e=p&api_key=${encodeURIComponent(apiKey)}&_=${Date.now()}`,
+            {
+              headers: {
+                'User-Agent': WEB_UA,
+                Referer: 'https://tubeapi.org/',
+                Origin: 'https://tubeapi.org',
+              },
+              signal: AbortSignal.timeout(10000),
+            }
+          );
+          if (pollRes.ok) {
+            const pollJson = (await pollRes.json()) as {
+              status?: string;
+              downloadUrl?: string;
+              title?: string;
+            };
+            if (pollJson.title && pollJson.title.trim()) {
+              resolvedTitle = pollJson.title.trim();
+            }
+            if (pollJson.status === 'completed' && pollJson.downloadUrl) {
+              const b64Dl = Buffer.from(pollJson.downloadUrl).toString('base64');
+              downloadUrl = `${worker1}/?u=${encodeURIComponent(b64Dl)}&e=d&r=y2mate.gs&api_key=${encodeURIComponent(apiKey)}&_=${Date.now()}`;
+              break;
+            }
+            if (pollJson.status === 'fail') break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+
+        if (downloadUrl) {
+          const probe = await fetch(downloadUrl, {
+            headers: {
+              'User-Agent': WEB_UA,
+              Referer: 'https://tubeapi.org/',
+              Range: 'bytes=0-511',
+            },
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
+
+          if (probe && (probe.ok || probe.status === 206)) {
+            const ct = probe.headers.get('content-type')?.split(';')[0]?.trim() || 'audio/mpeg';
+            const oembed = await oembedPromise;
+            console.info(`[YTMateEngine] Resolved video=${videoId} via TubeAPI Worker 1`);
+            return {
+              videoId,
+              clientType: 'TUBEAPI:worker1',
+              title: resolvedTitle || oembed.title || `YouTube Track (${videoId})`,
+              author: oembed.author,
+              streamUrl: downloadUrl,
+              mimeType: ct.startsWith('audio/') ? ct : 'audio/mpeg',
+              userAgent: WEB_UA,
+              referer: 'https://tubeapi.org/',
+              origin: 'https://tubeapi.org',
+            };
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[YTMateEngine] TubeAPI Worker 1 warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 2. Worker 2 (hidden-sun-3c87)
+  try {
+    const res2 = await fetch(
+      `${worker2}/?e=i&v=${encodeURIComponent(videoId)}&api_key=${encodeURIComponent(apiKey)}&_=${Date.now()}`,
+      {
+        headers: {
+          'User-Agent': WEB_UA,
+          Referer: 'https://tubeapi.org/',
+          Origin: 'https://tubeapi.org',
+        },
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+    if (res2.ok) {
+      const json2 = (await res2.json()) as {
+        link?: string;
+        title?: string;
+        status?: string;
+      };
+      if (json2.title && json2.title.trim()) {
+        resolvedTitle = json2.title.trim();
+      }
+      if (json2.link && (!json2.status || json2.status === 'ok')) {
+        const b64Link = Buffer.from(json2.link).toString('base64');
+        const downloadUrl2 = `${worker2}/?e=d&u=${encodeURIComponent(b64Link)}&r=y2mate.gs&api_key=${encodeURIComponent(apiKey)}&_=${Date.now()}`;
+        const probe2 = await fetch(downloadUrl2, {
+          headers: {
+            'User-Agent': WEB_UA,
+            Referer: 'https://tubeapi.org/',
+            Range: 'bytes=0-511',
+          },
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => null);
+
+        if (probe2 && (probe2.ok || probe2.status === 206)) {
+          const ct = probe2.headers.get('content-type')?.split(';')[0]?.trim() || 'audio/mpeg';
+          const oembed = await oembedPromise;
+          console.info(`[YTMateEngine] Resolved video=${videoId} via TubeAPI Worker 2`);
+          return {
+            videoId,
+            clientType: 'TUBEAPI:worker2',
+            title: resolvedTitle || oembed.title || `YouTube Track (${videoId})`,
+            author: oembed.author,
+            streamUrl: downloadUrl2,
+            mimeType: ct.startsWith('audio/') ? ct : 'audio/mpeg',
+            userAgent: WEB_UA,
+            referer: 'https://tubeapi.org/',
+            origin: 'https://tubeapi.org',
+          };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[YTMateEngine] TubeAPI Worker 2 warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return null;
 }
 
 async function resolveViaYtmateMirror(
@@ -555,6 +872,7 @@ async function resolveViaYtmateMirror(
     headers: {
       'User-Agent': WEB_UA,
       Referer: `${cfg.siteOrigin}/`,
+      Origin: cfg.siteOrigin,
       Range: 'bytes=0-511',
     },
     redirect: 'follow',
@@ -570,12 +888,14 @@ async function resolveViaYtmateMirror(
 
   return {
     videoId,
+    clientType: `YTMATE:${cfg.endpoint}`,
     title: resolvedTitle || oembed.title || `YouTube Track (${videoId})`,
     author: oembed.author,
     streamUrl: downloadUrl,
     mimeType: ct.startsWith('audio/') ? ct : 'audio/mpeg',
     userAgent: WEB_UA,
     referer: `${cfg.siteOrigin}/`,
+    origin: cfg.siteOrigin,
   };
 }
 
@@ -601,43 +921,28 @@ async function resolveViaYtmateEngine(
   return null;
 }
 
-export async function resolveYouTubeAudioSource(
+async function tryInnerTubeClients(
   videoId: string,
-  fallbackTitle?: string,
-  rawCookies?: string
-): Promise<ResolvedVideoSource> {
-  // Primary Engine: YTMate (y2mate.nu / ytmp3.as / etacloud / gammacloud)
-  const ytmateResult = await resolveViaYtmateEngine(videoId, fallbackTitle);
-  if (ytmateResult) {
-    return ytmateResult;
-  }
-
-  // Fallback Engine: Direct YouTube InnerTube + optional session cookies
-  await ensureYouTubeSessionReady();
-  const normalizedCookies = rawCookies ? parseCookieInput(rawCookies) : '';
-
-  let bestMetaTitle = fallbackTitle?.trim() || '';
-  let bestMetaAuthor: string | undefined;
-  let bestMetaDuration: number | undefined;
-  let lastReason = '';
-
-  const oembedPromise = fetchYouTubeOEmbed(videoId);
-
-  for (const profile of DEFAULT_CLIENTS) {
-    const player = await queryInnerTubePlayer(videoId, profile, normalizedCookies);
+  clients: InnertubeClientProfile[],
+  cookieHeader: string,
+  oembedPromise: Promise<{ title?: string; author?: string }>,
+  stateMeta: { title: string; author?: string; durationSec?: number; lastReason: string }
+): Promise<ResolvedVideoSource | null> {
+  for (const profile of clients) {
+    const player = await queryInnerTubePlayer(videoId, profile, cookieHeader);
     if (!player) continue;
 
     const details = player.videoDetails as Record<string, unknown> | undefined;
     if (details) {
-      if (!bestMetaTitle && typeof details.title === 'string' && details.title.trim()) {
-        bestMetaTitle = details.title.trim();
+      if (!stateMeta.title && typeof details.title === 'string' && details.title.trim()) {
+        stateMeta.title = details.title.trim();
       }
-      if (!bestMetaAuthor && typeof details.author === 'string' && details.author.trim()) {
-        bestMetaAuthor = details.author.trim();
+      if (!stateMeta.author && typeof details.author === 'string' && details.author.trim()) {
+        stateMeta.author = details.author.trim();
       }
       const len = Number(details.lengthSeconds);
-      if (!bestMetaDuration && Number.isFinite(len) && len > 0) {
-        bestMetaDuration = len;
+      if (!stateMeta.durationSec && Number.isFinite(len) && len > 0) {
+        stateMeta.durationSec = len;
       }
     }
 
@@ -648,76 +953,152 @@ export async function resolveYouTubeAudioSource(
     const candidate = selectBestAudioStream(player.streamingData);
     if (candidate) {
       const oembed = await oembedPromise;
+      console.info(
+        `[YTMateEngine] Resolved video=${videoId} via clientType=${profile.name} mime=${candidate.mimeType} auth=${Boolean(cookieHeader)}`
+      );
       return {
         videoId,
-        title: bestMetaTitle || oembed.title || `YouTube Track (${videoId})`,
-        author: bestMetaAuthor || oembed.author,
-        durationSec: bestMetaDuration,
+        clientType: profile.name,
+        title: stateMeta.title || oembed.title || `YouTube Track (${videoId})`,
+        author: stateMeta.author || oembed.author,
+        durationSec: stateMeta.durationSec,
         streamUrl: candidate.url,
         mimeType: candidate.mimeType,
         userAgent: profile.userAgent,
       };
     }
 
-    if (reason) {
-      lastReason = `${profile.name}: ${status} (${reason})`;
+    if (status || reason) {
+      stateMeta.lastReason = `${profile.name}: ${status}${reason ? ` (${reason})` : ''}`;
+      console.warn(`[YTMateEngine] ${stateMeta.lastReason}`);
     }
   }
+  return null;
+}
 
-  // Fallback: scrape YouTube watch HTML for ytInitialPlayerResponse
-  try {
-    const watchHeaders: Record<string, string> = {
-      'User-Agent': WEB_UA,
-      'Accept-Language': 'en-US,en;q=0.9',
-    };
-    const effectiveCookie = normalizedCookies || engineState.anonymousCookies;
-    if (effectiveCookie) {
-      watchHeaders.Cookie = effectiveCookie;
-    }
-    const htmlRes = await fetch(
-      `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
-      {
-        headers: watchHeaders,
-        signal: AbortSignal.timeout(12000),
-      }
+export async function resolveYouTubeAudioSource(
+  videoId: string,
+  fallbackTitle?: string,
+  rawCookies?: string,
+  preferredClientType?: string,
+  requestedFormat?: string
+): Promise<ResolvedVideoSource> {
+  await ensureYouTubeSessionReady();
+  const explicitCookies = rawCookies ? parseCookieInput(rawCookies) : '';
+  if (explicitCookies) {
+    void saveEncryptedCookies(explicitCookies);
+  }
+
+  const stateMeta = {
+    title: fallbackTitle?.trim() || '',
+    author: undefined as string | undefined,
+    durationSec: undefined as number | undefined,
+    lastReason: '',
+  };
+  const oembedPromise = fetchYouTubeOEmbed(videoId);
+
+  // 1. Primary path: TubeAPI / YTMate cloud converter engine (handles bot-guards and PO tokens with NO cookies)
+  const tubeApiMatch = await resolveViaTubeApi(
+    videoId,
+    stateMeta.title || fallbackTitle,
+    requestedFormat
+  );
+  if (tubeApiMatch) {
+    return tubeApiMatch;
+  }
+
+  const ytmateResult = await resolveViaYtmateEngine(videoId, stateMeta.title || fallbackTitle);
+  if (ytmateResult) {
+    return ytmateResult;
+  }
+
+  const orderedClients = preferredClientType
+    ? [
+        ...DEFAULT_CLIENTS.filter((c) => c.name === preferredClientType),
+        ...DEFAULT_CLIENTS.filter((c) => c.name !== preferredClientType),
+      ]
+    : DEFAULT_CLIENTS;
+
+  // 2. Secondary path: Direct YouTube InnerTube with NO cookies
+  const noCookieMatch = await tryInnerTubeClients(
+    videoId,
+    orderedClients,
+    '',
+    oembedPromise,
+    stateMeta
+  );
+  if (noCookieMatch) {
+    return noCookieMatch;
+  }
+
+  // 3. Optional Cookie Fallback ONLY (age-restricted / members / bot-gated)
+  const fallbackCookies = explicitCookies || (await loadEncryptedCookies());
+  if (fallbackCookies) {
+    const cookieMatch = await tryInnerTubeClients(
+      videoId,
+      orderedClients,
+      fallbackCookies,
+      oembedPromise,
+      stateMeta
     );
-    if (htmlRes.ok) {
-      const html = await htmlRes.text();
-      const playerObj = extractInitialJsonObject(html, 'var ytInitialPlayerResponse =') as
-        | Record<string, unknown>
-        | null;
-      if (playerObj) {
-        const details = playerObj.videoDetails as Record<string, unknown> | undefined;
-        if (details && typeof details.title === 'string' && details.title.trim()) {
-          bestMetaTitle = bestMetaTitle || details.title.trim();
+    if (cookieMatch) {
+      return cookieMatch;
+    }
+
+    // Watch HTML with optional cookies
+    try {
+      const watchHeaders: Record<string, string> = {
+        'User-Agent': WEB_UA,
+        'Accept-Language': 'en-US,en;q=0.9',
+        Cookie: fallbackCookies,
+      };
+      const htmlRes = await fetch(
+        `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
+        {
+          headers: watchHeaders,
+          signal: AbortSignal.timeout(12000),
         }
-        if (details && typeof details.author === 'string' && details.author.trim()) {
-          bestMetaAuthor = bestMetaAuthor || details.author.trim();
-        }
-        const len = Number(details?.lengthSeconds);
-        if (!bestMetaDuration && Number.isFinite(len) && len > 0) {
-          bestMetaDuration = len;
-        }
-        const candidate = selectBestAudioStream(playerObj.streamingData);
-        if (candidate) {
-          return {
-            videoId,
-            title: bestMetaTitle || `YouTube Track (${videoId})`,
-            author: bestMetaAuthor,
-            durationSec: bestMetaDuration,
-            streamUrl: candidate.url,
-            mimeType: candidate.mimeType,
-            userAgent: WEB_UA,
-            referer: 'https://www.youtube.com/',
-          };
+      );
+      if (htmlRes.ok) {
+        const html = await htmlRes.text();
+        const playerObj = extractInitialJsonObject(html, 'var ytInitialPlayerResponse =') as
+          | Record<string, unknown>
+          | null;
+        if (playerObj) {
+          const details = playerObj.videoDetails as Record<string, unknown> | undefined;
+          if (details && typeof details.title === 'string' && details.title.trim()) {
+            stateMeta.title = stateMeta.title || details.title.trim();
+          }
+          if (details && typeof details.author === 'string' && details.author.trim()) {
+            stateMeta.author = stateMeta.author || details.author.trim();
+          }
+          const len = Number(details?.lengthSeconds);
+          if (!stateMeta.durationSec && Number.isFinite(len) && len > 0) {
+            stateMeta.durationSec = len;
+          }
+          const candidate = selectBestAudioStream(playerObj.streamingData);
+          if (candidate) {
+            return {
+              videoId,
+              clientType: 'WEB_HTML_COOKIES',
+              title: stateMeta.title || `YouTube Track (${videoId})`,
+              author: stateMeta.author,
+              durationSec: stateMeta.durationSec,
+              streamUrl: candidate.url,
+              mimeType: candidate.mimeType,
+              userAgent: WEB_UA,
+              referer: 'https://www.youtube.com/',
+              origin: 'https://www.youtube.com',
+            };
+          }
         }
       }
+    } catch {
+      // ignore HTML fallback error
     }
-  } catch {
-    // ignore HTML fallback error
   }
 
-  throw new Error(formatYouTubeBotGateError(lastReason));
+  throw new Error(formatYouTubeBotGateError(stateMeta.lastReason));
 }
 
 const MAX_PLAYLIST_TRACKS = 350;
@@ -1062,21 +1443,49 @@ export async function downloadAudioStreamToFile(options: {
   destPath: string;
   userAgent: string;
   referer?: string;
+  origin?: string;
+  clientType?: string;
+  mimeType?: string;
+  chunkSizeBytes?: number;
+  max403Retries?: number;
+  refreshStream?: (ctx: {
+    clientType: string;
+    mimeType: string;
+    bytesReceived: number;
+    chunkNumber: number;
+  }) => Promise<ResolvedVideoSource | null>;
   isCancelled: () => boolean;
   onProgress: (percent: number, speed: string, eta: string) => void;
-}): Promise<void> {
-  const baseHeaders: Record<string, string> = {
-    'User-Agent': options.userAgent,
-    Accept: '*/*',
-  };
-  if (options.referer) {
-    baseHeaders.Referer = options.referer;
-  }
+}): Promise<{ bytesReceived: number; chunksCompleted: number; retriesUsed: number; clientType: string }> {
+  let currentUrl = options.streamUrl;
+  let currentUa = options.userAgent;
+  let currentReferer = options.referer;
+  let currentOrigin = options.origin;
+  let currentClientType = options.clientType || 'DIRECT';
+  let currentMimeType = options.mimeType || 'audio/mp4';
 
-  const CHUNK_SIZE = 512 * 1024;
-  const writeStream = fs.createWriteStream(options.destPath);
+  const buildHeaders = (rangeHeader?: string): Record<string, string> => {
+    const hdrs: Record<string, string> = {
+      'User-Agent': currentUa,
+      Accept: '*/*',
+    };
+    if (currentReferer) hdrs.Referer = currentReferer;
+    if (currentOrigin && !currentUrl.includes('googlevideo.com')) hdrs.Origin = currentOrigin;
+    if (rangeHeader) hdrs.Range = rangeHeader;
+    return hdrs;
+  };
+
+  const CHUNK_SIZE = Math.max(
+    1024 * 1024,
+    Math.min(4 * 1024 * 1024, options.chunkSizeBytes || CONVERTER_CHUNK_SIZE_BYTES)
+  );
+  const maxRetries = options.max403Retries ?? MAX_CDN_403_RETRIES;
+
+  let writeStream = fs.createWriteStream(options.destPath);
   let downloadedBytes = 0;
   let totalBytes = 0;
+  let chunkNumber = 0;
+  let retriesUsed = 0;
   const startedAt = Date.now();
   let lastEmitAt = 0;
 
@@ -1106,12 +1515,13 @@ export async function downloadAudioStreamToFile(options: {
         throw new Error('Cancelled by user');
       }
 
-      const end = totalBytes > 0 ? Math.min(totalBytes - 1, offset + CHUNK_SIZE - 1) : offset + CHUNK_SIZE - 1;
-      const reqHeaders: Record<string, string> = useRanged
-        ? { ...baseHeaders, Range: `bytes=${offset}-${end}` }
-        : { ...baseHeaders };
+      const end =
+        totalBytes > 0
+          ? Math.min(totalBytes - 1, offset + CHUNK_SIZE - 1)
+          : offset + CHUNK_SIZE - 1;
+      const reqHeaders = buildHeaders(useRanged ? `bytes=${offset}-${end}` : undefined);
 
-      const res = await fetch(options.streamUrl, {
+      const res = await fetch(currentUrl, {
         headers: reqHeaders,
         redirect: 'follow',
         signal: AbortSignal.timeout(45000),
@@ -1121,8 +1531,58 @@ export async function downloadAudioStreamToFile(options: {
         break;
       }
 
+      if ((res.status === 403 || res.status === 410 || res.status === 503) && options.refreshStream && retriesUsed < maxRetries) {
+        const attemptIdx = retriesUsed;
+        retriesUsed++;
+        console.warn(
+          `[YTMateEngine] CDN failure clientType=${currentClientType} status=${res.status} bytesReceived=${downloadedBytes} chunk=${chunkNumber} retry=${retriesUsed}/${maxRetries}`
+        );
+        await new Promise((resolve) => setTimeout(resolve, getRetryBackoffMs(attemptIdx)));
+        if (options.isCancelled()) {
+          throw new Error('Cancelled by user');
+        }
+        const refreshed = await options.refreshStream({
+          clientType: currentClientType,
+          mimeType: currentMimeType,
+          bytesReceived: downloadedBytes,
+          chunkNumber,
+        }).catch(() => null);
+
+        const refreshOk = Boolean(refreshed && refreshed.streamUrl);
+        console.info(
+          `[YTMateEngine] URL refresh urlRefreshSuccess=${refreshOk} prevClient=${currentClientType} nextClient=${refreshed?.clientType || 'none'} resumeFromByte=${downloadedBytes}`
+        );
+
+        if (refreshed && refreshed.streamUrl) {
+          const sameContainer = isStreamContainerCompatibleForResume(
+            currentMimeType,
+            refreshed.mimeType
+          );
+          currentUrl = refreshed.streamUrl;
+          currentUa = refreshed.userAgent;
+          currentReferer = refreshed.referer;
+          currentOrigin = refreshed.origin;
+          currentClientType = refreshed.clientType || currentClientType;
+
+          if (!sameContainer && downloadedBytes > 0) {
+            // Different container returned on fallback client: restart cleanly from byte 0
+            currentMimeType = refreshed.mimeType;
+            await new Promise<void>((resolve) => writeStream.end(resolve));
+            writeStream = fs.createWriteStream(options.destPath);
+            downloadedBytes = 0;
+            offset = 0;
+            totalBytes = 0;
+          }
+          useRanged = true;
+          continue;
+        }
+      }
+
       if (!res.ok || !res.body) {
-        throw new Error(`Source audio CDN returned HTTP ${res.status}`);
+        console.error(
+          `[YTMateEngine] Download aborted clientType=${currentClientType} status=${res.status} bytesReceived=${downloadedBytes} chunk=${chunkNumber} urlRefreshSuccess=false`
+        );
+        throw new Error(`Audio CDN returned HTTP ${res.status} (client=${currentClientType}, bytes=${downloadedBytes}, chunk=${chunkNumber})`);
       }
 
       if (res.status === 206) {
@@ -1132,7 +1592,6 @@ export async function downloadAudioStreamToFile(options: {
           totalBytes = Number(match[1]);
         }
       } else {
-        // Server returned full 200 instead of 206 Partial Content: stream the entire body once
         useRanged = false;
         const cl = Number(res.headers.get('content-length') || 0);
         if (cl > 0) totalBytes = cl;
@@ -1158,6 +1617,7 @@ export async function downloadAudioStreamToFile(options: {
         }
       }
 
+      chunkNumber++;
       emitProgress(true);
       if (!useRanged || chunkReceived === 0) break;
       if (totalBytes > 0 && offset >= totalBytes) break;
@@ -1171,6 +1631,12 @@ export async function downloadAudioStreamToFile(options: {
   }
 
   options.onProgress(100, '0 B/s', '00:00');
+  return {
+    bytesReceived: downloadedBytes,
+    chunksCompleted: chunkNumber,
+    retriesUsed,
+    clientType: currentClientType,
+  };
 }
 
 export async function transcodeWithFfmpeg(options: {
@@ -1255,12 +1721,14 @@ export async function transcodeWithFfmpeg(options: {
 export async function resolveTrackPlayableSource(
   itemUrl: string,
   fallbackTitle: string,
-  rawCookies?: string
+  rawCookies?: string,
+  preferredClientType?: string,
+  requestedFormat?: string
 ): Promise<ResolvedVideoSource> {
   const parsed = new URL(itemUrl);
   const { videoId } = extractYouTubeIds(parsed);
   if (videoId) {
-    return resolveYouTubeAudioSource(videoId, fallbackTitle, rawCookies);
+    return resolveYouTubeAudioSource(videoId, fallbackTitle, rawCookies, preferredClientType, requestedFormat);
   }
   // Probe headers briefly for direct video/audio URL MIME so FFmpeg receives clean container extension
   let detectedMime = 'audio/mpeg';

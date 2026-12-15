@@ -406,13 +406,43 @@ export function decodeBase64Utf8(encoded: string): string {
   }
 }
 
+export const CONVERTER_CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MiB within 1-4 MB range
+export const MAX_CDN_403_RETRIES = 3;
+
+export function getRetryBackoffMs(attemptIndex: number): number {
+  const clamped = Math.max(0, Math.min(4, Math.floor(attemptIndex)));
+  return 1000 * Math.pow(2, clamped);
+}
+
+export function isStreamContainerCompatibleForResume(
+  previousMime: string,
+  nextMime: string
+): boolean {
+  const norm = (m: string) => m.split(';')[0].trim().toLowerCase();
+  const a = norm(previousMime);
+  const b = norm(nextMime);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const isMp4 = (s: string) => s.includes('audio/mp4') || s.includes('mp4a');
+  const isWebm = (s: string) => s.includes('webm') || s.includes('opus');
+  const isMp3 = (s: string) => s.includes('mpeg') || s.includes('mp3');
+  if (isMp4(a) && isMp4(b)) return true;
+  if (isWebm(a) && isWebm(b)) return true;
+  if (isMp3(a) && isMp3(b)) return true;
+  return false;
+}
+
 export function parseYtmateBootstrapConfig(
   html: string,
   js: string,
   siteOrigin: string
 ): YtmateBootstrapConfig | null {
-  const keyMatch = html.match(/decodeKey\(\s*['"]([^'"]+)['"]\s*\)/i);
-  const apiKey = keyMatch?.[1] ? decodeYtmateReversedKey(keyMatch[1]) : '';
+  const legacyKeyMatch = html.match(/decodeKey\(\s*['"]([^'"]+)['"]\s*\)/i);
+  const reversedAtobMatch = html.match(
+    /apiKey\s*=\s*atob\(\s*['"]([^'"]+)['"]\.split\(\s*['"]{2}\s*\)\.reverse\(\)\.join\(\s*['"]{2}\s*\)\s*\)/i
+  );
+  const encodedKey = legacyKeyMatch?.[1] || reversedAtobMatch?.[1] || '';
+  const apiKey = encodedKey ? decodeYtmateReversedKey(encodedKey) : '';
   if (!apiKey) return null;
 
   const endpointMatch = js.match(/endpoint\s*=\s*atob\(\s*['"]([^'"]+)['"]\s*\)/i);

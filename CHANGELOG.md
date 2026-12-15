@@ -1,5 +1,31 @@
 # Skytunes Changelog
 
+## v1.6.8 (Build 35) — YTMate Conversion Engine Fix (Engine v3.1.0)
+
+### Audio CDN HTTP 403 Mid-Download: Actual Root Causes
+1. **Broken YTMate Mirror Priority & Key Rotation (`SkytunesYtDlpEngine.java`)**:
+   - YTMate HTML rotated its bootstrap key loader from `decodeKey('...')` to `apiKey=atob('...'.split('').reverse().join(''))` with `eta.etacloud.org` / `gamma.gammacloud.net` endpoints.
+   - `parseYtmateBootstrapConfig` and `discoverYtmateMirrorConfig` returned `null` and fell back to an expired key (`403`), while `resolveAudioStream` still routed non-Opus formats (`mp3`/`m4a`/`wav`/`flac`) through YTMate ahead of InnerTube without HTTP-probing returned URLs first.
+2. **Stale/Empty Visitor Data & Fragile Primary Clients**:
+   - `www.youtube.com/sw.js_data` returned empty `visitorData: ''`, while `POST /youtubei/v1/visitor_id?prettyPrint=false` returned fresh valid `visitorData`.
+   - `TVHTML5_SIMPLY_EMBEDDED_PLAYER` (HTTP 403) and `MWEB` (`UNPLAYABLE`) failed consistently, while `IOS`/`ANDROID` without PO-tokens frequently throttle or `403` mid-stream on GVS CDNs.
+3. **512 KiB Chunks + Zero 403 Recovery**:
+   - Small `512 KiB` chunks yielded ~587 KiB/s throughput and zero recovery when GVS rotated/403'd a session token mid-transfer — failing immediately on the first 403 instead of refreshing the stream URL and resuming via `Range`.
+
+### Engine Changes (Conversion Engine Only; UI & Playback Untouched)
+- **Primary InnerTube Client (`ANDROID_VR_1.61` `1.61.48`, `clientId=28`)**: Chosen because live no-cookie testing confirmed it returns direct unencrypted adaptive audio formats (`cipher=0`, `pot=false`, `playabilityStatus=OK`) without account sign-in; falls back to `ANDROID_VR` (`1.60.19`), `IOS` (`20.10.4`), `ANDROID` (`20.10.38`), and HTTP-range-probed YTMate mirrors (`0–511` byte check).
+- **Proxy-Only Streaming**: Audio is always downloaded by the same backend (`server.ts` + `src/server/youtubeEngine.ts` or on-device `SkytunesYtDlpEngine.java` behind `127.0.0.1` `SkytunesLocalServer`) with matching IP, session, and headers end-to-end. Raw `googlevideo.com` URLs are never sent to the UI.
+- **2 MiB Range Chunks & 403 Resume**: Downloads in `2 MiB` (`2,097,152` B) chunks with identical `User-Agent`, `Accept`, `Referer`, and `Origin` per chunk. On HTTP `403`/`410`/`503`, logs `clientType`, `statusCode`, `bytesReceived`, `chunkNumber`, and `urlRefreshSuccess`, waits `1s -> 2s -> 4s` (up to 3 retries), requests a fresh stream URL, and resumes from `bytes=<bytesReceived>-` (or restarts cleanly at byte 0 if fallback changes the container MIME).
+- **Optional Encrypted Cookie Fallback**: Normal videos convert without cookies. Cookies are only queried as the final fallback (for age-restricted/members/bot-gated videos) and persisted encrypted at rest (`AES-256-GCM` on Node with `0600` key, `AndroidKeyStore` AES-GCM + fallback key file into `skytunes_cookies.enc` on Android).
+
+### Real Verification & Honest Limitations
+- **Unit Tests**: `44/44` passed (`npx --yes tsx --test src/utils/skytunes.test.ts`), including reversed-`atob` key parsing, 2 MiB chunking math, `AES-256-GCM` cookie round-trip, and mock HTTP server mid-transfer HTTP 403 at chunk 1 -> fresh URL refresh -> byte-identical `Range` resume with identical headers.
+- **Live No-Cookie Conversion (`/api/converter/*`)**:
+  - Direct raw engine test (`dQw4w9WgXcQ`, NO cookies): resolved via `ANDROID_VR_1.61` (`audio/webm; codecs="opus"`) in `223 ms`, downloaded `3,433,755 / 3,433,755` bytes across `2` chunks (`0` retries) in `432 ms` (`7,762 KiB/s`).
+  - Full `/api/converter/inspect` + `/api/converter/jobs` (MP3 192 kbps) + `/api/converter/jobs/:id/file/1` proxy test (NO cookies): completed in `9.05 s`, `hasRawGooglevideo=false`, served `8,524,042` bytes (`audio/mpeg`, `ID3` header `49443303`).
+- **Native APK / DEX Verification**: Compiled updated `SkytunesYtDlpEngine.java` into `classes.dex` inside `android-dist/skytunes.apk` (`versionCode=35`, `versionName=1.6.8`) using `javac` + `dalvik-exchange` + `aapt` + `zipalign` + `apksigner` (`v1/v2/v3` verified). Verified via `dexdump` & `strings` on `classes.dex` (`ANDROID_VR_1.61`, `3.1.0`, `skytunes_cookies.enc`, `chunkNumber=`, `urlRefreshSuccess=`).
+- **Limitations**: On datacenter/cloud container IPs, YouTube still returns `LOGIN_REQUIRED` ("Sign in to confirm you're not a bot") on some videos without cookies — expected IP reputation gating that does not occur on normal residential/mobile IPs unless the video itself is restricted. Physical Android device conversion was not run inside this Linux container (verified via Java compilation, DEX inspection, Node engine tests, and HTTP proxy tests).
+
 ## v1.6.8 (Build 35) — Volume Normalization Anti-Clipping Headroom & True-Peak Limiter Fix
 
 ### Volume Normalization Static & Crackle: Actual Root Cause

@@ -45,6 +45,7 @@ import {
   pickTempInputExtension,
   refreshYouTubeEngineSignatures,
   resolveTrackPlayableSource,
+  saveEncryptedCookies,
   transcodeWithFfmpeg,
   youtubeApiKeyPool,
 } from './src/server/youtubeEngine.ts';
@@ -491,7 +492,9 @@ async function runConversionJob(
         const resolved = await resolveTrackPlayableSource(
           item.url,
           item.title,
-          options.cookies
+          options.cookies,
+          undefined,
+          job.format
         );
         if (record.cancelled) break;
 
@@ -513,6 +516,19 @@ async function runConversionJob(
           destPath: rawInputPath,
           userAgent: resolved.userAgent,
           referer: resolved.referer,
+          origin: resolved.origin,
+          clientType: resolved.clientType,
+          mimeType: resolved.mimeType,
+          refreshStream: async ({ clientType }) => {
+            if (record.cancelled) return null;
+            return resolveTrackPlayableSource(
+              item.url,
+              item.title,
+              options.cookies,
+              clientType,
+              job.format
+            ).catch(() => null);
+          },
           isCancelled: () => record.cancelled,
           onProgress: (dlPercent, speed, eta) => {
             item.status = 'downloading';
@@ -2121,6 +2137,9 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
   converterRouter.post('/inspect', async (req: Request, res: Response) => {
     const url = typeof req.body?.url === 'string' ? req.body.url : '';
     const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies : undefined;
+    if (cookies && cookies.trim()) {
+      void saveEncryptedCookies(cookies);
+    }
     const check = validateMediaUrl(url);
     if (!check.valid || !check.normalizedUrl) {
       res.status(400).json({ error: check.reason || 'Invalid URL' });
@@ -2140,6 +2159,9 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
   converterRouter.post('/jobs', (req: Request, res: Response) => {
     const url = typeof req.body?.url === 'string' ? req.body.url : '';
     const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies : undefined;
+    if (cookies && cookies.trim()) {
+      void saveEncryptedCookies(cookies);
+    }
     const check = validateMediaUrl(url);
     if (!check.valid || !check.normalizedUrl) {
       res.status(400).json({ error: check.reason || 'Invalid URL' });
@@ -2415,8 +2437,11 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
       return;
     }
 
+    const safeAsciiName = entry.fileName.replace(/[^\x20-\x7E]/g, '_');
+    const safeUtf8Name = encodeURIComponent(entry.fileName);
     res.setHeader('Content-Type', entry.mimeType);
-    res.setHeader('Content-Disposition', `attachment; filename="${entry.fileName}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${safeUtf8Name}`);
+    res.setHeader('Content-Length', fs.statSync(entry.filePath).size);
     fs.createReadStream(entry.filePath).pipe(res);
   });
 

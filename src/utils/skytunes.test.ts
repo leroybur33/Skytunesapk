@@ -2281,6 +2281,147 @@ test('true-peak limiter (-1 dB ceiling), soft-clipping curve, -6 dB headroom, an
   assert.ok(bassLimitedPeak < 1.0, 'Bass-heavy output must never exceed 0 dBFS');
 });
 
+test('conversion engine parses modern YTMate apiKey, enforces 2 MiB chunking, encrypts optional cookies, and resumes after mid-stream HTTP 403', async () => {
+  const fs = await import('node:fs');
+  const fsp = await import('node:fs/promises');
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const path = await import('node:path');
+
+  const {
+    CONVERTER_CHUNK_SIZE_BYTES,
+    MAX_CDN_403_RETRIES,
+    getRetryBackoffMs,
+    isStreamContainerCompatibleForResume,
+    parseYtmateBootstrapConfig,
+  } = await import('./youtubeEngine');
+  const {
+    downloadAudioStreamToFile,
+    loadEncryptedCookies,
+    saveEncryptedCookies,
+  } = await import('../server/youtubeEngine');
+
+  // 1. Chunk size & retry constants
+  assert.ok(CONVERTER_CHUNK_SIZE_BYTES >= 1024 * 1024 && CONVERTER_CHUNK_SIZE_BYTES <= 4 * 1024 * 1024);
+  assert.equal(CONVERTER_CHUNK_SIZE_BYTES, 2 * 1024 * 1024);
+  assert.equal(MAX_CDN_403_RETRIES, 3);
+  assert.equal(getRetryBackoffMs(0), 1000);
+  assert.equal(getRetryBackoffMs(1), 2000);
+  assert.equal(getRetryBackoffMs(2), 4000);
+  assert.equal(isStreamContainerCompatibleForResume('audio/mp4; codecs="mp4a.40.2"', 'audio/mp4'), true);
+  assert.equal(isStreamContainerCompatibleForResume('audio/mp4', 'audio/webm'), false);
+
+  // 2. Modern reversed-atob apiKey + gamma.gammacloud.net JS parsing
+  const encodedRev = Buffer.from('ytmp3_test_live_key_99', 'utf8').toString('base64').split('').reverse().join('');
+  const mockHtml = `<script>var apiKey=atob('${encodedRev}'.split('').reverse().join(''));</script>`;
+  const mockJs = `var endpoint=atob("Z2FtbWFjbG91ZC5uZXQ=");xhr.open("GET","https://gamma."+endpoint+"/api/v1/auth?api_key="+apiKey);`;
+  const parsedCfg = parseYtmateBootstrapConfig(mockHtml, mockJs, 'https://yt-mp3.sc/');
+  assert.ok(parsedCfg);
+  assert.equal(parsedCfg?.apiKey, 'ytmp3_test_live_key_99');
+  assert.equal(parsedCfg?.endpoint, 'gammacloud.net');
+  assert.equal(parsedCfg?.authOrigin, 'https://gamma.gammacloud.net');
+
+  // 3. AES-256-GCM encrypted cookie storage round-trip
+  const tmpSecrets = await fsp.mkdtemp(path.join(os.tmpdir(), 'skytunes-cookie-test-'));
+  const sampleNetscape = [
+    '# Netscape HTTP Cookie File',
+    '.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tsecret_sapisid_value_123',
+    '.youtube.com\tTRUE\t/\tTRUE\t1893456000\tHSID\tsecret_hsid_456',
+  ].join('\n');
+  const savedOk = await saveEncryptedCookies(sampleNetscape, tmpSecrets);
+  assert.equal(savedOk, true);
+  const rawDiskText = await fsp.readFile(path.join(tmpSecrets, 'cookies.enc'), 'utf8');
+  assert.equal(rawDiskText.includes('secret_sapisid_value_123'), false, 'Cookies must be encrypted on disk');
+  const decrypted = await loadEncryptedCookies(tmpSecrets);
+  assert.equal(decrypted, 'SAPISID=secret_sapisid_value_123; HSID=secret_hsid_456');
+
+  // 4. Mid-download HTTP 403 at chunk 1 -> URL refresh -> Range resume from exact byte offset
+  const totalPayload = Buffer.alloc(CONVERTER_CHUNK_SIZE_BYTES + 128 * 1024);
+  for (let i = 0; i < totalPayload.length; i++) {
+    totalPayload[i] = i & 0xff;
+  }
+  const seenRanges: string[] = [];
+  const seenUserAgents: string[] = [];
+  let tokenVersion = 1;
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const tok = reqUrl.searchParams.get('tok');
+    const range = String(req.headers.range || '');
+    const ua = String(req.headers['user-agent'] || '');
+    seenRanges.push(range);
+    seenUserAgents.push(ua);
+
+    const m = range.match(/^bytes=(\d+)-(\d+)$/);
+    if (!m) {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    const start = Number(m[1]);
+    const end = Math.min(totalPayload.length - 1, Number(m[2]));
+
+    // Simulate CDN returning HTTP 403 on chunk 1 for old tok=1
+    if (start > 0 && tok === '1') {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden');
+      return;
+    }
+
+    const slice = totalPayload.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Type': 'audio/mp4',
+      'Content-Range': `bytes ${start}-${end}/${totalPayload.length}`,
+      'Content-Length': String(slice.length),
+    });
+    res.end(slice);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const destPath = path.join(tmpSecrets, 'resumed.m4a');
+
+  try {
+    const dlResult = await downloadAudioStreamToFile({
+      streamUrl: `http://127.0.0.1:${addr.port}/audio?tok=1`,
+      destPath,
+      userAgent: 'Skytunes-Test-VR/1.61.48',
+      clientType: 'ANDROID_VR_1.61',
+      mimeType: 'audio/mp4',
+      refreshStream: async ({ bytesReceived, clientType }) => {
+        assert.equal(bytesReceived, CONVERTER_CHUNK_SIZE_BYTES);
+        assert.equal(clientType, 'ANDROID_VR_1.61');
+        tokenVersion = 2;
+        return {
+          title: 'Resumed Track',
+          clientType: 'ANDROID_VR_1.61',
+          streamUrl: `http://127.0.0.1:${addr.port}/audio?tok=${tokenVersion}`,
+          mimeType: 'audio/mp4',
+          userAgent: 'Skytunes-Test-VR/1.61.48',
+        };
+      },
+      isCancelled: () => false,
+      onProgress: () => {},
+    });
+
+    assert.equal(dlResult.retriesUsed, 1);
+    assert.equal(dlResult.bytesReceived, totalPayload.length);
+    assert.equal(dlResult.chunksCompleted, 2);
+    // Identical User-Agent sent across initial chunk, 403 chunk, and resumed chunk
+    assert.ok(seenUserAgents.every((u) => u === 'Skytunes-Test-VR/1.61.48'));
+    assert.equal(seenRanges[0], `bytes=0-${CONVERTER_CHUNK_SIZE_BYTES - 1}`);
+    assert.equal(seenRanges[1], `bytes=${CONVERTER_CHUNK_SIZE_BYTES}-${totalPayload.length - 1}`);
+    assert.equal(seenRanges[2], `bytes=${CONVERTER_CHUNK_SIZE_BYTES}-${totalPayload.length - 1}`);
+
+    const written = await fsp.readFile(destPath);
+    assert.equal(Buffer.compare(written, totalPayload), 0, 'Resumed file bytes must match source exactly');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await fsp.rm(tmpSecrets, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+
 
 
 

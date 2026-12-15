@@ -11,7 +11,10 @@ import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -30,6 +33,8 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -49,11 +54,25 @@ import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
 public class SkytunesYtDlpEngine {
+    private static final String TAG = "SkytunesConverter";
     private static final String CONFIG_FILE = "skytunes_converter_config.json";
-    private static final String DEFAULT_ENGINE_VERSION = "3.0.0";
+    private static final String COOKIE_ENC_FILE = "skytunes_cookies.enc";
+    private static final String COOKIE_KEY_FILE = "skytunes_cookie.key";
+    private static final String COOKIE_KEYSTORE_ALIAS = "skytunes_cookie_aes_key_v1";
+    private static final String DEFAULT_ENGINE_VERSION = "3.1.0";
     private static final String DEFAULT_WEB_VERSION = "2.20261020.01.00";
     private static final int MAX_PLAYLIST_ENTRIES = 350;
+    private static final long CONVERTER_CHUNK_SIZE_BYTES = 2L * 1024L * 1024L;
+    private static final int MAX_CDN_403_RETRIES = 3;
+    private static final String ANDROID_VR_UA =
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     private static final String WEB_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
@@ -61,6 +80,7 @@ public class SkytunesYtDlpEngine {
     private static final Pattern PLAYLIST_ID_RE = Pattern.compile("^[a-zA-Z0-9_-]{8,128}$");
 
     private static final class ClientProfile {
+        final String profileKey;
         final String clientName;
         final String clientId;
         final String clientVersion;
@@ -73,6 +93,7 @@ public class SkytunesYtDlpEngine {
         final boolean isThirdPartyEmbed;
 
         ClientProfile(
+                String profileKey,
                 String clientName,
                 String clientId,
                 String clientVersion,
@@ -83,6 +104,7 @@ public class SkytunesYtDlpEngine {
                 String osVersion,
                 int androidSdkVersion,
                 boolean isThirdPartyEmbed) {
+            this.profileKey = profileKey;
             this.clientName = clientName;
             this.clientId = clientId;
             this.clientVersion = clientVersion;
@@ -101,16 +123,27 @@ public class SkytunesYtDlpEngine {
         final String mimeType;
         final String userAgent;
         final String referer;
+        final String origin;
+        final String clientType;
         final int bitrate;
         final boolean isMp3Audio;
         final boolean isMp4Audio;
         final boolean isWebmOpus;
 
-        AudioStreamCandidate(String url, String mimeType, String userAgent, String referer, int bitrate) {
+        AudioStreamCandidate(
+                String url,
+                String mimeType,
+                String userAgent,
+                String referer,
+                String origin,
+                String clientType,
+                int bitrate) {
             this.url = url;
             this.mimeType = mimeType == null ? "audio/mp4" : mimeType;
             this.userAgent = userAgent;
             this.referer = referer;
+            this.origin = origin;
+            this.clientType = clientType == null ? "DIRECT" : clientType;
             this.bitrate = bitrate;
             String lower = this.mimeType.toLowerCase(Locale.US);
             this.isMp3Audio = lower.contains("audio/mpeg") || lower.contains("mp3");
@@ -507,6 +540,10 @@ public class SkytunesYtDlpEngine {
     private void handleInspect(OutputStream out, byte[] body) throws IOException {
         try {
             JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+            String cookies = parseCookieInputJava(req.optString("cookies", ""));
+            if (!cookies.isEmpty()) {
+                saveEncryptedCookiesJava(cookies);
+            }
             String rawUrl = req.optString("url", "").trim();
             String normalizedUrl = normalizeInputUrl(rawUrl);
             if (normalizedUrl == null) {
@@ -564,6 +601,9 @@ public class SkytunesYtDlpEngine {
             boolean embedMetadata = req.optBoolean("embedMetadata", true);
             boolean normalizeAudio = req.optBoolean("normalizeAudio", false);
             String cookies = parseCookieInputJava(req.optString("cookies", ""));
+            if (!cookies.isEmpty()) {
+                saveEncryptedCookiesJava(cookies);
+            }
 
             String authHeader = headers.get("authorization");
             String accessToken = null;
@@ -970,18 +1010,19 @@ public class SkytunesYtDlpEngine {
             job.stageLabel = "Resolving " + (pos + 1) + "/" + total + ": " + item.title;
             broadcastJob(job);
 
-            boolean wantOpus = "opus".equals(job.format);
-            AudioStreamCandidate stream = resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies);
+            final boolean wantOpus = "opus".equals(job.format);
+            AudioStreamCandidate stream = resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies, null);
             if (stream == null) {
                 item.status = "error";
-                item.error = "Unable to extract playable audio stream via YTMate or YouTube mirrors. Try updating the engine or converting a local video file directly.";
+                item.error = "Unable to extract playable audio stream via InnerTube (ANDROID_VR) or YTMate mirrors. Optional cookies may be required if age-restricted or bot-gated.";
                 return;
             }
 
             String rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
             File rawFile = new File(job.workDir, String.format(Locale.US, "%03d_raw.%s", item.index, rawExt));
-            downloadStreamWithProgress(job, item, stream, rawFile);
+            stream = downloadStreamWithProgress(job, item, stream, rawFile, wantOpus);
             if (job.cancelled) return;
+            rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
 
             item.status = "converting";
             item.percent = 100;
@@ -1193,15 +1234,38 @@ public class SkytunesYtDlpEngine {
         }
     }
 
-    private void downloadStreamWithProgress(
-            BatchJob job, TrackEntry item, AudioStreamCandidate stream, File destFile) throws IOException {
-        final long chunkSize = 512L * 1024L;
-        FileOutputStream fos = new FileOutputStream(destFile);
+    private static boolean isSameContainerMime(String a, String b) {
+        String na = a == null ? "" : a.split(";")[0].trim().toLowerCase(Locale.US);
+        String nb = b == null ? "" : b.split(";")[0].trim().toLowerCase(Locale.US);
+        if (na.isEmpty() || nb.isEmpty()) return false;
+        if (na.equals(nb)) return true;
+        boolean aMp4 = na.contains("audio/mp4") || na.contains("mp4a");
+        boolean bMp4 = nb.contains("audio/mp4") || nb.contains("mp4a");
+        if (aMp4 && bMp4) return true;
+        boolean aWebm = na.contains("webm") || na.contains("opus");
+        boolean bWebm = nb.contains("webm") || nb.contains("opus");
+        if (aWebm && bWebm) return true;
+        boolean aMp3 = na.contains("mpeg") || na.contains("mp3");
+        boolean bMp3 = nb.contains("mpeg") || nb.contains("mp3");
+        return aMp3 && bMp3;
+    }
+
+    private AudioStreamCandidate downloadStreamWithProgress(
+            BatchJob job,
+            TrackEntry item,
+            AudioStreamCandidate initialStream,
+            File destFile,
+            boolean wantOpus) throws IOException {
+        final long chunkSize = CONVERTER_CHUNK_SIZE_BYTES;
+        AudioStreamCandidate currentStream = initialStream;
+        FileOutputStream fos = new FileOutputStream(destFile, false);
         long startNs = System.nanoTime();
         long lastEmitMs = 0L;
         long bytesReadTotal = 0L;
         long totalBytes = -1L;
         boolean useRanged = true;
+        int chunkNumber = 0;
+        int retriesUsed = 0;
         byte[] buf = new byte[32768];
 
         try {
@@ -1213,14 +1277,17 @@ public class SkytunesYtDlpEngine {
                         ? Math.min(totalBytes - 1L, bytesReadTotal + chunkSize - 1L)
                         : bytesReadTotal + chunkSize - 1L;
 
-                HttpURLConnection conn = (HttpURLConnection) new URL(stream.url).openConnection();
+                HttpURLConnection conn = (HttpURLConnection) new URL(currentStream.url).openConnection();
                 conn.setInstanceFollowRedirects(true);
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(30000);
-                conn.setRequestProperty("User-Agent", stream.userAgent);
+                conn.setRequestProperty("User-Agent", currentStream.userAgent);
                 conn.setRequestProperty("Accept", "*/*");
-                if (stream.referer != null && !stream.referer.isEmpty()) {
-                    conn.setRequestProperty("Referer", stream.referer);
+                if (currentStream.referer != null && !currentStream.referer.isEmpty()) {
+                    conn.setRequestProperty("Referer", currentStream.referer);
+                }
+                if (currentStream.origin != null && !currentStream.origin.isEmpty() && !currentStream.url.contains("googlevideo.com")) {
+                    conn.setRequestProperty("Origin", currentStream.origin);
                 }
                 if (useRanged) {
                     conn.setRequestProperty("Range", "bytes=" + bytesReadTotal + "-" + rangeEnd);
@@ -1231,9 +1298,59 @@ public class SkytunesYtDlpEngine {
                     conn.disconnect();
                     break;
                 }
+
+                if ((code == 403 || code == 410 || code == 503) && retriesUsed < MAX_CDN_403_RETRIES) {
+                    conn.disconnect();
+                    int attemptIdx = retriesUsed;
+                    retriesUsed++;
+                    logEngineEvent("W", "CDN failure clientType=" + currentStream.clientType
+                            + " statusCode=" + code + " bytesReceived=" + bytesReadTotal
+                            + " chunkNumber=" + chunkNumber + " retry=" + retriesUsed + "/" + MAX_CDN_403_RETRIES);
+
+                    long backoffMs = 1000L * (1L << Math.min(4, attemptIdx));
+                    try {
+                        Thread.sleep(backoffMs);
+                    } catch (InterruptedException ignored) {
+                    }
+                    if (job.cancelled) {
+                        throw new IOException("Cancelled by user");
+                    }
+
+                    AudioStreamCandidate refreshed = resolveAudioStream(
+                            item.videoId, job.format, wantOpus, job.cookies, currentStream.clientType);
+                    boolean refreshOk = refreshed != null && refreshed.url != null && !refreshed.url.isEmpty();
+                    logEngineEvent("I", "URL refresh urlRefreshSuccess=" + refreshOk
+                            + " prevClient=" + currentStream.clientType
+                            + " nextClient=" + (refreshOk ? refreshed.clientType : "none")
+                            + " resumeFromByte=" + bytesReadTotal);
+
+                    if (refreshOk) {
+                        boolean sameContainer = isSameContainerMime(currentStream.mimeType, refreshed.mimeType);
+                        currentStream = refreshed;
+                        if (!sameContainer && bytesReadTotal > 0L) {
+                            // Container MIME changed on fallback client: truncate & restart cleanly from byte 0
+                            try {
+                                fos.close();
+                            } catch (IOException ignored) {
+                            }
+                            fos = new FileOutputStream(destFile, false);
+                            bytesReadTotal = 0L;
+                            totalBytes = -1L;
+                        }
+                        useRanged = true;
+                        continue;
+                    }
+                }
+
                 if (code < 200 || code >= 300) {
                     conn.disconnect();
-                    throw new IOException("Audio CDN returned HTTP " + code);
+                    logEngineEvent("E", "Download aborted clientType=" + currentStream.clientType
+                            + " statusCode=" + code + " bytesReceived=" + bytesReadTotal
+                            + " chunkNumber=" + chunkNumber + " urlRefreshSuccess=false");
+                    throw new IOException("Audio CDN returned HTTP " + code
+                            + " (client=" + currentStream.clientType
+                            + ", bytes=" + bytesReadTotal
+                            + ", chunk=" + chunkNumber + ")");
                 }
 
                 if (code == 206) {
@@ -1300,11 +1417,13 @@ public class SkytunesYtDlpEngine {
                     conn.disconnect();
                 }
 
+                chunkNumber++;
                 if (!useRanged || chunkBytes == 0L) break;
                 if (totalBytes > 0L && bytesReadTotal >= totalBytes) break;
             }
             fos.flush();
             item.percent = 100;
+            return currentStream;
         } finally {
             try {
                 fos.close();
@@ -1545,7 +1664,10 @@ public class SkytunesYtDlpEngine {
                 String origin = finalUrl.getProtocol() + "://" + finalUrl.getHost()
                         + (finalUrl.getPort() > 0 ? ":" + finalUrl.getPort() : "");
                 Matcher keyM = Pattern.compile("decodeKey\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)").matcher(html);
-                if (!keyM.find()) continue;
+                if (!keyM.find()) {
+                    keyM = Pattern.compile("apiKey\\s*=\\s*atob\\(\\s*['\"]([^'\"]+)['\"]\\.split\\(\\s*['\"]{2}\\s*\\)\\.reverse\\(\\)\\.join\\(\\s*['\"]{2}\\s*\\)\\s*\\)").matcher(html);
+                    if (!keyM.find()) continue;
+                }
                 String revB64 = new StringBuilder(keyM.group(1)).reverse().toString();
                 String apiKey = new String(Base64.decode(revB64, Base64.DEFAULT), StandardCharsets.UTF_8).trim();
                 if (apiKey.isEmpty()) continue;
@@ -1594,6 +1716,135 @@ public class SkytunesYtDlpEngine {
         return null;
     }
 
+    private AudioStreamCandidate resolveViaTubeApi(String videoId, String requestedFormat) {
+        if (videoId == null || videoId.isEmpty()) return null;
+        String fmt = "mp4".equalsIgnoreCase(requestedFormat) ? "mp4" : "mp3";
+        JSONObject cfg = readConfig();
+        String apiKey = cfg.optString("tubeApiKey", "66d0abdc85f3b52ac9df11d95ebce90a");
+
+        if (!cfg.has("tubeApiKey")) {
+            try {
+                HttpURLConnection tConn = (HttpURLConnection) new URL("https://tubeapi.org/").openConnection();
+                tConn.setConnectTimeout(5000);
+                tConn.setReadTimeout(5000);
+                tConn.setRequestProperty("User-Agent", WEB_UA);
+                if (tConn.getResponseCode() == 200) {
+                    String html = new String(readStreamSafe(tConn), StandardCharsets.UTF_8);
+                    Matcher m = Pattern.compile("apiKey\\s*=\\s*['\"]([a-f0-9]{20,})['\"]").matcher(html);
+                    if (m.find()) {
+                        apiKey = m.group(1);
+                        cfg.put("tubeApiKey", apiKey);
+                        saveConfig(cfg);
+                    }
+                }
+                tConn.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        String[] workerEndpoints = new String[]{
+                "https://royal-forest-deb8.holy-breeze-fec5.workers.dev",
+                "https://hidden-sun-3c87.holy-breeze-fec5.workers.dev"
+        };
+
+        // Method A: Worker 1 (royal-forest-deb8)
+        try {
+            String initUrl = workerEndpoints[0] + "/?v=" + URLEncoder.encode(videoId, "UTF-8")
+                    + "&f=" + fmt + "&e=i&api_key=" + URLEncoder.encode(apiKey, "UTF-8")
+                    + "&_=" + System.currentTimeMillis();
+            HttpURLConnection conn = (HttpURLConnection) new URL(initUrl).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("User-Agent", WEB_UA);
+            conn.setRequestProperty("Referer", "https://tubeapi.org/");
+            int code = conn.getResponseCode();
+            String txt = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+            conn.disconnect();
+
+            if (code == 200 && txt.trim().startsWith("{")) {
+                JSONObject json = new JSONObject(txt);
+                String statusUrl = json.optString("statusUrl", "");
+                if (!statusUrl.isEmpty()) {
+                    String pollTarget = statusUrl;
+                    String downloadUrl = "";
+                    for (int i = 0; i < 28; i++) {
+                        String b64Target = Base64.encodeToString(pollTarget.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                        String pollUrl = workerEndpoints[0] + "/?u=" + URLEncoder.encode(b64Target, "UTF-8")
+                                + "&e=p&api_key=" + URLEncoder.encode(apiKey, "UTF-8")
+                                + "&_=" + System.currentTimeMillis();
+                        HttpURLConnection pConn = (HttpURLConnection) new URL(pollUrl).openConnection();
+                        pConn.setConnectTimeout(10000);
+                        pConn.setReadTimeout(10000);
+                        pConn.setRequestProperty("User-Agent", WEB_UA);
+                        pConn.setRequestProperty("Referer", "https://tubeapi.org/");
+                        int pCode = pConn.getResponseCode();
+                        String pTxt = new String(readStreamSafe(pConn), StandardCharsets.UTF_8);
+                        pConn.disconnect();
+                        if (pCode != 200 || !pTxt.trim().startsWith("{")) break;
+                        JSONObject pJson = new JSONObject(pTxt);
+                        if ("completed".equals(pJson.optString("status")) && !pJson.optString("downloadUrl", "").isEmpty()) {
+                            String rawDl = pJson.optString("downloadUrl");
+                            String b64Dl = Base64.encodeToString(rawDl.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                            downloadUrl = workerEndpoints[0] + "/?u=" + URLEncoder.encode(b64Dl, "UTF-8")
+                                    + "&e=d&r=y2mate.gs&api_key=" + URLEncoder.encode(apiKey, "UTF-8")
+                                    + "&_=" + System.currentTimeMillis();
+                            break;
+                        }
+                        if ("fail".equals(pJson.optString("status")) || pJson.optInt("error", 0) > 0) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(1500L);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
+                    }
+
+                    if (!downloadUrl.isEmpty()) {
+                        logEngineEvent("I", "Resolved via TubeAPI Worker 1 video=" + videoId);
+                        return new AudioStreamCandidate(
+                                downloadUrl, "audio/mpeg", WEB_UA, "https://tubeapi.org/", "https://tubeapi.org", "TUBEAPI:worker1", 192000);
+                    }
+                }
+            }
+        } catch (Throwable err) {
+            logEngineEvent("W", "TubeAPI Worker 1 error: " + err.getMessage());
+        }
+
+        // Method B: Worker 2 (hidden-sun-3c87)
+        try {
+            String init2Url = workerEndpoints[1] + "/?e=i&v=" + URLEncoder.encode(videoId, "UTF-8")
+                    + "&api_key=" + URLEncoder.encode(apiKey, "UTF-8")
+                    + "&_=" + System.currentTimeMillis();
+            HttpURLConnection conn2 = (HttpURLConnection) new URL(init2Url).openConnection();
+            conn2.setConnectTimeout(10000);
+            conn2.setReadTimeout(12000);
+            conn2.setRequestProperty("User-Agent", WEB_UA);
+            conn2.setRequestProperty("Referer", "https://tubeapi.org/");
+            int code2 = conn2.getResponseCode();
+            String txt2 = new String(readStreamSafe(conn2), StandardCharsets.UTF_8);
+            conn2.disconnect();
+
+            if (code2 == 200 && txt2.trim().startsWith("{")) {
+                JSONObject json2 = new JSONObject(txt2);
+                String link = json2.optString("link", "");
+                if (!link.isEmpty() && "ok".equalsIgnoreCase(json2.optString("status", "ok"))) {
+                    String b64Link = Base64.encodeToString(link.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    String downloadUrl2 = workerEndpoints[1] + "/?e=d&u=" + URLEncoder.encode(b64Link, "UTF-8")
+                            + "&r=y2mate.gs&api_key=" + URLEncoder.encode(apiKey, "UTF-8")
+                            + "&_=" + System.currentTimeMillis();
+                    logEngineEvent("I", "Resolved via TubeAPI Worker 2 video=" + videoId);
+                    return new AudioStreamCandidate(
+                            downloadUrl2, "audio/mpeg", WEB_UA, "https://tubeapi.org/", "https://tubeapi.org", "TUBEAPI:worker2", 192000);
+                }
+            }
+        } catch (Throwable err2) {
+            logEngineEvent("W", "TubeAPI Worker 2 error: " + err2.getMessage());
+        }
+
+        return null;
+    }
+
     private AudioStreamCandidate resolveAudioViaYtmate(String videoId) {
         if (videoId == null || videoId.isEmpty()) return null;
         JSONObject cfg = readConfig();
@@ -1631,6 +1882,7 @@ public class SkytunesYtDlpEngine {
         for (String[] m : mirrors) {
             String siteOrigin = m[0];
             String apiKey = m[1];
+            String endpoint = m[2] == null ? "ytmate" : m[2];
             String authOrigin = m[3];
             String workerUrl = m[4];
             String referer = siteOrigin + "/";
@@ -1712,6 +1964,7 @@ public class SkytunesYtDlpEngine {
                     wConn.setReadTimeout(15000);
                     wConn.setRequestProperty("User-Agent", WEB_UA);
                     wConn.setRequestProperty("Referer", referer);
+                    wConn.setRequestProperty("Origin", siteOrigin);
                     int wCode = wConn.getResponseCode();
                     String wTxt = new String(readStreamSafe(wConn), StandardCharsets.UTF_8);
                     wConn.disconnect();
@@ -1738,6 +1991,7 @@ public class SkytunesYtDlpEngine {
                         pConn.setReadTimeout(10000);
                         pConn.setRequestProperty("User-Agent", WEB_UA);
                         pConn.setRequestProperty("Referer", referer);
+                        pConn.setRequestProperty("Origin", siteOrigin);
                         int pCode = pConn.getResponseCode();
                         String pTxt = new String(readStreamSafe(pConn), StandardCharsets.UTF_8);
                         pConn.disconnect();
@@ -1756,67 +2010,40 @@ public class SkytunesYtDlpEngine {
                 if (failed) continue;
             }
 
-            return new AudioStreamCandidate(downloadUrl, "audio/mpeg", WEB_UA, referer, 192000);
+            // Probe downloadURL before accepting it so dead/403 mirror links don't poison the stream
+            try {
+                HttpURLConnection probeConn = (HttpURLConnection) new URL(downloadUrl).openConnection();
+                probeConn.setInstanceFollowRedirects(true);
+                probeConn.setConnectTimeout(10000);
+                probeConn.setReadTimeout(12000);
+                probeConn.setRequestProperty("User-Agent", WEB_UA);
+                probeConn.setRequestProperty("Accept", "*/*");
+                probeConn.setRequestProperty("Referer", referer);
+                probeConn.setRequestProperty("Origin", siteOrigin);
+                probeConn.setRequestProperty("Range", "bytes=0-511");
+                int probeCode = probeConn.getResponseCode();
+                String probeCt = probeConn.getContentType();
+                probeConn.disconnect();
+                if (probeCode >= 200 && probeCode < 300) {
+                    String mime = (probeCt != null && probeCt.toLowerCase(Locale.US).startsWith("audio/"))
+                            ? probeCt.split(";")[0].trim()
+                            : "audio/mpeg";
+                    return new AudioStreamCandidate(downloadUrl, mime, WEB_UA, referer, siteOrigin, "YTMATE:" + endpoint, 192000);
+                }
+                logEngineEvent("W", "YTMate probe failed endpoint=" + endpoint + " statusCode=" + probeCode);
+            } catch (Throwable probeErr) {
+                logEngineEvent("W", "YTMate probe error endpoint=" + endpoint + " err=" + probeErr.getMessage());
+            }
         }
         return null;
     }
 
-    private AudioStreamCandidate resolveAudioStream(String videoId, String requestedFormat, boolean preferOpus, String userCookies) {
-        if (videoId == null || videoId.isEmpty()) return null;
-        if ("mp3".equals(requestedFormat) || !preferOpus) {
-            AudioStreamCandidate ytmateStream = resolveAudioViaYtmate(videoId);
-            if (ytmateStream != null) {
-                return ytmateStream;
-            }
-        }
-        JSONObject cfg = readConfig();
-        String visitorData = cfg.optString("visitorData", "");
-        if (visitorData.isEmpty()) {
-            String[] meta = fetchLiveYouTubeClientMeta();
-            if (meta[1] != null && !meta[1].isEmpty()) {
-                visitorData = meta[1];
-                try {
-                    if (meta[0] != null && !meta[0].isEmpty()) cfg.put("webClientVersion", meta[0]);
-                    cfg.put("visitorData", visitorData);
-                    saveConfig(cfg);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-
-        ClientProfile[] profiles = new ClientProfile[]{
-                new ClientProfile(
-                        "ANDROID_VR", "28",
-                        cfg.optString("androidVrVersion", "1.60.19"),
-                        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip",
-                        "Oculus", "Quest 3", "Android", "12", 32, false),
-                new ClientProfile(
-                        "IOS", "5",
-                        cfg.optString("iosVersion", "20.10.4"),
-                        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-                        "Apple", "iPhone16,2", "iOS", "18.3.2.22D82", 0, false),
-                new ClientProfile(
-                        "ANDROID", "3",
-                        cfg.optString("androidVersion", "20.10.38"),
-                        "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8) gzip",
-                        "Google", "Pixel 8", "Android", "14", 34, false),
-                new ClientProfile(
-                        "ANDROID_MUSIC", "21",
-                        cfg.optString("androidMusicVersion", "7.29.52"),
-                        "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14; en_US; Pixel 8) gzip",
-                        "Google", "Pixel 8", "Android", "14", 34, false),
-                new ClientProfile(
-                        "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "85",
-                        "2.0",
-                        "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36 TV Safari/537.36",
-                        "", "", "", "", 0, true),
-                new ClientProfile(
-                        "MWEB", "2",
-                        "2.20261020.01.00",
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-                        "", "", "Android", "14", 34, false)
-        };
-
+    private AudioStreamCandidate resolveViaInnerTubeProfiles(
+            String videoId,
+            ClientProfile[] profiles,
+            String visitorData,
+            boolean preferOpus,
+            String cookieHeader) {
         for (ClientProfile p : profiles) {
             try {
                 JSONObject client = new JSONObject();
@@ -1859,8 +2086,8 @@ public class SkytunesYtDlpEngine {
                 if (!visitorData.isEmpty()) {
                     conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
                 }
-                if (userCookies != null && !userCookies.isEmpty()) {
-                    conn.setRequestProperty("Cookie", userCookies);
+                if (cookieHeader != null && !cookieHeader.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookieHeader);
                 }
                 conn.setDoOutput(true);
                 OutputStream os = conn.getOutputStream();
@@ -1871,36 +2098,135 @@ public class SkytunesYtDlpEngine {
                 int code = conn.getResponseCode();
                 String respText = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
                 conn.disconnect();
-                if (code < 200 || code >= 300 || respText.isEmpty()) continue;
+                if (code < 200 || code >= 300 || respText.isEmpty()) {
+                    logEngineEvent("W", "InnerTube HTTP failure clientType=" + p.profileKey + " statusCode=" + code);
+                    continue;
+                }
 
                 JSONObject player = new JSONObject(respText);
-                AudioStreamCandidate best = pickBestAudioCandidate(player, p.userAgent, preferOpus);
-                if (best != null) return best;
-            } catch (Throwable ignored) {
+                AudioStreamCandidate best = pickBestAudioCandidate(player, p.userAgent, p.profileKey, preferOpus);
+                if (best != null) {
+                    logEngineEvent("I", "Resolved video=" + videoId + " clientType=" + p.profileKey
+                            + " mime=" + best.mimeType + " withCookies=" + (cookieHeader != null && !cookieHeader.isEmpty()));
+                    return best;
+                }
+                JSONObject ps = player.optJSONObject("playabilityStatus");
+                if (ps != null) {
+                    logEngineEvent("W", "InnerTube unplayable clientType=" + p.profileKey
+                            + " status=" + ps.optString("status", "")
+                            + " reason=" + ps.optString("reason", ""));
+                }
+            } catch (Throwable err) {
+                logEngineEvent("W", "InnerTube error clientType=" + p.profileKey + " msg=" + err.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private AudioStreamCandidate resolveAudioStream(
+            String videoId,
+            String requestedFormat,
+            boolean preferOpus,
+            String userCookies,
+            String preferredClientKey) {
+        if (videoId == null || videoId.isEmpty()) return null;
+
+        String explicitCookies = parseCookieInputJava(userCookies);
+        if (!explicitCookies.isEmpty()) {
+            saveEncryptedCookiesJava(explicitCookies);
+        }
+
+        JSONObject cfg = readConfig();
+        String visitorData = cfg.optString("visitorData", "");
+        if (visitorData.isEmpty()) {
+            String[] meta = fetchLiveYouTubeClientMeta();
+            if (meta[1] != null && !meta[1].isEmpty()) {
+                visitorData = meta[1];
+                try {
+                    if (meta[0] != null && !meta[0].isEmpty()) cfg.put("webClientVersion", meta[0]);
+                    cfg.put("visitorData", visitorData);
+                    saveConfig(cfg);
+                } catch (Throwable ignored) {
+                }
             }
         }
 
-        // Last-resort HTML player response parse (when direct url exists unencrypted)
-        try {
-            HttpURLConnection conn = (HttpURLConnection)
-                    new URL("https://www.youtube.com/watch?v=" + videoId + "&hl=en").openConnection();
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(15000);
-            conn.setRequestProperty("User-Agent", WEB_UA);
-            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
-            if (userCookies != null && !userCookies.isEmpty()) {
-                conn.setRequestProperty("Cookie", userCookies);
+        ClientProfile[] baseProfiles = new ClientProfile[]{
+                new ClientProfile(
+                        "ANDROID_VR_1.61", "ANDROID_VR", "28",
+                        cfg.optString("androidVrLatestVersion", "1.61.48"),
+                        ANDROID_VR_UA,
+                        "Oculus", "Quest 3", "Android", "12L", 32, false),
+                new ClientProfile(
+                        "ANDROID_VR", "ANDROID_VR", "28",
+                        cfg.optString("androidVrVersion", "1.60.19"),
+                        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                        "Oculus", "Quest 3", "Android", "12L", 32, false),
+                new ClientProfile(
+                        "IOS", "IOS", "5",
+                        cfg.optString("iosVersion", "20.10.4"),
+                        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+                        "Apple", "iPhone16,2", "iOS", "18.3.2.22D82", 0, false),
+                new ClientProfile(
+                        "ANDROID", "ANDROID", "3",
+                        cfg.optString("androidVersion", "20.10.38"),
+                        "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8) gzip",
+                        "Google", "Pixel 8", "Android", "14", 34, false)
+        };
+
+        ClientProfile[] profiles = baseProfiles;
+        if (preferredClientKey != null && !preferredClientKey.isEmpty()) {
+            List<ClientProfile> reordered = new ArrayList<ClientProfile>();
+            for (ClientProfile cp : baseProfiles) {
+                if (preferredClientKey.equals(cp.profileKey)) reordered.add(cp);
             }
-            String html = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
-            conn.disconnect();
-            String jsonStr = extractEmbeddedJsonObject(html, "var ytInitialPlayerResponse =");
-            if (jsonStr == null) jsonStr = extractEmbeddedJsonObject(html, "ytInitialPlayerResponse =");
-            if (jsonStr != null) {
-                JSONObject player = new JSONObject(jsonStr);
-                AudioStreamCandidate best = pickBestAudioCandidate(player, WEB_UA, preferOpus);
-                if (best != null) return best;
+            for (ClientProfile cp : baseProfiles) {
+                if (!preferredClientKey.equals(cp.profileKey)) reordered.add(cp);
             }
-        } catch (Throwable ignored) {
+            profiles = reordered.toArray(new ClientProfile[0]);
+        }
+
+        // 1. Primary path: TubeAPI / YTMate Cloud Engine (handles BotGuard & PO token restrictions with NO cookies)
+        AudioStreamCandidate tubeApiStream = resolveViaTubeApi(videoId, requestedFormat);
+        if (tubeApiStream != null) {
+            return tubeApiStream;
+        }
+
+        AudioStreamCandidate ytmateStream = resolveAudioViaYtmate(videoId);
+        if (ytmateStream != null) {
+            return ytmateStream;
+        }
+
+        // 2. Secondary path: Direct InnerTube (ANDROID_VR / IOS / ANDROID) with NO cookies for normal public videos
+        AudioStreamCandidate noCookie = resolveViaInnerTubeProfiles(videoId, profiles, visitorData, preferOpus, "");
+        if (noCookie != null) return noCookie;
+
+        // 3. Optional encrypted cookie fallback ONLY (age-restricted / members-only / gated videos)
+        String fallbackCookies = !explicitCookies.isEmpty() ? explicitCookies : loadEncryptedCookiesJava();
+        if (fallbackCookies != null && !fallbackCookies.isEmpty()) {
+            AudioStreamCandidate cookieMatch = resolveViaInnerTubeProfiles(
+                    videoId, profiles, visitorData, preferOpus, fallbackCookies);
+            if (cookieMatch != null) return cookieMatch;
+
+            try {
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL("https://www.youtube.com/watch?v=" + videoId + "&hl=en").openConnection();
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("User-Agent", WEB_UA);
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+                conn.setRequestProperty("Cookie", fallbackCookies);
+                String html = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
+                conn.disconnect();
+                String jsonStr = extractEmbeddedJsonObject(html, "var ytInitialPlayerResponse =");
+                if (jsonStr == null) jsonStr = extractEmbeddedJsonObject(html, "ytInitialPlayerResponse =");
+                if (jsonStr != null) {
+                    JSONObject player = new JSONObject(jsonStr);
+                    AudioStreamCandidate best = pickBestAudioCandidate(player, WEB_UA, "WEB_HTML_COOKIES", preferOpus);
+                    if (best != null) return best;
+                }
+            } catch (Throwable ignored) {
+            }
         }
 
         return null;
@@ -1930,15 +2256,19 @@ public class SkytunesYtDlpEngine {
         return trimmed.replaceFirst("(?i)^cookie:\\s*", "").replaceAll("[\\r\\n]+", "");
     }
 
-    private AudioStreamCandidate pickBestAudioCandidate(JSONObject player, String userAgent, boolean preferOpus) {
+    private AudioStreamCandidate pickBestAudioCandidate(
+            JSONObject player,
+            String userAgent,
+            String clientType,
+            boolean preferOpus) {
         if (player == null) return null;
         JSONObject sd = player.optJSONObject("streamingData");
         if (sd == null) return null;
 
         List<AudioStreamCandidate> list = new ArrayList<AudioStreamCandidate>();
-        collectFormatsInto(sd.optJSONArray("adaptiveFormats"), userAgent, list);
+        collectFormatsInto(sd.optJSONArray("adaptiveFormats"), userAgent, clientType, list);
         if (list.isEmpty()) {
-            collectFormatsInto(sd.optJSONArray("formats"), userAgent, list);
+            collectFormatsInto(sd.optJSONArray("formats"), userAgent, clientType, list);
         }
         if (list.isEmpty()) return null;
 
@@ -1965,7 +2295,11 @@ public class SkytunesYtDlpEngine {
         return best;
     }
 
-    private void collectFormatsInto(JSONArray arr, String userAgent, List<AudioStreamCandidate> out) {
+    private void collectFormatsInto(
+            JSONArray arr,
+            String userAgent,
+            String clientType,
+            List<AudioStreamCandidate> out) {
         if (arr == null) return;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject f = arr.optJSONObject(i);
@@ -1976,7 +2310,8 @@ public class SkytunesYtDlpEngine {
             String lower = mime.toLowerCase(Locale.US);
             if (!lower.startsWith("audio/")) continue;
             int bitrate = f.optInt("bitrate", f.optInt("averageBitrate", 128000));
-            out.add(new AudioStreamCandidate(url, mime.split(";")[0].trim(), userAgent, null, bitrate));
+            out.add(new AudioStreamCandidate(
+                    url, mime.split(";")[0].trim(), userAgent, null, "https://www.youtube.com", clientType, bitrate));
         }
     }
 
@@ -2009,14 +2344,19 @@ public class SkytunesYtDlpEngine {
         } catch (Throwable ignored) {
         }
 
-        // Try player metadata for exact duration & title fallback
+        // Try player metadata for exact duration & title fallback using unified ANDROID_VR profile
         try {
             JSONObject cfg = readConfig();
             JSONObject client = new JSONObject();
             client.put("clientName", "ANDROID_VR");
-            client.put("clientVersion", cfg.optString("androidVrVersion", "1.60.19"));
+            client.put("clientVersion", cfg.optString("androidVrLatestVersion", "1.61.48"));
             client.put("hl", "en");
             client.put("gl", "US");
+            client.put("deviceMake", "Oculus");
+            client.put("deviceModel", "Quest 3");
+            client.put("osName", "Android");
+            client.put("osVersion", "12L");
+            client.put("androidSdkVersion", 32);
             JSONObject ctx = new JSONObject();
             ctx.put("client", client);
             JSONObject payload = new JSONObject();
@@ -2029,8 +2369,9 @@ public class SkytunesYtDlpEngine {
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(10000);
             conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("User-Agent",
-                    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; en_US; Quest 3) gzip");
+            conn.setRequestProperty("User-Agent", ANDROID_VR_UA);
+            conn.setRequestProperty("X-YouTube-Client-Name", "28");
+            conn.setRequestProperty("X-YouTube-Client-Version", cfg.optString("androidVrLatestVersion", "1.61.48"));
             conn.setDoOutput(true);
             conn.getOutputStream().write(payload.toString().getBytes(StandardCharsets.UTF_8));
             if (conn.getResponseCode() == 200) {
@@ -2509,6 +2850,29 @@ public class SkytunesYtDlpEngine {
         String webVer = "";
         String visitorData = "";
         try {
+            HttpURLConnection vConn = (HttpURLConnection)
+                    new URL("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false").openConnection();
+            vConn.setRequestMethod("POST");
+            vConn.setConnectTimeout(8000);
+            vConn.setReadTimeout(10000);
+            vConn.setRequestProperty("Content-Type", "application/json");
+            vConn.setRequestProperty("User-Agent", WEB_UA);
+            vConn.setDoOutput(true);
+            String body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\""
+                    + DEFAULT_WEB_VERSION + "\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+            vConn.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+            if (vConn.getResponseCode() == 200) {
+                JSONObject vJson = new JSONObject(new String(readStreamSafe(vConn), StandardCharsets.UTF_8));
+                JSONObject rc = vJson.optJSONObject("responseContext");
+                if (rc != null) {
+                    visitorData = rc.optString("visitorData", "").trim();
+                }
+            }
+            vConn.disconnect();
+        } catch (Throwable ignored) {
+        }
+
+        try {
             HttpURLConnection conn = (HttpURLConnection)
                     new URL("https://www.youtube.com/sw.js_data").openConnection();
             conn.setConnectTimeout(10000);
@@ -2518,8 +2882,10 @@ public class SkytunesYtDlpEngine {
                 String txt = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
                 Matcher vm = Pattern.compile("\"INNERTUBE_CLIENT_VERSION\"\\s*:\\s*\"([^\"]+)\"").matcher(txt);
                 if (vm.find()) webVer = vm.group(1);
-                Matcher vd = Pattern.compile("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"").matcher(txt);
-                if (vd.find()) visitorData = vd.group(1);
+                if (visitorData.isEmpty()) {
+                    Matcher vd = Pattern.compile("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"").matcher(txt);
+                    if (vd.find()) visitorData = vd.group(1);
+                }
             }
             conn.disconnect();
         } catch (Throwable ignored) {
@@ -2547,6 +2913,108 @@ public class SkytunesYtDlpEngine {
             }
         }
         return new String[]{webVer, visitorData};
+    }
+
+    private SecretKey getOrCreateCookieAesKey() throws Exception {
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                if (ks.containsAlias(COOKIE_KEYSTORE_ALIAS)) {
+                    SecretKey existing = (SecretKey) ks.getKey(COOKIE_KEYSTORE_ALIAS, null);
+                    if (existing != null) return existing;
+                }
+                KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                kg.init(new KeyGenParameterSpec.Builder(
+                        COOKIE_KEYSTORE_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build());
+                return kg.generateKey();
+            } catch (Throwable ignored) {
+            }
+        }
+        File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+        File keyFile = new File(baseDir, COOKIE_KEY_FILE);
+        if (keyFile.exists() && keyFile.length() == 32) {
+            return new SecretKeySpec(readFileBytes(keyFile), "AES");
+        }
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        FileOutputStream fos = new FileOutputStream(keyFile, false);
+        try {
+            fos.write(raw);
+            fos.flush();
+        } finally {
+            fos.close();
+        }
+        return new SecretKeySpec(raw, "AES");
+    }
+
+    private void saveEncryptedCookiesJava(String normalizedCookies) {
+        if (normalizedCookies == null || normalizedCookies.trim().isEmpty()) return;
+        synchronized (configLock) {
+            try {
+                SecretKey key = getOrCreateCookieAesKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, key);
+                byte[] iv = cipher.getIV();
+                byte[] enc = cipher.doFinal(normalizedCookies.getBytes(StandardCharsets.UTF_8));
+                JSONObject obj = new JSONObject();
+                obj.put("v", 1);
+                obj.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
+                obj.put("data", Base64.encodeToString(enc, Base64.NO_WRAP));
+                obj.put("updatedAt", System.currentTimeMillis());
+
+                File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+                File out = new File(baseDir, COOKIE_ENC_FILE);
+                FileOutputStream fos = new FileOutputStream(out, false);
+                try {
+                    fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                } finally {
+                    fos.close();
+                }
+            } catch (Throwable err) {
+                logEngineEvent("W", "Failed to save encrypted cookies: " + err.getMessage());
+            }
+        }
+    }
+
+    private String loadEncryptedCookiesJava() {
+        synchronized (configLock) {
+            try {
+                File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+                File encFile = new File(baseDir, COOKIE_ENC_FILE);
+                if (!encFile.exists()) return "";
+                JSONObject obj = new JSONObject(new String(readFileBytes(encFile), StandardCharsets.UTF_8));
+                byte[] iv = Base64.decode(obj.optString("iv", ""), Base64.DEFAULT);
+                byte[] data = Base64.decode(obj.optString("data", ""), Base64.DEFAULT);
+                if (iv.length == 0 || data.length == 0) return "";
+                SecretKey key = getOrCreateCookieAesKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                byte[] plain = cipher.doFinal(data);
+                return parseCookieInputJava(new String(plain, StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+    }
+
+    private static void logEngineEvent(String level, String msg) {
+        try {
+            if ("E".equals(level)) {
+                Log.e(TAG, msg);
+            } else if ("W".equals(level)) {
+                Log.w(TAG, msg);
+            } else {
+                Log.i(TAG, msg);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private boolean tryProxyRelay(

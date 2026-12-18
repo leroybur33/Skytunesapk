@@ -1,29 +1,199 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark" style="background-color:#090B10;color-scheme:dark;">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Skytunes — Alien Starship Audio Console</title>
-    <meta name="description" content="Alien spaceship sound system for streaming MP3 tracks from public Google Drive folders with zero device caching, 10-band equalizer, crossfade, and YouTube URL batch conversion." />
-    <meta property="og:title" content="Skytunes — Alien Starship Audio Console" />
-    <meta property="og:description" content="Stream MP3 files from public Google Drive folders with zero device caching, custom 10-band EQ, crossfade, and YouTube to Drive conversion." />
-    <meta property="og:type" content="website" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#080B12" />
-    <meta name="mobile-web-app-capable" content="yes" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover"
+    />
+    <meta
+      name="description"
+      content="SkyTunes — Fast, artwork-led music player for your local library, Google Drive folders, playlists, equalizer, and audio conversion."
+    />
+    <meta name="theme-color" content="#090B10" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Skytunes" />
+    <meta name="apple-mobile-web-app-title" content="SkyTunes" />
+    <meta property="og:title" content="SkyTunes" />
+    <meta
+      property="og:description"
+      content="Fast, artwork-led music player for your local library, cloud folders, playlists, and audio conversion."
+    />
+    <title>SkyTunes</title>
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="icon" type="image/png" href="/favicon.png" />
+
+    <!-- Synchronous pre-paint theme boot: eliminates white flash on cold & warm starts -->
+    <script>
+      (function () {
+        var DARK_BG = '#090B10';
+        var LIGHT_BG = '#F5F7FA';
+        var resolvedDark = true;
+        var accentHex = '#22D3EE';
+        try {
+          var raw = window.localStorage && window.localStorage.getItem('skytunes.settings.v1');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && typeof parsed.themeMode === 'string') {
+              if (parsed.themeMode === 'light') {
+                resolvedDark = false;
+              } else if (parsed.themeMode === 'auto' && window.matchMedia) {
+                resolvedDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+              } else {
+                resolvedDark = true;
+              }
+            }
+            if (parsed && typeof parsed.neonColorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.neonColorHex)) {
+              accentHex = parsed.neonColorHex;
+            }
+          }
+        } catch (e) {
+          resolvedDark = true;
+        }
+        var root = document.documentElement;
+        var bg = resolvedDark ? DARK_BG : LIGHT_BG;
+        root.classList.toggle('dark', resolvedDark);
+        root.style.backgroundColor = bg;
+        root.style.colorScheme = resolvedDark ? 'dark' : 'light';
+        var h = accentHex.replace('#', '');
+        var r = parseInt(h.slice(0, 2), 16) || 34;
+        var g = parseInt(h.slice(2, 4), 16) || 211;
+        var b = parseInt(h.slice(4, 6), 16) || 238;
+        root.style.setProperty('--neon-hex', accentHex);
+        root.style.setProperty('--neon-rgb', r + ' ' + g + ' ' + b);
+        var metaTheme = document.querySelector('meta[name="theme-color"]');
+        if (metaTheme) metaTheme.setAttribute('content', bg);
+      })();
+    </script>
+
+    <!-- Critical inline styles for immediate zero-flash first paint -->
+    <style id="skytunes-critical-boot">
+      html, body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        background-color: #090B10;
+        color: #F4F6FB;
+        font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      html:not(.dark), html:not(.dark) body {
+        background-color: #F5F7FA;
+        color: #0F172A;
+      }
+      #skytunes-boot-shell {
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        background-color: inherit;
+      }
+      .st-boot-header {
+        height: 56px;
+        padding: 0 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      html:not(.dark) .st-boot-header {
+        border-bottom-color: rgba(15, 23, 42, 0.08);
+      }
+      .st-boot-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 700;
+        font-size: 16px;
+        letter-spacing: -0.02em;
+      }
+      .st-boot-logo {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: #141926;
+      }
+      .st-boot-body {
+        flex: 1;
+        max-width: 1200px;
+        width: 100%;
+        margin: 0 auto;
+        padding: 20px 16px 88px;
+        box-sizing: border-box;
+      }
+      .st-boot-bar {
+        height: 28px;
+        width: 180px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.06);
+      }
+      .st-boot-grid {
+        margin-top: 20px;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+      @media (min-width: 768px) {
+        .st-boot-grid {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 16px;
+        }
+      }
+      .st-boot-card {
+        aspect-ratio: 1 / 1;
+        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.045);
+      }
+      html:not(.dark) .st-boot-bar,
+      html:not(.dark) .st-boot-card {
+        background: rgba(15, 23, 42, 0.06);
+      }
+      .st-boot-nav {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 60px;
+        background: rgba(9, 11, 16, 0.94);
+        border-top: 1px solid rgba(255, 255, 255, 0.07);
+      }
+      html:not(.dark) .st-boot-nav {
+        background: rgba(245, 247, 250, 0.94);
+        border-top-color: rgba(15, 23, 42, 0.08);
+      }
+      @media (min-width: 768px) {
+        .st-boot-nav { display: none; }
+      }
+    </style>
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-    <script src="https://apis.google.com/js/api.js" async defer></script>
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script async defer src="https://apis.google.com/js/api.js"></script>
   </head>
-  <body class="bg-slate-50 text-slate-900 dark:bg-[#070A10] dark:text-slate-100 antialiased selection:bg-cyan-500/30">
-    <div id="root"></div>
+  <body class="antialiased selection:bg-cyan-500/30">
+    <div id="root">
+      <div id="skytunes-boot-shell" aria-busy="true" aria-label="Loading SkyTunes">
+        <div class="st-boot-header">
+          <div class="st-boot-brand">
+            <img src="/pwa-192x192.png" alt="" width="28" height="28" class="st-boot-logo" />
+            <span>SkyTunes</span>
+          </div>
+        </div>
+        <div class="st-boot-body">
+          <div class="st-boot-bar"></div>
+          <div class="st-boot-grid">
+            <div class="st-boot-card"></div>
+            <div class="st-boot-card"></div>
+            <div class="st-boot-card"></div>
+            <div class="st-boot-card"></div>
+          </div>
+        </div>
+        <div class="st-boot-nav"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

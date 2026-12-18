@@ -113,7 +113,7 @@ export function cleanLyricsTrackTitle(rawTitle: string): string {
     )
     .replace(/\s*\[[^\]]*\]/g, '')
     .replace(/^\d{1,2}\s*[.)_-]+\s+(?=\S)/, '')
-    .replace(/\s*(?:ft\.?|feat\.?|featuring)\s+[^-|(]+$/i, '')
+    .replace(/\s*\b(?:ft\.?|feat\.?|featuring)\s+[^-|(]+$/i, '')
     .replace(/\s+/g, ' ')
     .replace(/^[\s\-_|]+|[\s\-_|]+$/g, '')
     .trim();

@@ -11,6 +11,8 @@ import {
   KeyRound,
   Link2,
   Loader2,
+  Pause,
+  Play,
   RefreshCw,
   RotateCcw,
   Search,
@@ -74,6 +76,7 @@ interface ExtractorViewProps {
   onOpenGooglePicker?: () => Promise<void>;
   onPickWebLocalFolder?: (files: FileList | null) => Promise<boolean>;
   onOpenLibrary?: () => void;
+  onOpenServerSettings?: () => void;
 }
 
 const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
@@ -86,6 +89,7 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
   onOpenGooglePicker,
   onPickWebLocalFolder,
   onOpenLibrary,
+  onOpenServerSettings,
 }) => {
   const [driveFolderInput, setDriveFolderInput] = useState('');
   const [driveFolderLabel, setDriveFolderLabel] = useState('');
@@ -433,7 +437,6 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
   };
 
   const attachJobWatchers = (jobData: YtDlpBatchJob) => {
-    setAutoSavedCountState(0);
     setActiveJob(jobData);
 
     const handleUpdatedJob = (updated: YtDlpBatchJob) => {
@@ -441,12 +444,15 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
       if (
         updated.status === 'completed' ||
         updated.status === 'error' ||
-        updated.status === 'cancelled'
+        updated.status === 'cancelled' ||
+        updated.status === 'paused'
       ) {
         stopJobWatchers();
-        const errText = updated.error || updated.items.find((it) => it.error)?.error || '';
-        if (errText.toLowerCase().includes('cookie') || errText.toLowerCase().includes('bot')) {
-          setShowCookiesPanel(true);
+        if (updated.status === 'error') {
+          const errText = updated.error || updated.items.find((it) => it.error)?.error || '';
+          if (errText.toLowerCase().includes('cookie') || errText.toLowerCase().includes('bot')) {
+            setShowCookiesPanel(true);
+          }
         }
       }
     };
@@ -545,6 +551,37 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
       attachJobWatchers(jobData);
     } catch {
       setInputError('Unable to start audio conversion job.');
+    }
+  };
+
+  const handlePauseJob = async () => {
+    if (!activeJob) return;
+    try {
+      const res = await fetch(`/api/converter/jobs/${encodeURIComponent(activeJob.jobId)}/pause`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const pausedJob = (await res.json()) as YtDlpBatchJob;
+        stopJobWatchers();
+        setActiveJob(pausedJob);
+      }
+    } catch {
+      // ignore pause request error
+    }
+  };
+
+  const handleResumeJob = async () => {
+    if (!activeJob) return;
+    try {
+      const res = await fetch(`/api/converter/jobs/${encodeURIComponent(activeJob.jobId)}/resume`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const resumedJob = (await res.json()) as YtDlpBatchJob;
+        attachJobWatchers(resumedJob);
+      }
+    } catch {
+      // ignore resume request error
     }
   };
 
@@ -711,10 +748,10 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               {engineInfo && (
                 <span className="font-mono text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
                   v{engineInfo.version}
-                  {engineInfo.mode === 'android-native'
-                    ? ' · YTMate Android Engine'
-                    : engineInfo.mode === 'remote-relay'
-                      ? ' · Server Relay'
+                  {engineInfo.serverConfigured
+                    ? ' · Server-First + Phone Fallback'
+                    : engineInfo.mode === 'android-native'
+                      ? ' · On-Phone Engine'
                       : engineInfo.ffmpegAvailable
                         ? ' · YTMate Engine · FFmpeg'
                         : ' · YTMate Engine'}
@@ -737,6 +774,18 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               <RefreshCw className={`h-4 w-4 ${isUpdatingEngine ? 'animate-spin' : ''}`} />
               <span>{isUpdatingEngine ? 'Updating Engine...' : 'Update Engine'}</span>
             </button>
+
+            {onOpenServerSettings && (
+              <button
+                type="button"
+                onClick={onOpenServerSettings}
+                data-testid="extractor-server-settings-btn"
+                className="flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>Server Endpoint</span>
+              </button>
+            )}
 
             {isAndroidNative && (
               <button
@@ -1108,8 +1157,8 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               </p>
             </div>
 
-            <div className="flex items-center gap-4">
-              <div className="text-right font-mono">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="mr-1 text-right font-mono">
                 <p className="text-sm font-semibold neon-text" data-testid="ytdlp-live-speed">
                   {activeJob.currentSpeed}
                 </p>
@@ -1119,14 +1168,51 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               </div>
 
               {(activeJob.status === 'resolving' || activeJob.status === 'running') && (
-                <button
-                  type="button"
-                  onClick={() => void handleCancelJob()}
-                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-500/40 px-3 text-xs font-medium text-rose-500 hover:bg-rose-500/10"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                  <span>Cancel</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="queue-pause-btn"
+                    onClick={() => void handlePauseJob()}
+                    className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-500/40 px-3 text-xs font-medium text-amber-600 hover:bg-amber-500/10 dark:text-amber-300"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    <span>Pause</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="queue-cancel-btn"
+                    onClick={() => void handleCancelJob()}
+                    className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-500/40 px-3 text-xs font-medium text-rose-500 hover:bg-rose-500/10"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    <span>Cancel</span>
+                  </button>
+                </>
+              )}
+
+              {activeJob.status === 'paused' && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="queue-resume-btn"
+                    onClick={() => void handleResumeJob()}
+                    className="neon-bg flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>
+                      Resume Song {Math.min((activeJob.currentIndex ?? 0) + 1, Math.max(1, activeJob.items.length))} of {Math.max(1, activeJob.items.length)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="queue-cancel-btn"
+                    onClick={() => void handleCancelJob()}
+                    className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-500/40 px-3 text-xs font-medium text-rose-500 hover:bg-rose-500/10"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    <span>Cancel</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -1139,13 +1225,23 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
             />
           </div>
 
+          {activeJob.circuitBreakerNote && (
+            <p
+              role="status"
+              data-testid="queue-circuit-breaker-note"
+              className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-700 dark:text-amber-300"
+            >
+              {activeJob.circuitBreakerNote}
+            </p>
+          )}
+
           {activeJob.error && (
             <p role="alert" className="mt-3 text-sm text-rose-500">
               {activeJob.error}
             </p>
           )}
 
-          {/* Single Active Track Row (displays one track at a time for both single URLs and playlist URLs) */}
+          {/* Single Active Track Row (Strict One-at-a-Time Sequential Order) */}
           {activeJob.items.length > 0 && queueSummary?.activeItem && (() => {
             const item = queueSummary.activeItem;
             const isPlaylistBatch = queueSummary.totalCount > 1;
@@ -1158,25 +1254,31 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               queueSummary.autoSavedCount
             );
             const saveLocationLabel = autoSaveInfo.label;
+            const activePathLabel =
+              item.pathUsed === 'server'
+                ? 'Server'
+                : item.pathUsed === 'skipped'
+                  ? 'Skipped'
+                  : 'Phone';
+            const processedItems = activeJob.items.filter(
+              (it) => it.status === 'completed' || it.status === 'error'
+            );
 
             return (
               <div className="mt-4 flex flex-col gap-3" data-testid="conversion-active-track">
-                {(isPlaylistBatch || effectiveSavedCount > 0 || queueSummary.completedCount > 0) && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/50">
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                      {isPlaylistBatch
-                        ? `Track ${item.index} of ${queueSummary.totalCount}`
-                        : 'Single Track'}
-                    </span>
-                    <span className="text-slate-600 dark:text-slate-400">
-                      {queueSummary.completedCount} converted
-                      {effectiveSavedCount > 0
-                        ? ` · ${effectiveSavedCount} auto-saved to ${saveLocationLabel}`
-                        : ''}
-                      {queueSummary.errorCount > 0 ? ` · ${queueSummary.errorCount} failed` : ''}
-                    </span>
-                  </div>
-                )}
+                <div
+                  data-testid="conversion-queue-summary"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/50"
+                >
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    Song {item.index} of {queueSummary.totalCount} · {Math.round(item.percent)}% · {activePathLabel}
+                  </span>
+                  <span className="font-mono text-slate-600 dark:text-slate-400">
+                    {queueSummary.serverCount} server · {queueSummary.phoneCount} phone · {queueSummary.skippedCount} skipped
+                    {effectiveSavedCount > 0 ? ` · ${effectiveSavedCount} saved (${saveLocationLabel})` : ''}
+                    {queueSummary.errorCount > 0 ? ` · ${queueSummary.errorCount} failed` : ''}
+                  </span>
+                </div>
 
                 <div className="flex flex-col gap-2 py-1">
                   <div className="flex items-center justify-between gap-3">
@@ -1204,13 +1306,15 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-slate-500 dark:text-slate-400">
-                      {item.status === 'queued' && 'Queued'}
-                      {item.status === 'downloading' && 'Downloading audio stream'}
+                      {item.status === 'queued' && (activeJob.status === 'paused' ? 'Paused — queued at exact index' : 'Queued')}
+                      {item.status === 'downloading' && `Downloading via ${activePathLabel}`}
                       {item.status === 'converting' &&
-                        `Converting (${fmtBadge} ${activeJob.bitrate}kbps)`}
+                        `Verifying & packaging via ${activePathLabel} (${fmtBadge} ${activeJob.bitrate}kbps)`}
                       {item.status === 'uploading' && `Saving (${fmtBadge})`}
                       {item.status === 'completed' &&
-                        `Auto-saved to ${saveLocationLabel} (${fmtBadge})`}
+                        (item.alreadyDownloaded
+                          ? `Already downloaded — skipped (${item.fileName || item.title})`
+                          : `Saved via ${activePathLabel} to ${saveLocationLabel} (${fmtBadge})`)}
                       {item.status === 'error' && (item.error || 'Failed')}
                     </span>
 
@@ -1261,6 +1365,55 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {processedItems.length > 0 && (
+                  <div
+                    data-testid="conversion-queue-log"
+                    className="skytunes-scroll max-h-44 divide-y divide-slate-200/70 overflow-y-auto border-t border-slate-200/70 pt-2 dark:divide-slate-800/70 dark:border-slate-800/70"
+                  >
+                    {processedItems.map((doneItem) => {
+                      const pathTag =
+                        doneItem.pathUsed === 'server'
+                          ? 'Server'
+                          : doneItem.pathUsed === 'skipped'
+                            ? 'Skipped'
+                            : 'Phone';
+                      const timeText =
+                        typeof doneItem.durationMs === 'number' && doneItem.durationMs > 0
+                          ? `${(doneItem.durationMs / 1000).toFixed(2)}s`
+                          : '--';
+                      return (
+                        <div
+                          key={doneItem.index}
+                          className="flex items-center justify-between gap-3 py-1.5 text-xs"
+                        >
+                          <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">
+                            {String(doneItem.index).padStart(2, '0')}. {doneItem.title}
+                            {doneItem.serverFailureReason && doneItem.pathUsed === 'phone'
+                              ? ` (fallback: ${doneItem.serverFailureReason})`
+                              : ''}
+                            {doneItem.status === 'error' && doneItem.error
+                              ? ` — Error: ${doneItem.error}`
+                              : ''}
+                          </span>
+                          <span
+                            className={`shrink-0 font-mono font-semibold ${
+                              doneItem.status === 'error'
+                                ? 'text-rose-500'
+                                : doneItem.pathUsed === 'server'
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : doneItem.pathUsed === 'skipped'
+                                    ? 'text-slate-500 dark:text-slate-400'
+                                    : 'neon-text'
+                            }`}
+                          >
+                            {doneItem.status === 'error' ? 'Failed' : pathTag} · {timeText}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {isPlaylistBatch &&
                   queueSummary.lastCompletedItem &&

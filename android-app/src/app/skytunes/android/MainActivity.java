@@ -17,6 +17,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaScannerConnection;
@@ -24,10 +25,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -41,6 +46,10 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
@@ -67,6 +76,11 @@ public class MainActivity extends Activity {
     private static final int AUTO_SAVE_FOLDER_REQ_CODE = 2045;
     private static final int VISUALIZER_PERM_REQ_CODE = 2046;
     private static final String PREF_VISUALIZER_PERM_ASKED = "visualizer_perm_asked";
+    private static final int SKYTUNES_DARK_BG = 0xFF090B10;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private FrameLayout rootContainer;
+    private View nativeSplashOverlay;
+    private volatile boolean splashDismissed = false;
     private WebView webView;
     private ValueCallback<Uri[]> pendingFileCallback;
     private boolean receiversRegistered = false;
@@ -75,6 +89,13 @@ public class MainActivity extends Activity {
     private String pendingVoiceQuery = null;
     private boolean visualizerUiOpen = false;
     private boolean pendingSettingsReturn = false;
+
+    private final Runnable splashSafetyDismissRunnable = new Runnable() {
+        @Override
+        public void run() {
+            dismissNativeSplashOverlay();
+        }
+    };
 
     private final BroadcastReceiver outputRouteReceiver = new BroadcastReceiver() {
         @Override
@@ -592,6 +613,26 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void onFirstFrameReady() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    dismissNativeSplashOverlay();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void syncThemeChrome(final String bgHex, final boolean isDark) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    applyWindowChromeTheme(bgHex, isDark);
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void pickAutoSaveFolder() {
             runOnUiThread(new Runnable() {
                 @Override
@@ -661,26 +702,25 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        setTheme(R.style.SkytunesTheme_Dark);
         super.onCreate(savedInstanceState);
 
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         Window window = getWindow();
+        window.setBackgroundDrawable(new ColorDrawable(SKYTUNES_DARK_BG));
         window.setFlags(
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
-        if (Build.VERSION.SDK_INT >= 21) {
-            window.setStatusBarColor(Color.parseColor("#080B12"));
-            window.setNavigationBarColor(Color.parseColor("#080B12"));
-        }
+        applyWindowChromeTheme("#090B10", true);
 
-        requestNotificationsIfNeeded();
-        startAndPingAudioService();
+        rootContainer = new FrameLayout(this);
+        rootContainer.setBackgroundColor(SKYTUNES_DARK_BG);
 
         webView = new WebView(this);
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         webView.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
-        webView.setBackgroundColor(Color.parseColor("#080B12"));
+        webView.setBackgroundColor(SKYTUNES_DARK_BG);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
@@ -898,9 +938,144 @@ public class MainActivity extends Activity {
             }
         });
 
-        setContentView(webView);
+        rootContainer.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        nativeSplashOverlay = buildNativeSplashOverlay();
+        rootContainer.addView(nativeSplashOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(rootContainer);
+        uiHandler.postDelayed(splashSafetyDismissRunnable, 2600L);
+
         handleIncomingIntent(getIntent());
         waitForAudioServerThenLoad();
+
+        // Defer non-critical service pings & permission checks until after first frame renders
+        rootContainer.post(new Runnable() {
+            @Override
+            public void run() {
+                startAndPingAudioService();
+                uiHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        requestNotificationsIfNeeded();
+                    }
+                }, 900L);
+            }
+        });
+    }
+
+    private View buildNativeSplashOverlay() {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setGravity(Gravity.CENTER);
+        container.setBackgroundColor(SKYTUNES_DARK_BG);
+        container.setClickable(true);
+
+        float density = getResources().getDisplayMetrics().density;
+        int iconSizePx = Math.round(76f * density);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.mipmap.ic_launcher);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSizePx, iconSizePx);
+        container.addView(icon, iconLp);
+
+        TextView label = new TextView(this);
+        label.setText("SkyTunes");
+        label.setTextColor(Color.parseColor("#F4F6FB"));
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        label.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        labelLp.topMargin = Math.round(14f * density);
+        container.addView(label, labelLp);
+
+        return container;
+    }
+
+    private void dismissNativeSplashOverlay() {
+        if (splashDismissed) return;
+        splashDismissed = true;
+        uiHandler.removeCallbacks(splashSafetyDismissRunnable);
+        final View overlay = nativeSplashOverlay;
+        if (overlay == null) return;
+        nativeSplashOverlay = null;
+        try {
+            overlay.animate()
+                    .alpha(0f)
+                    .setDuration(180L)
+                    .withEndAction(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (rootContainer != null) {
+                                    rootContainer.removeView(overlay);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    })
+                    .start();
+        } catch (Throwable ignored) {
+            try {
+                if (rootContainer != null) {
+                    rootContainer.removeView(overlay);
+                }
+            } catch (Throwable ignored2) {
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyWindowChromeTheme(String bgHex, boolean isDark) {
+        int color = SKYTUNES_DARK_BG;
+        try {
+            if (bgHex != null && bgHex.trim().startsWith("#")) {
+                color = Color.parseColor(bgHex.trim());
+            }
+        } catch (Throwable ignored) {
+            color = isDark ? SKYTUNES_DARK_BG : Color.parseColor("#F5F7FA");
+        }
+        try {
+            Window window = getWindow();
+            if (window != null) {
+                window.setBackgroundDrawable(new ColorDrawable(color));
+                if (Build.VERSION.SDK_INT >= 21) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+                    window.setStatusBarColor(color);
+                    window.setNavigationBarColor(color);
+                }
+                if (Build.VERSION.SDK_INT >= 23) {
+                    View decor = window.getDecorView();
+                    if (decor != null) {
+                        int flags = decor.getSystemUiVisibility();
+                        if (isDark) {
+                            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                        } else {
+                            flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                        }
+                        if (Build.VERSION.SDK_INT >= 26) {
+                            int lightNavBit = 0x00000010; // SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                            if (isDark) {
+                                flags &= ~lightNavBit;
+                            } else {
+                                flags |= lightNavBit;
+                            }
+                        }
+                        decor.setSystemUiVisibility(flags);
+                    }
+                }
+            }
+            if (rootContainer != null) {
+                rootContainer.setBackgroundColor(color);
+            }
+            if (webView != null) {
+                webView.setBackgroundColor(color);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void configureCookies(WebView view) {
@@ -1938,6 +2113,24 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (webView != null && webPageReady) {
+            webView.evaluateJavascript(
+                    "(function(){try{return Boolean(window.__skytunesHandleBack && window.__skytunesHandleBack());}catch(e){return false;}})()",
+                    new ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String value) {
+                            if ("true".equals(value)) {
+                                return;
+                            }
+                            if (webView != null && webView.canGoBack()) {
+                                webView.goBack();
+                            } else {
+                                moveTaskToBack(true);
+                            }
+                        }
+                    });
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
@@ -1948,6 +2141,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacks(splashSafetyDismissRunnable);
         unregisterSyncReceiver();
         if (webView != null) {
             webView.destroy();

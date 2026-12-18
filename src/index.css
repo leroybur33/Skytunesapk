@@ -1,230 +1,326 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-:root {
-  --neon-hex: #00F0FF;
-  --neon-rgb: 0 240 255;
-  --neon-on-bg: #020617;
-  --neon-text-color: color-mix(in srgb, var(--neon-hex) 56%, #020617);
-  --pulse-duration: 3s;
-  --pulse-play-state: running;
-  --font-display: 'Chakra Petch', sans-serif;
-  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+@theme {
+  --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --neon-hex: #22d3ee;
+  --neon-rgb: 34 211 238;
+  --artwork-tint-rgb: 34 211 238;
+  --pulse-duration: 0s;
+  --bg-canvas: #f5f7fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef2f7;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
 .dark {
-  --neon-text-color: var(--neon-hex);
+  --bg-canvas: #090b10;
+  --bg-surface: #111520;
+  --bg-elevated: #171d2c;
+  --text-primary: #f4f6fb;
+  --text-secondary: #94a3b8;
+  --border-subtle: rgba(255, 255, 255, 0.07);
 }
 
-@layer base {
-  body {
-    font-family: var(--font-sans);
-  }
-
-  h1, h2, h3, .font-display {
-    font-family: var(--font-display);
-  }
-
-  .font-mono {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-  }
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: none;
 }
 
-/* Spaceship metallic surface textures */
-.hull-surface {
-  background: linear-gradient(180deg, #F8FAFC 0%, #EEF2F7 100%);
-}
-
-.dark .hull-surface {
-  background: linear-gradient(180deg, #101622 0%, #0A0E17 100%);
-}
-
+/* Primary elevated surface card */
 .hull-panel {
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  transform: translate3d(0, 0, 0);
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-  contain: layout style;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
 }
 
 .dark .hull-panel {
-  background: linear-gradient(145deg, rgba(22, 30, 46, 0.92), rgba(11, 15, 25, 0.96));
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  background: #111520;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
 }
 
-/* Reactive neon glow driven by user-configurable --neon-rgb & --pulse-duration */
-.neon-border-active {
-  border-color: rgb(var(--neon-rgb) / 0.45);
-  box-shadow: 0 4px 18px rgb(var(--neon-rgb) / 0.1);
+/* Secondary surface card for horizontal rails & interactive tiles */
+.st-card {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }
 
-.dark .neon-border-active {
-  border-color: rgb(var(--neon-rgb) / 0.55);
-  box-shadow: 0 0 18px rgb(var(--neon-rgb) / 0.18), inset 0 1px 0 rgb(var(--neon-rgb) / 0.14);
+.dark .st-card {
+  background: #131826;
+  border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
+.st-card:active {
+  transform: scale(0.985);
+}
+
+/* Artwork-driven ambient header wash (pure CSS gradient over opaque canvas, zero blur-3xl lag) */
+.st-artwork-wash {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(120% 72% at 50% 0%, rgb(var(--artwork-tint-rgb) / 0.24) 0%, transparent 68%),
+    linear-gradient(180deg, rgb(var(--artwork-tint-rgb) / 0.12) 0%, var(--bg-canvas) 78%);
+}
+
+.dark .st-artwork-wash {
+  background-color: #090b10;
+  background-image:
+    radial-gradient(120% 72% at 50% 0%, rgb(var(--artwork-tint-rgb) / 0.32) 0%, transparent 70%),
+    linear-gradient(180deg, rgb(var(--artwork-tint-rgb) / 0.16) 0%, #090b10 76%);
+}
+
+/* Restrained accent tokens */
 .neon-text {
-  color: var(--neon-text-color);
+  color: rgb(var(--neon-rgb));
 }
 
 .neon-bg {
   background-color: rgb(var(--neon-rgb));
-  color: var(--neon-on-bg);
+  color: #061018;
 }
 
 .neon-bg-soft {
-  background-color: rgb(var(--neon-rgb) / 0.12);
+  background-color: rgb(var(--neon-rgb) / 0.14);
 }
 
-@keyframes skytunes-pulse {
-  0%, 100% {
-    transform: translate3d(0, 0, 0) scale(1);
-    opacity: 0.9;
+.neon-border-active {
+  border-color: rgb(var(--neon-rgb) / 0.52) !important;
+}
+
+.neon-glow-text {
+  color: rgb(var(--neon-rgb));
+}
+
+/* Clean compositor-only animations */
+@keyframes st-sheet-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
   }
-  50% {
-    transform: translate3d(0, 0, 0) scale(1.015);
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes st-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
     opacity: 1;
   }
 }
 
-.neon-pulse {
-  will-change: transform, opacity;
-  animation: skytunes-pulse var(--pulse-duration) ease-in-out infinite;
-  animation-play-state: var(--pulse-play-state);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .neon-pulse {
-    animation: none !important;
+@keyframes st-bar-eq {
+  0%, 100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
   }
 }
 
-/* Custom slim metallic range sliders */
+.st-animate-sheet {
+  animation: st-sheet-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.st-animate-fade {
+  animation: st-fade-in 160ms ease-out both;
+}
+
+.st-eq-bar {
+  transform-origin: bottom center;
+  animation: st-bar-eq 780ms ease-in-out infinite;
+}
+
+.st-eq-bar-2 {
+  animation-delay: 180ms;
+  animation-duration: 640ms;
+}
+
+.st-eq-bar-3 {
+  animation-delay: 340ms;
+  animation-duration: 860ms;
+}
+
+/* Hardware-accelerated scroll & row helpers */
+.skytunes-gpu-layer {
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+
+.skytunes-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+}
+
+.skytunes-rail {
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.skytunes-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.skytunes-fast-row {
+  contain: layout style;
+}
+
+/* Uniform 68px track row height */
+.skytunes-track-row {
+  min-height: 68px;
+}
+
+/* Custom Range Sliders (Seek Bar, Volume & EQ Faders) */
 input[type='range'].skytunes-range {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
+  touch-action: none;
 }
 
 input[type='range'].skytunes-range::-webkit-slider-runnable-track {
-  height: 6px;
+  height: 4px;
   border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.28);
+}
+
+.dark input[type='range'].skytunes-range::-webkit-slider-runnable-track {
+  background: rgba(255, 255, 255, 0.16);
 }
 
 input[type='range'].skytunes-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  height: 16px;
-  width: 16px;
+  margin-top: -5px;
+  width: 14px;
+  height: 14px;
   border-radius: 9999px;
   background: rgb(var(--neon-rgb));
-  border: 2px solid #070A10;
-  margin-top: -5px;
-  box-shadow: 0 0 10px rgb(var(--neon-rgb) / 0.55);
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: transform 120ms ease;
 }
 
-/* Safe area insets for notched displays, cutouts, and Android gesture/nav bars */
-@layer utilities {
-  .pt-safe {
-    padding-top: env(safe-area-inset-top);
-  }
+input[type='range'].skytunes-range:active::-webkit-slider-thumb {
+  transform: scale(1.22);
+}
 
-  .px-safe {
-    padding-left: max(1rem, env(safe-area-inset-left));
-    padding-right: max(1rem, env(safe-area-inset-right));
-  }
+input[type='range'].skytunes-range::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.28);
+}
 
-  .pb-safe {
-    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+input[type='range'].skytunes-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: rgb(var(--neon-rgb));
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+/* Native Select Menus */
+select.skytunes-select {
+  color-scheme: light;
+}
+
+.dark select.skytunes-select {
+  color-scheme: dark;
+}
+
+.dark select.skytunes-select option,
+.dark select.skytunes-select optgroup {
+  background-color: #111520;
+  color: #f4f6fb;
+}
+
+/* Safe-Area Helpers */
+.skytunes-safe-top {
+  padding-top: var(--safe-top);
+}
+
+.skytunes-safe-bottom {
+  padding-bottom: max(var(--safe-bottom), 6px);
+}
+
+/* Mobile bottom nav height & mini-player spacing */
+.skytunes-mobile-nav {
+  padding-bottom: var(--safe-bottom);
+}
+
+/* Respect prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  .st-animate-sheet,
+  .st-animate-fade,
+  .st-eq-bar {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
   }
 }
 
-/* Clean custom thin scrollbars for bounded Library & Playlist song boxes */
-.skytunes-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
-  overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  transform: translate3d(0, 0, 0);
+/* Amazon Firestick 4K Plus / Android TV 10-Foot Mode */
+.firestick-mode {
+  font-size: 1.08rem;
 }
 
-.skytunes-scroll::-webkit-scrollbar {
+.firestick-mode button:focus-visible,
+.firestick-mode a:focus-visible,
+.firestick-mode input:focus-visible,
+.firestick-mode select:focus-visible,
+.firestick-mode [tabindex]:focus-visible {
+  outline: 3px solid rgb(var(--neon-rgb)) !important;
+  outline-offset: 2px !important;
+  transform: scale(1.02);
+  transition: transform 120ms ease;
+}
+
+/* Subtle Scrollbars */
+::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
-.skytunes-scroll::-webkit-scrollbar-track {
+::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.skytunes-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.38);
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
   border-radius: 9999px;
 }
 
-.skytunes-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--neon-rgb) / 0.65);
-}
-
-/* Firestick 4K Plus / Fire TV fast-rendering UI mode */
-[data-ui-mode='firestick'] .hull-surface {
-  background: #070b14 !important;
-  color: #f8fafc;
-}
-
-[data-ui-mode='firestick'] .hull-panel {
-  background: #0f172a !important;
-  border: 1px solid rgba(148, 163, 184, 0.24) !important;
-  box-shadow: none !important;
-}
-
-[data-ui-mode='firestick'] .neon-border-active {
-  box-shadow: none !important;
-}
-
-[data-ui-mode='firestick'] .neon-pulse {
-  animation: none !important;
-}
-
-[data-ui-mode='firestick'] *,
-[data-ui-mode='firestick'] *::before,
-[data-ui-mode='firestick'] *::after {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-
-[data-ui-mode='firestick'] :focus-visible {
-  outline: 3px solid rgb(var(--neon-rgb)) !important;
-  outline-offset: 2px;
-}
-
-.skytunes-gpu-layer {
-  transform: translate3d(0, 0, 0);
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-}
-
-.skytunes-fast-row {
-  content-visibility: auto;
-  contain-intrinsic-size: 68px;
-  contain: layout style;
-}
-
-.skytunes-select option,
-.skytunes-select optgroup {
-  background-color: #ffffff;
-  color: #0f172a;
-}
-
-.dark .skytunes-select option,
-.dark .skytunes-select optgroup,
-[data-ui-mode='firestick'] .skytunes-select option,
-[data-ui-mode='firestick'] .skytunes-select optgroup {
-  background-color: #0f172a;
-  color: #f1f5f9;
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
 }

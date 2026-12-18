@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="SkytunesTheme.Dark" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/skytunes_bg_dark</item>
+        <item name="android:colorBackground">@color/skytunes_bg_dark</item>
+        <item name="android:statusBarColor">@color/skytunes_bg_dark</item>
+        <item name="android:navigationBarColor">@color/skytunes_bg_dark</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+    </style>
+
+    <style name="SkytunesTheme.Splash" parent="SkytunesTheme.Dark">
+        <item name="android:windowBackground">@drawable/launch_splash</item>
+    </style>
+
+    <color name="skytunes_bg_dark">#090B10</color>
+</resources>

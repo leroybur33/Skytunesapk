@@ -38,11 +38,11 @@ export const DEFAULT_EQ_PRESETS: EqPreset[] = [
 export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
 export const NEON_PRESETS: NeonPreset[] = [
-  { id: 'ion-cyan', name: 'Ion Cyan', hex: '#00F0FF' },
-  { id: 'plasma-emerald', name: 'Plasma Emerald', hex: '#00FF9D' },
-  { id: 'hyperion-violet', name: 'Hyperion Violet', hex: '#B84DFF' },
-  { id: 'solar-amber', name: 'Solar Amber', hex: '#FFAA00' },
-  { id: 'crimson-warp', name: 'Crimson Warp', hex: '#FF3366' },
+  { id: 'sky-cyan', name: 'Sky Cyan', hex: '#22D3EE' },
+  { id: 'emerald-pulse', name: 'Emerald', hex: '#10B981' },
+  { id: 'indigo-wave', name: 'Indigo', hex: '#818CF8' },
+  { id: 'amber-glow', name: 'Warm Amber', hex: '#F59E0B' },
+  { id: 'rose-studio', name: 'Studio Rose', hex: '#F43F5E' },
 ];
 
 export const DEFAULT_OUTPUT_PROFILES: Record<AudioOutputRoute, AudioOutputProfile> = {
@@ -53,7 +53,7 @@ export const DEFAULT_OUTPUT_PROFILES: Record<AudioOutputRoute, AudioOutputProfil
     eqPreampDb: 0,
     bassBoostStrength: 0,
     virtualizerStrength: 0,
-    volumeNormalization: true,
+    volumeNormalization: false,
     spatializerEnabled: false,
     headTrackingEnabled: false,
   },
@@ -64,7 +64,7 @@ export const DEFAULT_OUTPUT_PROFILES: Record<AudioOutputRoute, AudioOutputProfil
     eqPreampDb: 0,
     bassBoostStrength: 350,
     virtualizerStrength: 250,
-    volumeNormalization: true,
+    volumeNormalization: false,
     spatializerEnabled: true,
     headTrackingEnabled: false,
   },
@@ -75,20 +75,20 @@ export const DEFAULT_OUTPUT_PROFILES: Record<AudioOutputRoute, AudioOutputProfil
     eqPreampDb: 0,
     bassBoostStrength: 200,
     virtualizerStrength: 450,
-    volumeNormalization: true,
+    volumeNormalization: false,
     spatializerEnabled: true,
     headTrackingEnabled: true,
   },
 };
 
 export const DEFAULT_SETTINGS: SkytunesSettings = {
-  themeMode: 'auto',
-  neonColorHex: '#00F0FF',
-  pulseSpeed: 1.0,
+  themeMode: 'dark',
+  neonColorHex: '#22D3EE',
+  pulseSpeed: 0,
   crossfadeSeconds: 0, // 0 = Gapless
   streamQuality: 'lossless',
   lowPowerBackground: true,
-  volumeNormalization: true,
+  volumeNormalization: false,
   streamCacheEnabled: true,
   streamCacheLimitMb: 500,
   eqEnabled: true,

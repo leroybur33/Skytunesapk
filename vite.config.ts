@@ -15,12 +15,12 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Skytunes',
-          short_name: 'Skytunes',
+          name: 'SkyTunes',
+          short_name: 'SkyTunes',
           description:
-            'Alien spaceship sound system for streaming MP3 tracks from public Google Drive folders with zero device caching.',
-          theme_color: '#080B12',
-          background_color: '#070A10',
+            'Fast, artwork-led music player for your local library, Google Drive folders, playlists, equalizer, and audio conversion.',
+          theme_color: '#090B10',
+          background_color: '#090B10',
           display: 'standalone',
           start_url: '/',
           scope: '/',

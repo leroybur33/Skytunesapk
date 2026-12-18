@@ -6,11 +6,15 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Eye,
+  EyeOff,
   Gauge,
+  KeyRound,
   Minus,
   Plus,
   RefreshCw,
   RotateCcw,
+  Server,
   Share2,
   ShieldAlert,
   ShieldCheck,
@@ -28,6 +32,7 @@ import { SettingsSelect } from './SettingsSelect';
 import type {
   ApkReleaseInfo,
   AudioOutputStatus,
+  ConverterServerConfigStatus,
   EqPreset,
   NativeEqHardwareInfo,
   SkytunesSettings,
@@ -169,9 +174,26 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
     }
   }, []);
 
-  const effectiveVersionName = latestApkInfo?.versionName || installedApkInfo?.versionName || '1.6.7';
-  const effectiveVersionCode = latestApkInfo?.versionCode ?? installedApkInfo?.versionCode ?? 34;
+  const effectiveVersionName = latestApkInfo?.versionName || installedApkInfo?.versionName || '1.6.9';
+  const effectiveVersionCode = latestApkInfo?.versionCode ?? installedApkInfo?.versionCode ?? 36;
   const [clearingCache, setClearingCache] = useState(false);
+
+  // Server-First Converter Endpoint state (encrypted on-device, never baked into APK)
+  const [serverConfig, setServerConfig] = useState<ConverterServerConfigStatus>({
+    configured: false,
+    serverUrl: '',
+    hasAuthToken: false,
+    maskedToken: '',
+  });
+  const [serverUrlDraft, setServerUrlDraft] = useState('');
+  const [serverTokenDraft, setServerTokenDraft] = useState('');
+  const [showServerToken, setShowServerToken] = useState(false);
+  const [isSavingServerCfg, setIsSavingServerCfg] = useState(false);
+  const [isTestingServerCfg, setIsTestingServerCfg] = useState(false);
+  const [serverCfgNotice, setServerCfgNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const effectiveFileName =
     latestApkInfo?.fileName || `Skytunes-v${effectiveVersionName}.apk`;
   const directApkHref =
@@ -224,6 +246,132 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     void fetchLatestApkInfo(false);
   }, [fetchLatestApkInfo]);
+
+  const loadServerConfigStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/converter/server-config', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as ConverterServerConfigStatus;
+      setServerConfig(data);
+      setServerUrlDraft(data.serverUrl || '');
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadServerConfigStatus();
+  }, [loadServerConfigStatus]);
+
+  const handleSaveServerConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingServerCfg(true);
+    setServerCfgNotice(null);
+    try {
+      const res = await fetch('/api/converter/server-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverUrl: serverUrlDraft.trim(),
+          authToken: serverTokenDraft.trim() || undefined,
+          keepExistingToken: serverTokenDraft.trim() === '' && serverConfig.hasAuthToken,
+        }),
+      });
+      const data = (await res.json()) as ConverterServerConfigStatus & {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        setServerCfgNotice({
+          ok: false,
+          message: data.error || 'Could not save converter server endpoint.',
+        });
+      } else {
+        setServerConfig({
+          configured: Boolean(data.configured),
+          serverUrl: data.serverUrl || '',
+          hasAuthToken: Boolean(data.hasAuthToken),
+          maskedToken: data.maskedToken || '',
+        });
+        setServerTokenDraft('');
+        setServerCfgNotice({
+          ok: true,
+          message: data.configured
+            ? 'Converter server endpoint encrypted and saved on-device. Queue will try server first with automatic phone fallback.'
+            : 'Cleared server endpoint — conversions will run on-phone.',
+        });
+      }
+    } catch {
+      setServerCfgNotice({
+        ok: false,
+        message: 'Failed to save converter server configuration.',
+      });
+    } finally {
+      setIsSavingServerCfg(false);
+    }
+  };
+
+  const handleTestServerConfig = async () => {
+    setIsTestingServerCfg(true);
+    setServerCfgNotice(null);
+    try {
+      const res = await fetch('/api/converter/server-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverUrl: serverUrlDraft.trim() || undefined,
+          authToken: serverTokenDraft.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        latencyMs?: number;
+      };
+      setServerCfgNotice({
+        ok: Boolean(data.ok),
+        message:
+          data.message ||
+          (data.ok
+            ? `Connected directly (${data.latencyMs || 0} ms).`
+            : 'Converter server unreachable.'),
+      });
+    } catch {
+      setServerCfgNotice({
+        ok: false,
+        message: 'Connection test failed — check server URL and internet access.',
+      });
+    } finally {
+      setIsTestingServerCfg(false);
+    }
+  };
+
+  const handleClearServerConfig = async () => {
+    setIsSavingServerCfg(true);
+    setServerCfgNotice(null);
+    try {
+      await fetch('/api/converter/server-config', { method: 'DELETE' });
+      setServerConfig({
+        configured: false,
+        serverUrl: '',
+        hasAuthToken: false,
+        maskedToken: '',
+      });
+      setServerUrlDraft('');
+      setServerTokenDraft('');
+      setServerCfgNotice({
+        ok: true,
+        message: 'Server endpoint cleared — conversions will run directly on your device.',
+      });
+    } catch {
+      setServerCfgNotice({
+        ok: false,
+        message: 'Could not clear server endpoint.',
+      });
+    } finally {
+      setIsSavingServerCfg(false);
+    }
+  };
 
   useEffect(() => {
     window.__skytunesApkInstallStatus = (statusJson: string) => {
@@ -1885,6 +2033,145 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
             </div>
           </div>
         </section>
+
+        {/* Server-First Converter Endpoint (Encrypted on-device, direct internet — no VPN required) */}
+        <section
+          data-testid="converter-server-settings"
+          className="hull-panel rounded-2xl p-5 sm:p-6 lg:col-span-2"
+        >
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+            <div>
+              <h2 className="flex items-center gap-2 font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+                <Server className="h-4 w-4 neon-text shrink-0" />
+                <span>Server-First Converter Endpoint</span>
+              </h2>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Optional remote converter URL contacted directly over normal home/mobile internet (no VPN assumed). Any server error, timeout, or invalid audio falls back to your phone&apos;s built-in engine automatically.
+              </p>
+            </div>
+            <span
+              data-testid="converter-server-status-badge"
+              className={`inline-flex shrink-0 items-center rounded-lg border px-2.5 py-1 font-mono text-[11px] font-semibold ${
+                serverConfig.configured
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+              }`}
+            >
+              {serverConfig.configured ? 'Server-First + Phone Fallback' : 'Phone-Only Mode'}
+            </span>
+          </div>
+
+          <form onSubmit={handleSaveServerConfig} className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div>
+              <label
+                htmlFor="converter-server-url-input"
+                className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+              >
+                Converter Server URL (http:// or https://)
+              </label>
+              <input
+                id="converter-server-url-input"
+                data-testid="converter-server-url-input"
+                type="url"
+                inputMode="url"
+                value={serverUrlDraft}
+                onChange={(e) => setServerUrlDraft(e.target.value)}
+                placeholder="https://your-converter-server.example.com"
+                className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="converter-server-token-input"
+                className="mb-1.5 flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300"
+              >
+                <span className="flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5 neon-text" />
+                  <span>Auth Token (Optional · Encrypted on-device)</span>
+                </span>
+                {serverConfig.hasAuthToken && (
+                  <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+                    Stored: {serverConfig.maskedToken}
+                  </span>
+                )}
+              </label>
+              <div className="relative">
+                <input
+                  id="converter-server-token-input"
+                  data-testid="converter-server-token-input"
+                  type={showServerToken ? 'text' : 'password'}
+                  value={serverTokenDraft}
+                  onChange={(e) => setServerTokenDraft(e.target.value)}
+                  placeholder={
+                    serverConfig.hasAuthToken
+                      ? 'Leave blank to keep stored encrypted token'
+                      : 'Optional Bearer / X-Auth-Token'
+                  }
+                  autoComplete="off"
+                  className="h-11 w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-11 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowServerToken((v) => !v)}
+                  aria-label={showServerToken ? 'Hide auth token' : 'Show auth token'}
+                  className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                >
+                  {showServerToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 md:col-span-2">
+              <button
+                type="submit"
+                disabled={isSavingServerCfg}
+                data-testid="save-converter-server-btn"
+                className="neon-bg flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                <span>{isSavingServerCfg ? 'Encrypting & Saving...' : 'Save Endpoint'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isTestingServerCfg || (!serverUrlDraft.trim() && !serverConfig.configured)}
+                onClick={() => void handleTestServerConfig()}
+                data-testid="test-converter-server-btn"
+                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-45 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isTestingServerCfg ? 'animate-spin' : ''}`} />
+                <span>{isTestingServerCfg ? 'Testing...' : 'Test Connection'}</span>
+              </button>
+
+              {(serverConfig.configured || serverUrlDraft.trim()) && (
+                <button
+                  type="button"
+                  disabled={isSavingServerCfg}
+                  onClick={() => void handleClearServerConfig()}
+                  data-testid="clear-converter-server-btn"
+                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 px-3.5 text-xs font-semibold text-rose-600 hover:bg-rose-500/10 disabled:opacity-45 dark:text-rose-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Clear</span>
+                </button>
+              )}
+            </div>
+          </form>
+
+          {serverCfgNotice && (
+            <p
+              role="status"
+              data-testid="converter-server-status-msg"
+              className={`mt-3 rounded-xl border px-3 py-2 text-xs font-medium ${
+                serverCfgNotice.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {serverCfgNotice.message}
+            </p>
+          )}
+        </section>
       </div>
       )}
 
@@ -1895,33 +2182,27 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
           className="hull-panel rounded-2xl p-5 sm:p-6"
         >
           <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50">
-            Audio Engine Transparency &amp; v1.6.7 Changelog
+            Audio Engine Transparency &amp; v1.6.9 Notes
           </h2>
           <div className="mt-3 grid grid-cols-1 gap-3 text-xs leading-relaxed text-slate-600 md:grid-cols-3 dark:text-slate-300">
             <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
               <p className="font-bold text-slate-800 dark:text-slate-100">
-                Visualizer Permission Root Cause &amp; Native DEX Fix
+                Zero-Flash Dark Startup &amp; 60 fps Lists
               </p>
               <p className="mt-1">
-                Root cause fixed: <code>MainActivity</code> previously invoked{' '}
-                <code>requestPermissions</code> directly with no pre-prompt explanation, did not
-                distinguish permanent denial or deep-link to App Settings, and never re-checked or
-                auto-started the <code>:audio</code> process <code>Visualizer</code> in{' '}
-                <code>onResume()</code>. Native <code>PlaybackService</code> also now clamps{' '}
-                <code>getCaptureSizeRange()</code> safely, releases on screen exit/stop, and all{' '}
-                <code>.java</code> updates are compiled into <code>classes.dex</code>.
+                Native Android splash theme (<code>SkytunesTheme.Splash</code>), dark{' '}
+                <code>WebView</code> overlay until first JS paint, synchronous pre-paint dark boot,
+                windowed track virtualization, and CSS artwork gradients replace heavy blurs.
               </p>
             </div>
             <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
               <p className="font-bold text-slate-800 dark:text-slate-100">
-                Zero-Scroll Mobile Deck &amp; Hardware Limits
+                Normalization OFF by Default &amp; Visualizer Honesty
               </p>
               <p className="mt-1">
-                Confirmed zero-scroll single-screen Now Playing deck at <code>360dp</code> width and
-                landscape, with slide-over bottom sheets (EQ, Effects, Visualizer, Queue, Lyrics),
-                48dp touch targets, safe areas, uniform <code>68px</code> rows, and 4-tab mobile
-                bottom navigation. If hardware <code>Visualizer</code> init fails on a device, a
-                labeled decorative fallback appears. Spatializer remains API 33+ hardware-gated.
+                Volume normalization defaults to <strong>OFF</strong> across all outputs so tracks
+                play with original dynamics unless you enable it. If hardware <code>Visualizer</code>{' '}
+                FFT is unavailable on a device, a clearly labeled decorative fallback appears.
               </p>
             </div>
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-3.5 dark:border-rose-500/20">
@@ -1929,10 +2210,9 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
                 Why Dolby Atmos Is Excluded
               </p>
               <p className="mt-1">
-                Dolby Atmos is <strong>NOT</strong> included in Skytunes. True Dolby Atmos requires
-                proprietary Dolby licensing, OEM/chipset certification, and Atmos-encoded
-                (E-AC-3 JOC / AC-4) source audio. All prior Dolby branding and fake telemetry
-                remain removed.
+                Dolby Atmos is <strong>NOT</strong> included in SkyTunes. True Dolby Atmos requires
+                proprietary Dolby licensing, OEM/chipset certification, and Atmos-encoded source
+                audio. Only real Android AudioFX &amp; Web Audio DSP controls are exposed.
               </p>
             </div>
           </div>

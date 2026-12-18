@@ -88,21 +88,38 @@ import {
 } from './autoSaveStorage';
 import {
   MAX_PLAYLIST_TRACKS,
+  MIN_VERIFIED_AUDIO_BYTES,
+  SERVER_CONSECUTIVE_FAILURE_LIMIT,
   buildFfmpegConversionArgs,
   buildYtmateConvertRequestUrl,
   decodeYtmateReversedKey,
+  executeSequentialServerFirstQueue,
   extractInitialJsonObject,
   extractPlaylistEntriesFromJson,
   extractPlaylistTitleFromJson,
   formatEtaSec,
+  formatSongProgressStage,
   formatSpeedBps,
   formatYouTubeBotGateError,
+  isPrivateOrMetadataIpHost,
   isYouTubeBotGateReason,
   parseYouTubeDurationText,
   parseYtmateBootstrapConfig,
   selectBestAudioStream,
   summarizeConversionQueue,
+  validateConverterServerEndpointUrl,
+  verifyRealAudioBuffer,
 } from './youtubeEngine';
+import {
+  clearEncryptedServerConfig,
+  getMaskedServerConfigStatus,
+  isTrackAlreadyInExistingSet,
+  loadEncryptedServerConfig,
+  saveEncryptedServerConfig,
+  testConverterServerConnection,
+  tryConvertViaConfiguredServer,
+  verifyIncomingConverterAuthToken,
+} from '../server/converterEndpoint';
 import {
   evaluateAudioHeartbeat,
   isWaveformSilent,
@@ -114,6 +131,20 @@ import {
   pickNextShuffledIndex,
   stripSmartDiscoveryTracks,
 } from './smartShuffle';
+import {
+  buildArtworkImageUrl,
+  generateGradientArtworkDataUrl,
+  generateGradientArtworkSvg,
+  isGenericUntaggedQuery,
+  MIN_COVER_DIMENSION_PX,
+  normalizeArtworkKey,
+  parseMp3Id3Tags,
+  pickArtworkPalette,
+  readImageDimensions,
+  scoreArtworkCandidate,
+  upscaleItunesArtworkUrl,
+} from './artworkEngine';
+import { ARTWORK_CACHE_DIR, resolveAndCacheArtwork } from '../server/artworkService';
 import type { Track } from '../types/skytunes';
 
 test('extractDriveFolderId handles full URLs, query ids, resourcekeys, and raw IDs', () => {
@@ -2420,6 +2451,931 @@ test('conversion engine parses modern YTMate apiKey, enforces 2 MiB chunking, en
     await fsp.rm(tmpSecrets, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+function buildTestId3v23Tag(frames: Array<{ id: string; payload: Buffer }>): Buffer {
+  const frameBufs: Buffer[] = [];
+  for (const f of frames) {
+    const hdr = Buffer.alloc(10);
+    hdr.write(f.id, 0, 4, 'ascii');
+    hdr.writeUInt32BE(f.payload.length, 4);
+    frameBufs.push(hdr, f.payload);
+  }
+  const body = Buffer.concat(frameBufs);
+  const tagSize = body.length;
+  const header = Buffer.alloc(10);
+  header.write('ID3', 0, 3, 'ascii');
+  header[3] = 3; // ID3v2.3
+  header[4] = 0;
+  header[5] = 0;
+  header[6] = (tagSize >> 21) & 0x7f;
+  header[7] = (tagSize >> 14) & 0x7f;
+  header[8] = (tagSize >> 7) & 0x7f;
+  header[9] = tagSize & 0x7f;
+  return Buffer.concat([header, body]);
+}
+
+function buildMinimalPngHeader(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(36);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 4, 'ascii');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  buf[24] = 8;
+  buf[25] = 2;
+  return buf;
+}
+
+test('parseMp3Id3Tags extracts UTF-8/UTF-16 ID3v2 tags, APIC dimensions, ID3v1, and falls back to filename', () => {
+  // ID3v2.3 UTF-16 TIT2 + UTF-8 TPE1 + TALB + embedded 800x800 PNG APIC
+  const titleUtf16 = Buffer.concat([
+    Buffer.from([0x01, 0xff, 0xfe]),
+    Buffer.from('Midnight City\0', 'utf16le'),
+  ]);
+  const artistUtf8 = Buffer.concat([
+    Buffer.from([0x03]),
+    Buffer.from('M83'),
+  ]);
+  const albumUtf8 = Buffer.concat([
+    Buffer.from([0x03]),
+    Buffer.from('Hurry Up, Were Dreaming'),
+  ]);
+  const png800 = buildMinimalPngHeader(800, 800);
+  const apic = Buffer.concat([
+    Buffer.from([0x00]),
+    Buffer.from('image/png\0', 'latin1'),
+    Buffer.from([0x03]),
+    Buffer.from('\0', 'latin1'),
+    png800,
+  ]);
+  const id3Buf = buildTestId3v23Tag([
+    { id: 'TIT2', payload: titleUtf16 },
+    { id: 'TPE1', payload: artistUtf8 },
+    { id: 'TALB', payload: albumUtf8 },
+    { id: 'APIC', payload: apic },
+  ]);
+
+  const parsed = parseMp3Id3Tags(id3Buf, 'wrong_file_name.mp3');
+  assert.equal(parsed.source, 'id3v2');
+  assert.equal(parsed.title, 'Midnight City');
+  assert.equal(parsed.artist, 'M83');
+  assert.equal(parsed.album, 'Hurry Up, Were Dreaming');
+  assert.ok(parsed.embeddedCover);
+  assert.equal(parsed.embeddedCover?.width, 800);
+  assert.equal(parsed.embeddedCover?.height, 800);
+  assert.equal(parsed.embeddedCover?.mimeType, 'image/png');
+
+  // ID3v1 fallback
+  const id3v1 = Buffer.alloc(128);
+  id3v1.write('TAG', 0, 3, 'ascii');
+  id3v1.write('Starlight', 3, 'latin1');
+  id3v1.write('Muse', 33, 'latin1');
+  id3v1.write('Black Holes', 63, 'latin1');
+  const v1Parsed = parseMp3Id3Tags(id3v1, '01_track.mp3');
+  assert.equal(v1Parsed.source, 'id3v1');
+  assert.equal(v1Parsed.title, 'Starlight');
+  assert.equal(v1Parsed.artist, 'Muse');
+
+  // Untagged fallback to cleaned filename
+  const rawAudioOnly = Buffer.from([0xff, 0xfb, 0x90, 0x64, 0x00, 0x00]);
+  const fnameParsed = parseMp3Id3Tags(rawAudioOnly, '03 - Daft_Punk - Instant_Crush (Official Audio).mp3');
+  assert.equal(fnameParsed.source, 'filename');
+  assert.equal(fnameParsed.artist, 'Daft Punk');
+  assert.equal(fnameParsed.title, 'Instant Crush');
+});
+
+test('normalizeArtworkKey, dimension checks, candidate scoring, and deterministic 600x600 gradient art', () => {
+  const k1 = normalizeArtworkKey('The Weeknd', 'Blinding Lights (Official Audio)');
+  const k2 = normalizeArtworkKey('the   weeknd', 'Blinding Lights [320kbps]');
+  assert.equal(k1.cacheKey, k2.cacheKey);
+  assert.equal(k1.hashHex, k2.hashHex);
+
+  assert.equal(
+    upscaleItunesArtworkUrl('https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg', 600),
+    'https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg'
+  );
+
+  const dims = readImageDimensions(buildMinimalPngHeader(600, 600));
+  assert.deepEqual(dims, { width: 600, height: 600, mimeType: 'image/png' });
+
+  assert.ok(scoreArtworkCandidate('Blinding Lights', 'The Weeknd', 'Blinding Lights', 'The Weeknd') >= 90);
+  assert.equal(scoreArtworkCandidate('Completely Unrelated', 'Other Artist', 'Blinding Lights', 'The Weeknd'), -1);
+  assert.equal(isGenericUntaggedQuery('Unknown Artist', 'Track 04'), true);
+  assert.equal(isGenericUntaggedQuery('The Weeknd', 'Blinding Lights'), false);
+
+  const svg = generateGradientArtworkSvg('Untitled Drift Mix', 'Local Synth', 600);
+  assert.ok(svg.includes('width="600" height="600"'));
+  assert.ok(svg.includes('Untitled Drift Mix'));
+  assert.ok(svg.includes('Local Synth'));
+
+  const dataUrl = generateGradientArtworkDataUrl('Orbiter Horizon', 'Vega Propulsion');
+  assert.ok(dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'));
+  assert.ok(buildArtworkImageUrl({ title: 'A', artist: 'B' }).startsWith('/api/artwork/image?'));
+
+  const pA = pickArtworkPalette('The Weeknd', 'Blinding Lights');
+  const pB = pickArtworkPalette('Local Test Artist', 'Untitled Drift Mix 99421');
+  assert.ok(pA.primaryHex && pB.primaryHex);
+});
+
+test('resolveAndCacheArtwork handles tagged MP3 (real cover >=600x600 + artist+title cache hit) and untagged gradient fallback', async () => {
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fsp = await import('node:fs/promises');
+
+  // Ensure clean test cache keys for both tracks
+  const taggedKey = normalizeArtworkKey('The Weeknd', 'Blinding Lights').hashHex;
+  const untaggedKey = normalizeArtworkKey('Local Test Artist', 'Untitled Drift Mix 99421').hashHex;
+  await Promise.all([
+    fsp.rm(path.join(ARTWORK_CACHE_DIR, `${taggedKey}.json`), { force: true }).catch(() => {}),
+    fsp.rm(path.join(ARTWORK_CACHE_DIR, `${taggedKey}.jpg`), { force: true }).catch(() => {}),
+    fsp.rm(path.join(ARTWORK_CACHE_DIR, `${taggedKey}.png`), { force: true }).catch(() => {}),
+    fsp.rm(path.join(ARTWORK_CACHE_DIR, `${untaggedKey}.json`), { force: true }).catch(() => {}),
+    fsp.rm(path.join(ARTWORK_CACHE_DIR, `${untaggedKey}.png`), { force: true }).catch(() => {}),
+    fsp.rm(path.join(ARTWORK_CACHE_DIR, `${untaggedKey}.svg`), { force: true }).catch(() => {}),
+  ]);
+
+  // 1. Tagged MP3 buffer without embedded cover -> reads ID3 tags -> fetches real cover (>=600x600) -> caches
+  const taggedMp3 = Buffer.concat([
+    buildTestId3v23Tag([
+      { id: 'TIT2', payload: Buffer.concat([Buffer.from([0x03]), Buffer.from('Blinding Lights')]) },
+      { id: 'TPE1', payload: Buffer.concat([Buffer.from([0x03]), Buffer.from('The Weeknd')]) },
+    ]),
+    Buffer.from([0xff, 0xfb, 0x90, 0x64]),
+  ]);
+  const resTaggedFirst = await resolveAndCacheArtwork({
+    fileName: 'random_file_123.mp3',
+    audioBuffer: new Uint8Array(taggedMp3),
+  });
+  assert.equal(resTaggedFirst.title, 'Blinding Lights');
+  assert.equal(resTaggedFirst.artist, 'The Weeknd');
+  assert.equal(resTaggedFirst.tagSource, 'id3v2');
+  assert.ok(
+    resTaggedFirst.source === 'itunes' || resTaggedFirst.source === 'musicbrainz',
+    `Expected real online cover source (itunes or musicbrainz), got ${resTaggedFirst.source}`
+  );
+  assert.ok(resTaggedFirst.width >= MIN_COVER_DIMENSION_PX, `width=${resTaggedFirst.width}`);
+  assert.ok(resTaggedFirst.height >= MIN_COVER_DIMENSION_PX, `height=${resTaggedFirst.height}`);
+  assert.equal(resTaggedFirst.cached, false);
+
+  // Second request with identical artist+title (even without ID3 buffer) MUST hit cache without re-downloading
+  const resTaggedCached = await resolveAndCacheArtwork({
+    title: 'Blinding Lights',
+    artist: 'The Weeknd',
+  });
+  assert.equal(resTaggedCached.cached, true);
+  assert.equal(resTaggedCached.hashHex, resTaggedFirst.hashHex);
+  assert.equal(resTaggedCached.source, resTaggedFirst.source);
+
+  // 2. Untagged obscure track -> filename fallback -> gradient 600x600 with title/artist text
+  const untaggedMp3 = Buffer.from([0xff, 0xfb, 0x90, 0x64, 0x11, 0x22]);
+  const resUntagged = await resolveAndCacheArtwork({
+    fileName: 'Local Test Artist - Untitled Drift Mix 99421.mp3',
+    audioBuffer: new Uint8Array(untaggedMp3),
+  });
+  assert.equal(resUntagged.title, 'Untitled Drift Mix 99421');
+  assert.equal(resUntagged.artist, 'Local Test Artist');
+  assert.equal(resUntagged.tagSource, 'filename');
+  assert.equal(resUntagged.source, 'gradient');
+  assert.ok(resUntagged.width >= MIN_COVER_DIMENSION_PX);
+  assert.ok(resUntagged.height >= MIN_COVER_DIMENSION_PX);
+  assert.ok(resUntagged.dominantColor.startsWith('#'));
+  assert.notEqual(resUntagged.dominantColor, resTaggedFirst.dominantColor);
+  void os;
+});
+
+function buildValidMp3SampleBuffer(sizeBytes = 6144): Buffer {
+  const buf = Buffer.alloc(sizeBytes, 0x55);
+  buf.write('ID3', 0, 3, 'ascii');
+  buf[3] = 3; // ID3v2.3
+  buf[4] = 0;
+  buf[5] = 0;
+  buf[9] = 16; // tag size 16 bytes
+  // MPEG1 Layer3 valid frame sync after tag
+  buf[26] = 0xff;
+  buf[27] = 0xfb;
+  buf[28] = 0x90;
+  buf[29] = 0x64;
+  return buf;
+}
+
+test('verifyRealAudioBuffer accepts valid audio containers and rejects HTML/JSON error pages and tiny files', () => {
+  const mp3Id3 = buildValidMp3SampleBuffer(4096);
+  assert.deepEqual(verifyRealAudioBuffer(new Uint8Array(mp3Id3), 'mp3'), {
+    ok: true,
+    detectedFormat: 'mp3',
+  });
+
+  // Raw MPEG frame sync without ID3 tag
+  const rawMpeg = Buffer.alloc(5000, 0x22);
+  rawMpeg[0] = 0xff;
+  rawMpeg[1] = 0xfb;
+  rawMpeg[2] = 0x90;
+  rawMpeg[3] = 0x64;
+  assert.deepEqual(verifyRealAudioBuffer(new Uint8Array(rawMpeg), 'mp3'), {
+    ok: true,
+    detectedFormat: 'mp3',
+  });
+
+  // M4A ISO BMFF ("ftyp")
+  const m4a = Buffer.alloc(5000, 0);
+  m4a.write('ftypM4A ', 4, 'ascii');
+  assert.deepEqual(verifyRealAudioBuffer(new Uint8Array(m4a), 'm4a'), {
+    ok: true,
+    detectedFormat: 'm4a',
+  });
+
+  // WAV ("RIFF....WAVE")
+  const wav = Buffer.alloc(5000, 0);
+  wav.write('RIFF', 0, 'ascii');
+  wav.write('WAVE', 8, 'ascii');
+  assert.deepEqual(verifyRealAudioBuffer(new Uint8Array(wav), 'wav'), {
+    ok: true,
+    detectedFormat: 'wav',
+  });
+
+  // FLAC ("fLaC")
+  const flac = Buffer.alloc(5000, 0);
+  flac.write('fLaC', 0, 'ascii');
+  assert.deepEqual(verifyRealAudioBuffer(new Uint8Array(flac), 'flac'), {
+    ok: true,
+    detectedFormat: 'flac',
+  });
+
+  // Ogg / Opus ("OggS")
+  const ogg = Buffer.alloc(5000, 0);
+  ogg.write('OggS', 0, 'ascii');
+  assert.deepEqual(verifyRealAudioBuffer(new Uint8Array(ogg), 'opus'), {
+    ok: true,
+    detectedFormat: 'opus',
+  });
+
+  // Reject HTML bot error page even if padded over 4096 bytes
+  const htmlErr = Buffer.concat([
+    Buffer.from('<!DOCTYPE html><html><body>Confirm you are not a bot</body></html>', 'utf8'),
+    Buffer.alloc(5000, 0x20),
+  ]);
+  const htmlCheck = verifyRealAudioBuffer(new Uint8Array(htmlErr), 'mp3');
+  assert.equal(htmlCheck.ok, false);
+  assert.match(htmlCheck.reason || '', /HTML\/XML\/JSON/i);
+
+  // Reject JSON error response
+  const jsonErr = Buffer.concat([
+    Buffer.from('{"error":"bot check failed","status":403}', 'utf8'),
+    Buffer.alloc(5000, 0x20),
+  ]);
+  assert.equal(verifyRealAudioBuffer(new Uint8Array(jsonErr), 'mp3').ok, false);
+
+  // Reject tiny corrupt file < 4096 bytes
+  const tinyMp3 = buildValidMp3SampleBuffer(MIN_VERIFIED_AUDIO_BYTES - 1);
+  assert.equal(verifyRealAudioBuffer(new Uint8Array(tinyMp3), 'mp3').ok, false);
+});
+
+test('encrypted server converter config stores token AES-GCM encrypted, masks status, and validates URLs', async () => {
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fsp = await import('node:fs/promises');
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'skytunes-srv-cfg-'));
+  try {
+    assert.equal(isPrivateOrMetadataIpHost('169.254.169.254'), true);
+    assert.equal(isPrivateOrMetadataIpHost('192.168.1.50'), true);
+    assert.equal(isPrivateOrMetadataIpHost('converter.utunes.example'), false);
+
+    assert.equal(validateConverterServerEndpointUrl('ftp://converter.example.com').valid, false);
+    assert.equal(validateConverterServerEndpointUrl('http://169.254.169.254/latest').valid, false);
+    assert.equal(
+      validateConverterServerEndpointUrl('https://converter.utunes.example/api/').normalizedUrl,
+      'https://converter.utunes.example/api'
+    );
+
+    const secretToken = 'utunes-super-secret-token-9876';
+    const saved = await saveEncryptedServerConfig(
+      { serverUrl: 'https://converter.utunes.example/', authToken: secretToken },
+      tmpDir
+    );
+    assert.equal(saved.ok, true);
+    assert.equal(saved.status.configured, true);
+    assert.equal(saved.status.serverUrl, 'https://converter.utunes.example');
+    assert.equal(saved.status.hasAuthToken, true);
+    assert.equal(saved.status.maskedToken, '••••9876');
+
+    const rawEncText = await fsp.readFile(path.join(tmpDir, 'converter-server.enc'), 'utf8');
+    assert.equal(rawEncText.includes(secretToken), false, 'Encrypted file must never store plaintext token');
+    assert.equal(rawEncText.includes('converter.utunes.example'), false);
+
+    const loaded = await loadEncryptedServerConfig(tmpDir);
+    assert.equal(loaded?.serverUrl, 'https://converter.utunes.example');
+    assert.equal(loaded?.authToken, secretToken);
+
+    const masked = await getMaskedServerConfigStatus(tmpDir);
+    assert.equal(masked.maskedToken, '••••9876');
+    assert.equal(JSON.stringify(masked).includes(secretToken), false);
+
+    assert.equal(verifyIncomingConverterAuthToken(`Bearer ${secretToken}`, undefined, secretToken), true);
+    assert.equal(verifyIncomingConverterAuthToken(undefined, secretToken, secretToken), true);
+    assert.equal(verifyIncomingConverterAuthToken('Bearer wrong-token', undefined, secretToken), false);
+
+    await clearEncryptedServerConfig(tmpDir);
+    assert.equal(await loadEncryptedServerConfig(tmpDir), null);
+    assert.equal((await getMaskedServerConfigStatus(tmpDir)).configured, false);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('VPN-off live HTTP server-first 4-track playlist executes strictly one-by-one, verifies audio, skips existing, and pauses/resumes at exact index', async () => {
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fsp = await import('node:fs/promises');
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'skytunes-srv-seq-'));
+  const authSecret = 'direct-internet-token-4455';
+  const serverHits: string[] = [];
+  let maxConcurrentServerRequests = 0;
+  let activeServerRequests = 0;
+  const sampleMp3 = buildValidMp3SampleBuffer(8192);
+
+  const server = http.createServer((req, res) => {
+    const auth = String(req.headers.authorization || '');
+    if (auth !== `Bearer ${authSecret}`) {
+      res.statusCode = 401;
+      res.end('Unauthorized');
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/converter/version') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, mode: 'test-converter' }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/converter/jobs') {
+      res.statusCode = 404;
+      res.end('Use direct Utunes endpoint');
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/convert') {
+      activeServerRequests++;
+      maxConcurrentServerRequests = Math.max(maxConcurrentServerRequests, activeServerRequests);
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { url: string };
+        serverHits.push(body.url);
+        setTimeout(() => {
+          activeServerRequests--;
+          res.setHeader('Content-Type', 'audio/mpeg');
+          res.setHeader('Content-Length', String(sampleMp3.length));
+          res.end(sampleMp3);
+        }, 25);
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end('Not found');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const serverBaseUrl = `http://127.0.0.1:${addr.port}/convert`;
+  const config = { serverUrl: serverBaseUrl, authToken: authSecret, updatedAt: Date.now() };
+
+  try {
+    const connTest = await testConverterServerConnection(
+      { serverUrl: `http://127.0.0.1:${addr.port}`, authToken: authSecret },
+      { allowPrivateNetwork: true }
+    );
+    assert.equal(connTest.ok, true);
+
+    const existing = new Set<string>(['track 2 existing.mp3']);
+    assert.equal(
+      isTrackAlreadyInExistingSet('Track 2 Existing', 'mp3', existing),
+      'Track 2 Existing.mp3'
+    );
+
+    const items = [
+      {
+        index: 1,
+        title: 'Alpha Song',
+        url: 'https://www.youtube.com/watch?v=vidA0000001',
+        status: 'queued' as const,
+        percent: 0,
+        speed: '0 B/s',
+        eta: '--:--',
+      },
+      {
+        index: 2,
+        title: 'Track 2 Existing',
+        url: 'https://www.youtube.com/watch?v=vidB0000002',
+        status: 'queued' as const,
+        percent: 0,
+        speed: '0 B/s',
+        eta: '--:--',
+      },
+      {
+        index: 3,
+        title: 'Gamma Song',
+        url: 'https://www.youtube.com/watch?v=vidC0000003',
+        status: 'queued' as const,
+        percent: 0,
+        speed: '0 B/s',
+        eta: '--:--',
+      },
+      {
+        index: 4,
+        title: 'Delta Song',
+        url: 'https://www.youtube.com/watch?v=vidD0000004',
+        status: 'queued' as const,
+        percent: 0,
+        speed: '0 B/s',
+        eta: '--:--',
+      },
+    ];
+
+    let maxConcurrentQueueCallbacks = 0;
+    let activeQueueCallbacks = 0;
+    let shouldPauseAfterIndex3 = true;
+    const progressStages: string[] = [];
+
+    const firstPass = await executeSequentialServerFirstQueue({
+      items,
+      serverConfigured: true,
+      expectedFormat: 'mp3',
+      isAlreadyDownloaded: (it) => Boolean(isTrackAlreadyInExistingSet(it.title, 'mp3', existing)),
+      convertViaServer: async (it) => {
+        activeQueueCallbacks++;
+        maxConcurrentQueueCallbacks = Math.max(maxConcurrentQueueCallbacks, activeQueueCallbacks);
+        try {
+          const destPath = path.join(tmpDir, `${it.index}.mp3`);
+          const res = await tryConvertViaConfiguredServer({
+            url: it.url,
+            title: it.title,
+            format: 'mp3',
+            bitrate: '320',
+            destPath,
+            config,
+            isCancelled: () => false,
+            allowPrivateNetwork: true,
+          });
+          if (!res.ok) return { ok: false, error: res.error };
+          const audioBytes = new Uint8Array(await fsp.readFile(destPath));
+          return { ok: true, fileName: res.fileName, actualFormat: res.actualFormat, audioBytes };
+        } finally {
+          activeQueueCallbacks--;
+        }
+      },
+      convertViaPhone: async () => {
+        throw new Error('Phone fallback must not run when server succeeds');
+      },
+      isPaused: () => false,
+      onProgress: (_it, stage, idx) => {
+        progressStages.push(stage);
+        // Trigger clean pause check right after Song 3 finishes -> handled via separate explicit pause test below
+        void idx;
+        void shouldPauseAfterIndex3;
+      },
+    });
+
+    assert.equal(firstPass.status, 'completed');
+    assert.equal(maxConcurrentServerRequests, 1, 'Zero parallel server conversions allowed');
+    assert.equal(maxConcurrentQueueCallbacks, 1, 'Zero parallel queue items allowed');
+    assert.deepEqual(serverHits, [
+      'https://www.youtube.com/watch?v=vidA0000001',
+      'https://www.youtube.com/watch?v=vidC0000003',
+      'https://www.youtube.com/watch?v=vidD0000004',
+    ]);
+    assert.deepEqual(
+      firstPass.log.map((l) => [l.index, l.pathUsed, l.status]),
+      [
+        [1, 'server', 'completed'],
+        [2, 'skipped', 'completed'],
+        [3, 'server', 'completed'],
+        [4, 'server', 'completed'],
+      ]
+    );
+    // Strict non-overlapping timestamps
+    for (let i = 1; i < firstPass.log.length; i++) {
+      assert.ok(
+        firstPass.log[i].startedAtMs >= firstPass.log[i - 1].finishedAtMs,
+        'Next track must not start before previous track finished'
+      );
+    }
+    assert.ok(progressStages.some((s) => s.includes('Song 1 of 4 · Alpha Song') && s.includes('Server')));
+    assert.ok(progressStages.some((s) => s.includes('Song 2 of 4 · Track 2 Existing · 100% · Skipped')));
+
+    const summary = summarizeConversionQueue(firstPass.items);
+    assert.equal(summary.serverCount, 3);
+    assert.equal(summary.skippedCount, 1);
+    assert.equal(summary.phoneCount, 0);
+
+    // Pause right before index 2 and resume cleanly at exact index 2
+    let pausedFlag = false;
+    const pausedRun = await executeSequentialServerFirstQueue({
+      items,
+      serverConfigured: true,
+      expectedFormat: 'mp3',
+      isAlreadyDownloaded: (it) => Boolean(isTrackAlreadyInExistingSet(it.title, 'mp3', existing)),
+      convertViaServer: async (it) => {
+        const destPath = path.join(tmpDir, `p-${it.index}.mp3`);
+        const res = await tryConvertViaConfiguredServer({
+          url: it.url,
+          title: it.title,
+          format: 'mp3',
+          bitrate: '320',
+          destPath,
+          config,
+          isCancelled: () => false,
+          allowPrivateNetwork: true,
+        });
+        if (!res.ok) return { ok: false, error: res.error };
+        return {
+          ok: true,
+          fileName: res.fileName,
+          actualFormat: res.actualFormat,
+          audioBytes: new Uint8Array(await fsp.readFile(destPath)),
+        };
+      },
+      convertViaPhone: async () => ({ ok: false, error: 'unused' }),
+      isPaused: () => pausedFlag,
+      onProgress: (_it, _stage, idx) => {
+        if (idx === 1) pausedFlag = true;
+      },
+    });
+    assert.equal(pausedRun.status, 'paused');
+    assert.equal(pausedRun.pausedAtIndex, 2);
+
+    pausedFlag = false;
+    const resumedRun = await executeSequentialServerFirstQueue({
+      items: pausedRun.items,
+      startIndex: pausedRun.pausedAtIndex,
+      serverConfigured: true,
+      expectedFormat: 'mp3',
+      isAlreadyDownloaded: () => false,
+      convertViaServer: async (it) => {
+        const destPath = path.join(tmpDir, `r-${it.index}.mp3`);
+        const res = await tryConvertViaConfiguredServer({
+          url: it.url,
+          title: it.title,
+          format: 'mp3',
+          bitrate: '320',
+          destPath,
+          config,
+          isCancelled: () => false,
+          allowPrivateNetwork: true,
+        });
+        if (!res.ok) return { ok: false, error: res.error };
+        return {
+          ok: true,
+          fileName: res.fileName,
+          actualFormat: res.actualFormat,
+          audioBytes: new Uint8Array(await fsp.readFile(destPath)),
+        };
+      },
+      convertViaPhone: async () => ({ ok: false, error: 'unused' }),
+    });
+    assert.equal(resumedRun.status, 'completed');
+    assert.deepEqual(
+      resumedRun.log.map((l) => l.index),
+      [3, 4]
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('bad converter server (403, HTML error page, corrupt small file) immediately falls back to phone and trips 3-in-a-row circuit breaker', async () => {
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const fsp = await import('node:fs/promises');
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'skytunes-srv-fail-'));
+  const phoneMp3 = buildValidMp3SampleBuffer(6144);
+  let serverCalls = 0;
+
+  const badServer = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/convert') {
+      serverCalls++;
+      if (serverCalls === 1) {
+        res.statusCode = 403;
+        res.end('Forbidden: Confirm you are not a bot');
+        return;
+      }
+      if (serverCalls === 2) {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'audio/mpeg');
+        // Mislabelled HTML error page masquerading as audio/mpeg
+        res.end(Buffer.concat([Buffer.from('<html><body>Bot check error</body></html>'), Buffer.alloc(5000, 0x20)]));
+        return;
+      }
+      // 3rd call: truncated/corrupt < 4096 bytes
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.end(Buffer.from('tiny-corrupt-payload'));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('Not found');
+  });
+
+  await new Promise<void>((resolve) => badServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = badServer.address() as { port: number };
+  const badConfig = { serverUrl: `http://127.0.0.1:${addr.port}/convert`, authToken: '', updatedAt: Date.now() };
+
+  try {
+    assert.equal(SERVER_CONSECUTIVE_FAILURE_LIMIT, 3);
+    const items = [1, 2, 3, 4].map((index) => ({
+      index,
+      title: `Track ${index}`,
+      url: `https://www.youtube.com/watch?v=badvid0000${index}`,
+      status: 'queued' as const,
+      percent: 0,
+      speed: '0 B/s',
+      eta: '--:--',
+    }));
+
+    const phoneHits: number[] = [];
+    const result = await executeSequentialServerFirstQueue({
+      items,
+      serverConfigured: true,
+      expectedFormat: 'mp3',
+      isAlreadyDownloaded: () => false,
+      convertViaServer: async (it) => {
+        const destPath = path.join(tmpDir, `bad-${it.index}.mp3`);
+        const res = await tryConvertViaConfiguredServer({
+          url: it.url,
+          title: it.title,
+          format: 'mp3',
+          bitrate: '320',
+          destPath,
+          config: badConfig,
+          isCancelled: () => false,
+          allowPrivateNetwork: true,
+        });
+        if (!res.ok) return { ok: false, error: res.error };
+        return {
+          ok: true,
+          fileName: res.fileName,
+          actualFormat: res.actualFormat,
+          audioBytes: new Uint8Array(await fsp.readFile(destPath)),
+        };
+      },
+      convertViaPhone: async (it) => {
+        phoneHits.push(it.index);
+        return {
+          ok: true,
+          fileName: `${it.title}.mp3`,
+          actualFormat: 'mp3',
+          audioBytes: new Uint8Array(phoneMp3),
+        };
+      },
+    });
+
+    assert.equal(result.status, 'completed');
+    assert.equal(serverCalls, 3, 'Song 4 must NOT touch server after 3 consecutive server failures');
+    assert.equal(result.phoneOnlyRemainder, true);
+    assert.equal(result.consecutiveServerFailures, 3);
+    assert.ok(result.circuitBreakerNote);
+    assert.deepEqual(phoneHits, [1, 2, 3, 4]);
+    assert.deepEqual(
+      result.log.map((l) => [l.index, l.pathUsed, l.status]),
+      [
+        [1, 'phone', 'completed'],
+        [2, 'phone', 'completed'],
+        [3, 'phone', 'completed'],
+        [4, 'phone', 'completed'],
+      ]
+    );
+    assert.match(result.log[0].serverFailureReason || '', /403|bot/i);
+    assert.match(result.log[1].serverFailureReason || '', /HTML\/XML\/JSON/i);
+    assert.match(result.log[2].serverFailureReason || '', /too small/i);
+    assert.equal(result.log[3].serverFailureReason, undefined);
+
+    const stageSample = formatSongProgressStage({
+      songNumber: 3,
+      totalSongs: 12,
+      title: 'Track 3',
+      percent: 58,
+      pathUsed: 'phone',
+    });
+    assert.equal(stageSample, 'Song 3 of 12 · Track 3 · 58% · Phone');
+  } finally {
+    await new Promise<void>((resolve) => badServer.close(() => resolve()));
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('v1.6.9 repolish defaults: dark theme, normalization OFF across default & all output profiles, home default tab', async () => {
+  const { DEFAULT_OUTPUT_PROFILES } = await import('./audioMath');
+  const { DEFAULT_VIEW_STATE, normalizeSavedViewState } = await import('./playlistUtils');
+
+  assert.equal(DEFAULT_SETTINGS.themeMode, 'dark');
+  assert.equal(DEFAULT_SETTINGS.pulseSpeed, 0);
+  assert.equal(DEFAULT_SETTINGS.volumeNormalization, false);
+  assert.equal(DEFAULT_OUTPUT_PROFILES.speaker.volumeNormalization, false);
+  assert.equal(DEFAULT_OUTPUT_PROFILES.bluetooth.volumeNormalization, false);
+  assert.equal(DEFAULT_OUTPUT_PROFILES.headphones.volumeNormalization, false);
+
+  assert.equal(DEFAULT_VIEW_STATE.activeTab, 'home');
+  const legacyNorm = normalizeSavedViewState({}, [], []);
+  assert.equal(legacyNorm.activeTab, 'home');
+  const keptLibrary = normalizeSavedViewState({ activeTab: 'library' }, [], []);
+  assert.equal(keptLibrary.activeTab, 'library');
+  const keptHome = normalizeSavedViewState({ activeTab: 'home' }, [], []);
+  assert.equal(keptHome.activeTab, 'home');
+});
+
+test('libraryCatalog builds albums/artists, groups search results, virtualizes 1,200+ rows smoothly, and guards double-taps', async () => {
+  const {
+    buildAlbumSummaries,
+    buildArtistSummaries,
+    computeVirtualWindow,
+    createActionCooldown,
+    getMostPlayedTracks,
+    getRecentlyAddedTracks,
+    getRecentlyPlayedTracks,
+    getTimeOfDayGreeting,
+    groupSearchResults,
+    resolveTrackArtworkTint,
+  } = await import('./libraryCatalog');
+
+  assert.equal(getTimeOfDayGreeting(8), 'Good morning');
+  assert.equal(getTimeOfDayGreeting(14), 'Good afternoon');
+  assert.equal(getTimeOfDayGreeting(20), 'Good evening');
+  assert.equal(getTimeOfDayGreeting(2), 'Good evening');
+
+  const sampleTracks: Track[] = [
+    {
+      id: 't-1',
+      title: 'Starlight Drive',
+      artist: 'Nova Pulse',
+      album: 'Midnight Horizon',
+      durationSec: 210,
+      fileName: 'starlight.mp3',
+      sizeLabel: '5.1 MB',
+      mimeType: 'audio/mpeg',
+      folderId: 'f1',
+      folderName: 'Synthwave',
+      streamUrl: '/api/local-folder/stream?id=1',
+      downloadUrl: '/api/local-folder/stream?id=1&download=1',
+      artworkUrl: '/api/artwork?id=1',
+      sourceType: 'local-folder',
+      addedAt: '2026-12-10T10:00:00.000Z',
+    },
+    {
+      id: 't-2',
+      title: 'Neon Drift',
+      artist: 'Nova Pulse',
+      album: 'Midnight Horizon',
+      durationSec: 195,
+      fileName: 'neon.mp3',
+      sizeLabel: '4.8 MB',
+      mimeType: 'audio/mpeg',
+      folderId: 'f1',
+      folderName: 'Synthwave',
+      streamUrl: '/api/local-folder/stream?id=2',
+      downloadUrl: '/api/local-folder/stream?id=2&download=1',
+      artworkUrl: '/api/artwork?id=2',
+      sourceType: 'local-folder',
+      addedAt: '2026-12-12T10:00:00.000Z',
+    },
+    {
+      id: 't-3',
+      title: 'Solar Rain',
+      artist: 'Luna Echo',
+      album: 'Cloud Atlas',
+      durationSec: 245,
+      fileName: 'solar.mp3',
+      sizeLabel: '6.2 MB',
+      mimeType: 'audio/mpeg',
+      folderId: 'f2',
+      folderName: 'Chill',
+      streamUrl: '/api/drive/stream/3',
+      downloadUrl: '/api/drive/stream/3?download=1',
+      artworkUrl: '/api/artwork?id=3',
+      sourceType: 'drive-public',
+      addedAt: '2026-12-14T10:00:00.000Z',
+    },
+  ];
+
+  const albums = buildAlbumSummaries(sampleTracks);
+  assert.equal(albums.length, 2);
+  const mhAlbum = albums.find((a) => a.name === 'Midnight Horizon');
+  assert.ok(mhAlbum);
+  assert.equal(mhAlbum!.trackIds.length, 2);
+  assert.equal(mhAlbum!.totalDurationSec, 405);
+
+  const artists = buildArtistSummaries(sampleTracks);
+  assert.equal(artists.length, 2);
+  assert.equal(artists[0].name, 'Nova Pulse');
+  assert.equal(artists[0].trackIds.length, 2);
+  assert.equal(artists[0].albumCount, 1);
+
+  const recentAdded = getRecentlyAddedTracks(sampleTracks, 2);
+  assert.deepEqual(
+    recentAdded.map((t) => t.id),
+    ['t-3', 't-2']
+  );
+
+  const trackMap = new Map(sampleTracks.map((t) => [t.id, t]));
+  const recentPlayed = getRecentlyPlayedTracks(
+    [
+      {
+        id: 'h1',
+        trackId: 't-2',
+        title: 'Neon Drift',
+        artist: 'Nova Pulse',
+        album: 'Midnight Horizon',
+        folderName: 'Synthwave',
+        artworkUrl: '',
+        playedAt: '2026-12-15T12:00:00.000Z',
+      },
+      {
+        id: 'h2',
+        trackId: 't-2',
+        title: 'Neon Drift',
+        artist: 'Nova Pulse',
+        album: 'Midnight Horizon',
+        folderName: 'Synthwave',
+        artworkUrl: '',
+        playedAt: '2026-12-15T11:00:00.000Z',
+      },
+      {
+        id: 'h3',
+        trackId: 't-1',
+        title: 'Starlight Drive',
+        artist: 'Nova Pulse',
+        album: 'Midnight Horizon',
+        folderName: 'Synthwave',
+        artworkUrl: '',
+        playedAt: '2026-12-15T10:00:00.000Z',
+      },
+    ],
+    trackMap,
+    10
+  );
+  assert.deepEqual(
+    recentPlayed.map((t) => t.id),
+    ['t-2', 't-1']
+  );
+
+  const mostPlayed = getMostPlayedTracks(
+    sampleTracks,
+    {
+      totalListeningSec: 600,
+      trackPlayCounts: { 't-3': 9, 't-1': 3 },
+      trackListeningSec: {},
+      artistListeningSec: {},
+      dailyListeningSec: {},
+    },
+    2
+  );
+  assert.deepEqual(
+    mostPlayed.map((t) => t.id),
+    ['t-3', 't-1']
+  );
+
+  const grouped = groupSearchResults(
+    'nova',
+    sampleTracks,
+    albums,
+    artists,
+    [
+      {
+        id: 'pl-1',
+        name: 'Nova Night Mix',
+        description: 'Late drives',
+        trackIds: ['t-1', 't-2'],
+        createdAt: '2026-12-01',
+        updatedAt: '2026-12-01',
+      },
+    ]
+  );
+  assert.equal(grouped.songs.length, 2);
+  assert.equal(grouped.albums.length, 1);
+  assert.equal(grouped.artists.length, 1);
+  assert.equal(grouped.playlists.length, 1);
+
+  const win = computeVirtualWindow(1200, 68, 13600, 700, 6);
+  assert.equal(win.totalHeight, 1200 * 68);
+  assert.equal(win.startIndex, 194);
+  assert.equal(win.endIndex, 217);
+  assert.ok(win.endIndex - win.startIndex <= 26);
+
+  const guard = createActionCooldown(50);
+  assert.equal(guard(), true);
+  assert.equal(guard(), false);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(guard(), true);
+
+  const tintA = resolveTrackArtworkTint(sampleTracks[0]);
+  const tintB = resolveTrackArtworkTint(sampleTracks[0]);
+  assert.deepEqual(tintA, tintB);
+  assert.match(tintA.primaryHex, /^#[0-9A-Fa-f]{6}$/);
+  assert.match(tintA.accentHex, /^#[0-9A-Fa-f]{6}$/);
+});
+
+
 
 
 

@@ -49,6 +49,28 @@ import {
   transcodeWithFfmpeg,
   youtubeApiKeyPool,
 } from './src/server/youtubeEngine.ts';
+import {
+  buildArtworkImageUrl,
+} from './src/utils/artworkEngine.ts';
+import {
+  readCachedArtworkBytes,
+  resolveAndCacheArtwork,
+} from './src/server/artworkService.ts';
+import {
+  clearEncryptedServerConfig,
+  getMaskedServerConfigStatus,
+  isTrackAlreadyInExistingSet,
+  loadEncryptedServerConfig,
+  saveEncryptedServerConfig,
+  testConverterServerConnection,
+  tryConvertViaConfiguredServer,
+  verifyAudioFileOnDisk,
+  verifyIncomingConverterAuthToken,
+} from './src/server/converterEndpoint.ts';
+import {
+  SERVER_CONSECUTIVE_FAILURE_LIMIT,
+  formatSongProgressStage,
+} from './src/utils/youtubeEngine.ts';
 import type {
   LyricsResult,
   YtDlpBitrate,
@@ -263,6 +285,14 @@ interface InternalJobRecord {
   clients: Set<Response>;
   filesByIndex: Map<number, { filePath: string; fileName: string; mimeType: string }>;
   cancelled: boolean;
+  paused: boolean;
+  existingFileNames: Set<string>;
+  options: {
+    embedMetadata: boolean;
+    normalizeAudio: boolean;
+    accessToken?: string;
+    cookies?: string;
+  };
 }
 
 const activeJobs = new Map<string, InternalJobRecord>();
@@ -450,142 +480,388 @@ async function runConversionJob(
     normalizeAudio: boolean;
     accessToken?: string;
     cookies?: string;
-  }
+  },
+  isResume = false
 ): Promise<void> {
   const { job, workDir } = record;
   await fsp.mkdir(workDir, { recursive: true });
-
-  // Step 1: Resolve track(s) using YTMate & public playlist engine
-  job.status = 'resolving';
-  job.stageLabel = 'Resolving public media link with YTMate Engine...';
-  broadcastJobUpdate(record);
+  const allowPrivateServer = process.env.ALLOW_PRIVATE_CONVERTER_RELAY === 'true';
+  const serverCfg = await loadEncryptedServerConfig();
+  job.serverConfigured = Boolean(serverCfg?.serverUrl);
 
   try {
-    const inspected = await inspectMediaSource(job.sourceUrl, options.cookies);
-    if (record.cancelled) return;
+    if (!isResume) {
+      job.status = 'resolving';
+      job.currentIndex = 0;
+      job.consecutiveServerFailures = 0;
+      job.phoneOnlyRemainder = false;
+      job.circuitBreakerNote = undefined;
+      job.stageLabel = 'Resolving public media link with YTMate Engine...';
+      broadcastJobUpdate(record);
 
-    if (inspected.entries.length === 0) {
-      throw new Error('No playable tracks found at that URL.');
+      const inspected = await inspectMediaSource(job.sourceUrl, options.cookies);
+      if (record.cancelled) return;
+      if (record.paused) {
+        job.status = 'paused';
+        job.currentSpeed = 'Paused';
+        job.stageLabel = 'Paused before queue started';
+        broadcastJobUpdate(record);
+        return;
+      }
+
+      if (inspected.entries.length === 0) {
+        throw new Error('No playable tracks found at that URL.');
+      }
+
+      job.items = inspected.entries.map((entry) => ({
+        ...entry,
+        status: 'queued',
+        percent: 0,
+      }));
     }
 
-    job.items = inspected.entries;
     job.status = 'running';
-    job.stageLabel = `Converting ${inspected.entries.length} track(s) to ${job.format.toUpperCase()} ${job.bitrate}kbps`;
+    const startIdx = Math.max(0, Math.min(job.items.length, job.currentIndex ?? 0));
+    job.stageLabel = `Converting ${job.items.length} track(s) to ${job.format.toUpperCase()} ${job.bitrate}kbps`;
     broadcastJobUpdate(record);
 
     const hasFfmpeg = await checkFfmpegAvailable();
 
-    // Step 2: Stream + Convert + Upload/Save each track sequentially with live progress
-    for (let i = 0; i < job.items.length; i++) {
+    // Strict sequential loop: ONE song at a time, zero overlap, zero prefetch
+    let i = startIdx;
+    while (i < job.items.length) {
       if (record.cancelled) break;
-      const item = job.items[i];
-      item.status = 'downloading';
-      item.percent = 0;
-      item.speed = 'Connecting...';
-      item.eta = '--:--';
-      job.stageLabel = `Resolving stream ${i + 1}/${job.items.length}: ${item.title}`;
-      broadcastJobUpdate(record);
+      if (record.paused) {
+        job.currentIndex = i;
+        job.status = 'paused';
+        job.currentSpeed = 'Paused';
+        job.stageLabel = `Paused at Song ${i + 1} of ${job.items.length}`;
+        broadcastJobUpdate(record);
+        return;
+      }
 
+      job.currentIndex = i;
+      const item = job.items[i];
+      const songNum = i + 1;
+      const totalSongs = job.items.length;
+
+      // Skip already-downloaded song in place
+      const existingMatch = isTrackAlreadyInExistingSet(
+        item.title,
+        job.format,
+        record.existingFileNames
+      );
+      if (existingMatch) {
+        item.status = 'completed';
+        item.percent = 100;
+        item.speed = 'Skipped';
+        item.eta = '00:00';
+        item.pathUsed = 'skipped';
+        item.alreadyDownloaded = true;
+        item.autoSaved = true;
+        item.fileName = existingMatch;
+        item.actualFormat = job.format;
+        item.durationMs = 1;
+        job.stageLabel = formatSongProgressStage({
+          songNumber: songNum,
+          totalSongs,
+          title: item.title,
+          percent: 100,
+          pathUsed: 'skipped',
+        });
+        const completedSum = job.items.reduce((acc, it) => acc + it.percent, 0);
+        job.overallPercent = Math.round(completedSum / job.items.length);
+        broadcastJobUpdate(record);
+        i += 1;
+        job.currentIndex = i;
+        continue;
+      }
+
+      const trackStartedMs = Date.now();
       const safePrefix = `${String(item.index).padStart(3, '0')}_`;
+      let pathUsed: 'server' | 'phone' = 'phone';
+      let serverFailureReason: string | undefined;
+      let finalFormat: YtDlpFormat = job.format;
+      let finalFilePath = '';
+      let resolvedAuthor: string | undefined;
+      let preferredFileName = '';
 
       try {
-        const resolved = await resolveTrackPlayableSource(
-          item.url,
-          item.title,
-          options.cookies,
-          undefined,
-          job.format
-        );
-        if (record.cancelled) break;
+        const shouldTryServer = Boolean(serverCfg?.serverUrl) && !job.phoneOnlyRemainder;
 
-        if (resolved.title && (!item.title || item.title.startsWith('Track '))) {
-          item.title = resolved.title;
-        }
-        if (resolved.durationSec && !item.durationSec) {
-          item.durationSec = resolved.durationSec;
-        }
-
-        const rawExt = pickTempInputExtension(resolved.mimeType);
-        const rawInputPath = path.join(workDir, `${safePrefix}raw.${rawExt}`);
-
-        job.stageLabel = `Streaming ${i + 1}/${job.items.length}: ${item.title}`;
-        broadcastJobUpdate(record);
-
-        await downloadAudioStreamToFile({
-          streamUrl: resolved.streamUrl,
-          destPath: rawInputPath,
-          userAgent: resolved.userAgent,
-          referer: resolved.referer,
-          origin: resolved.origin,
-          clientType: resolved.clientType,
-          mimeType: resolved.mimeType,
-          refreshStream: async ({ clientType }) => {
-            if (record.cancelled) return null;
-            return resolveTrackPlayableSource(
-              item.url,
-              item.title,
-              options.cookies,
-              clientType,
-              job.format
-            ).catch(() => null);
-          },
-          isCancelled: () => record.cancelled,
-          onProgress: (dlPercent, speed, eta) => {
-            item.status = 'downloading';
-            item.percent = Math.min(75, Math.round(dlPercent * 0.75));
-            item.speed = speed;
-            item.eta = eta;
-            job.currentSpeed = speed;
-            const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
-            job.overallPercent = Math.round(sum / job.items.length);
-            broadcastJobUpdate(record);
-          },
-        });
-
-        if (record.cancelled) break;
-
-        let finalFormat = job.format;
-        let finalFilePath = rawInputPath;
-
-        if (hasFfmpeg) {
-          finalFilePath = path.join(workDir, `${safePrefix}converted.${job.format}`);
-          item.status = 'converting';
-          item.percent = 78;
-          item.speed = 'Converting';
-          item.eta = '00:02';
-          job.stageLabel = `Converting ${item.title} (${job.format.toUpperCase()} ${job.bitrate}kbps)...`;
+        if (shouldTryServer && serverCfg) {
+          pathUsed = 'server';
+          item.status = 'downloading';
+          item.pathUsed = 'server';
+          item.percent = 5;
+          item.speed = 'Server...';
+          item.eta = '--:--';
+          job.stageLabel = formatSongProgressStage({
+            songNumber: songNum,
+            totalSongs,
+            title: item.title,
+            percent: 5,
+            pathUsed: 'server',
+          });
           broadcastJobUpdate(record);
 
-          await transcodeWithFfmpeg({
-            inputPath: rawInputPath,
-            outputPath: finalFilePath,
+          const serverDest = path.join(workDir, `${safePrefix}server.${job.format}`);
+          const serverAttempt = await tryConvertViaConfiguredServer({
+            url: item.url,
+            title: item.title,
             format: job.format,
             bitrate: job.bitrate,
-            title: item.title,
-            artist: resolved.author,
-            durationSec: item.durationSec,
-            embedMetadata: options.embedMetadata,
-            normalizeAudio: options.normalizeAudio,
-            isCancelled: () => record.cancelled,
-            onChildProcess: (proc) => {
-              record.process = proc;
-            },
-            onConvertProgress: (convPct) => {
-              item.percent = Math.min(96, 76 + Math.round(convPct * 0.2));
+            destPath: serverDest,
+            config: serverCfg,
+            cookies: options.cookies,
+            allowPrivateNetwork: allowPrivateServer,
+            isCancelled: () => record.cancelled || record.paused,
+            onProgress: (pct, speed) => {
+              if (record.cancelled || record.paused) return;
+              item.status = pct >= 70 ? 'converting' : 'downloading';
+              item.pathUsed = 'server';
+              item.percent = Math.min(96, Math.max(5, pct));
+              item.speed = speed;
+              job.currentSpeed = speed;
+              job.stageLabel = formatSongProgressStage({
+                songNumber: songNum,
+                totalSongs,
+                title: item.title,
+                percent: item.percent,
+                pathUsed: 'server',
+              });
               const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
               job.overallPercent = Math.round(sum / job.items.length);
               broadcastJobUpdate(record);
             },
           });
-          if (rawInputPath !== finalFilePath) {
-            await fsp.rm(rawInputPath, { force: true }).catch(() => {});
+
+          if (record.cancelled) break;
+          if (record.paused) {
+            item.status = 'queued';
+            item.percent = 0;
+            item.speed = '0 B/s';
+            item.eta = '--:--';
+            await fsp.rm(serverDest, { force: true }).catch(() => {});
+            job.currentIndex = i;
+            job.status = 'paused';
+            job.currentSpeed = 'Paused';
+            job.stageLabel = `Paused at Song ${songNum} of ${totalSongs}`;
+            broadcastJobUpdate(record);
+            return;
           }
-        } else if (rawExt !== job.format) {
-          finalFormat = rawExt as YtDlpFormat;
-          item.actualFormat = rawExt;
+
+          if (serverAttempt.ok) {
+            finalFilePath = serverDest;
+            finalFormat = serverAttempt.actualFormat || job.format;
+            preferredFileName = serverAttempt.fileName || '';
+            job.consecutiveServerFailures = 0;
+          } else {
+            await fsp.rm(serverDest, { force: true }).catch(() => {});
+            serverFailureReason = serverAttempt.error || 'Server conversion failed';
+            const nextFails = (job.consecutiveServerFailures || 0) + 1;
+            job.consecutiveServerFailures = nextFails;
+            if (nextFails >= SERVER_CONSECUTIVE_FAILURE_LIMIT) {
+              job.phoneOnlyRemainder = true;
+              job.circuitBreakerNote =
+                'Server failed 3 songs in a row — switched remaining queue to phone-only engine.';
+            }
+          }
         }
 
-        const cleanName = sanitizeAudioFilename(item.title, finalFormat);
+        // Fallback / Primary local conversion path
+        if (!finalFilePath) {
+          pathUsed = 'phone';
+          item.pathUsed = 'phone';
+          if (serverFailureReason) {
+            item.serverFailureReason = serverFailureReason;
+          }
+          item.status = 'downloading';
+          item.percent = 0;
+          item.speed = 'Connecting...';
+          item.eta = '--:--';
+          job.stageLabel = formatSongProgressStage({
+            songNumber: songNum,
+            totalSongs,
+            title: item.title,
+            percent: 0,
+            pathUsed: 'phone',
+          });
+          broadcastJobUpdate(record);
+
+          const resolved = await resolveTrackPlayableSource(
+            item.url,
+            item.title,
+            options.cookies,
+            undefined,
+            job.format
+          );
+          if (record.cancelled) break;
+          if (record.paused) {
+            item.status = 'queued';
+            item.percent = 0;
+            item.speed = '0 B/s';
+            job.currentIndex = i;
+            job.status = 'paused';
+            job.currentSpeed = 'Paused';
+            job.stageLabel = `Paused at Song ${songNum} of ${totalSongs}`;
+            broadcastJobUpdate(record);
+            return;
+          }
+
+          resolvedAuthor = resolved.author;
+          if (resolved.title && (!item.title || item.title.startsWith('Track '))) {
+            item.title = resolved.title;
+          }
+          if (resolved.durationSec && !item.durationSec) {
+            item.durationSec = resolved.durationSec;
+          }
+
+          const rawExt = pickTempInputExtension(resolved.mimeType);
+          const rawInputPath = path.join(workDir, `${safePrefix}raw.${rawExt}`);
+
+          job.stageLabel = formatSongProgressStage({
+            songNumber: songNum,
+            totalSongs,
+            title: item.title,
+            percent: 5,
+            pathUsed: 'phone',
+          });
+          broadcastJobUpdate(record);
+
+          await downloadAudioStreamToFile({
+            streamUrl: resolved.streamUrl,
+            destPath: rawInputPath,
+            userAgent: resolved.userAgent,
+            referer: resolved.referer,
+            origin: resolved.origin,
+            clientType: resolved.clientType,
+            mimeType: resolved.mimeType,
+            refreshStream: async ({ clientType }) => {
+              if (record.cancelled || record.paused) return null;
+              return resolveTrackPlayableSource(
+                item.url,
+                item.title,
+                options.cookies,
+                clientType,
+                job.format
+              ).catch(() => null);
+            },
+            isCancelled: () => record.cancelled || record.paused,
+            onProgress: (dlPercent, speed, eta) => {
+              if (record.cancelled || record.paused) return;
+              item.status = 'downloading';
+              item.pathUsed = 'phone';
+              item.percent = Math.min(75, Math.round(dlPercent * 0.75));
+              item.speed = speed;
+              item.eta = eta;
+              job.currentSpeed = speed;
+              job.stageLabel = formatSongProgressStage({
+                songNumber: songNum,
+                totalSongs,
+                title: item.title,
+                percent: item.percent,
+                pathUsed: 'phone',
+              });
+              const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
+              job.overallPercent = Math.round(sum / job.items.length);
+              broadcastJobUpdate(record);
+            },
+          });
+
+          if (record.cancelled) break;
+          if (record.paused) {
+            item.status = 'queued';
+            item.percent = 0;
+            item.speed = '0 B/s';
+            await fsp.rm(rawInputPath, { force: true }).catch(() => {});
+            job.currentIndex = i;
+            job.status = 'paused';
+            job.currentSpeed = 'Paused';
+            job.stageLabel = `Paused at Song ${songNum} of ${totalSongs}`;
+            broadcastJobUpdate(record);
+            return;
+          }
+
+          finalFormat = job.format;
+          finalFilePath = rawInputPath;
+
+          if (hasFfmpeg) {
+            finalFilePath = path.join(workDir, `${safePrefix}converted.${job.format}`);
+            item.status = 'converting';
+            item.percent = 78;
+            item.speed = 'Converting';
+            item.eta = '00:02';
+            job.stageLabel = formatSongProgressStage({
+              songNumber: songNum,
+              totalSongs,
+              title: item.title,
+              percent: 78,
+              pathUsed: 'phone',
+            });
+            broadcastJobUpdate(record);
+
+            await transcodeWithFfmpeg({
+              inputPath: rawInputPath,
+              outputPath: finalFilePath,
+              format: job.format,
+              bitrate: job.bitrate,
+              title: item.title,
+              artist: resolvedAuthor,
+              durationSec: item.durationSec,
+              embedMetadata: options.embedMetadata,
+              normalizeAudio: options.normalizeAudio,
+              isCancelled: () => record.cancelled || record.paused,
+              onChildProcess: (proc) => {
+                record.process = proc;
+              },
+              onConvertProgress: (convPct) => {
+                if (record.cancelled || record.paused) return;
+                item.percent = Math.min(96, 76 + Math.round(convPct * 0.2));
+                job.stageLabel = formatSongProgressStage({
+                  songNumber: songNum,
+                  totalSongs,
+                  title: item.title,
+                  percent: item.percent,
+                  pathUsed: 'phone',
+                });
+                const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
+                job.overallPercent = Math.round(sum / job.items.length);
+                broadcastJobUpdate(record);
+              },
+            });
+            if (rawInputPath !== finalFilePath) {
+              await fsp.rm(rawInputPath, { force: true }).catch(() => {});
+            }
+          } else if (rawExt !== job.format) {
+            finalFormat = rawExt as YtDlpFormat;
+            item.actualFormat = rawExt;
+          }
+
+          if (record.cancelled) break;
+          if (record.paused) {
+            item.status = 'queued';
+            item.percent = 0;
+            item.speed = '0 B/s';
+            await fsp.rm(finalFilePath, { force: true }).catch(() => {});
+            job.currentIndex = i;
+            job.status = 'paused';
+            job.currentSpeed = 'Paused';
+            job.stageLabel = `Paused at Song ${songNum} of ${totalSongs}`;
+            broadcastJobUpdate(record);
+            return;
+          }
+        }
+
+        // Mandatory real-audio verification before exposing/saving output
+        const audioCheck = await verifyAudioFileOnDisk(finalFilePath, finalFormat);
+        if (!audioCheck.ok) {
+          await fsp.rm(finalFilePath, { force: true }).catch(() => {});
+          throw new Error(audioCheck.reason || 'Converted output failed real-audio validation');
+        }
+        finalFormat = audioCheck.detectedFormat || finalFormat;
+
+        const cleanName = preferredFileName || sanitizeAudioFilename(item.title, finalFormat);
         const mimeType = guessAudioMimeType(cleanName);
         record.filesByIndex.set(item.index, {
           filePath: finalFilePath,
@@ -595,6 +871,10 @@ async function runConversionJob(
         item.fileName = cleanName;
         item.actualFormat = finalFormat;
         item.downloadReadyUrl = `/api/converter/jobs/${job.jobId}/file/${item.index}`;
+        item.pathUsed = pathUsed;
+        if (serverFailureReason) {
+          item.serverFailureReason = serverFailureReason;
+        }
 
         if (job.destination === 'google-drive' && options.accessToken) {
           item.status = 'uploading';
@@ -620,9 +900,23 @@ async function runConversionJob(
           item.status = 'completed';
           item.percent = 100;
         }
+        item.durationMs = Math.max(1, Date.now() - trackStartedMs);
+        record.existingFileNames.add(cleanName.toLowerCase());
+        job.stageLabel = formatSongProgressStage({
+          songNumber: songNum,
+          totalSongs,
+          title: item.title,
+          percent: 100,
+          pathUsed,
+        });
       } catch (err: unknown) {
-        if (!record.cancelled) {
+        if (!record.cancelled && !record.paused) {
           item.status = 'error';
+          item.pathUsed = pathUsed;
+          item.durationMs = Math.max(1, Date.now() - trackStartedMs);
+          if (serverFailureReason) {
+            item.serverFailureReason = serverFailureReason;
+          }
           item.error = err instanceof Error ? err.message : 'Conversion failed';
         }
       }
@@ -630,20 +924,24 @@ async function runConversionJob(
       const completedSum = job.items.reduce((acc, it) => acc + it.percent, 0);
       job.overallPercent = Math.round(completedSum / job.items.length);
       broadcastJobUpdate(record);
+      i += 1;
+      job.currentIndex = i;
     }
 
-    if (!record.cancelled) {
+    if (!record.cancelled && !record.paused) {
       const anySuccess = job.items.some((it) => it.status === 'completed');
+      const okCount = job.items.filter((it) => it.status === 'completed').length;
+      const errCount = job.items.filter((it) => it.status === 'error').length;
       job.status = anySuccess ? 'completed' : 'error';
       job.overallPercent = 100;
       job.currentSpeed = '0 B/s';
       job.stageLabel = anySuccess
-        ? `Conversion complete: ${job.items.filter((it) => it.status === 'completed').length}/${job.items.length} ready`
-        : 'Batch finished with errors';
+        ? `Queue complete: ${okCount}/${job.items.length} ready${errCount > 0 ? ` (${errCount} skipped/failed)` : ''}`
+        : 'Queue finished with errors';
       broadcastJobUpdate(record);
     }
   } catch (err: unknown) {
-    if (!record.cancelled) {
+    if (!record.cancelled && !record.paused) {
       job.status = 'error';
       job.error = err instanceof Error ? err.message : 'Failed to inspect source URL';
       job.stageLabel = job.error;
@@ -651,7 +949,9 @@ async function runConversionJob(
     }
   } finally {
     record.process = undefined;
-    scheduleJobCleanup(job.jobId);
+    if (record.job.status !== 'paused') {
+      scheduleJobCleanup(job.jobId);
+    }
   }
 }
 
@@ -2096,19 +2396,38 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
   const converterRouter = express.Router();
   converterRouter.use((req: Request, res: Response, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Auth-Token');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
+    }
+
+    // Optional server-side auth guard when CONVERTER_AUTH_TOKEN is configured (never required by default)
+    const configuredServerToken = process.env.CONVERTER_AUTH_TOKEN;
+    if (
+      configuredServerToken &&
+      !configuredServerToken.includes('MY_CONVERTER_AUTH_TOKEN') &&
+      !req.path.startsWith('/server-config')
+    ) {
+      const authorized = verifyIncomingConverterAuthToken(
+        req.headers.authorization,
+        req.headers['x-auth-token'] as string | undefined,
+        configuredServerToken
+      );
+      if (!authorized) {
+        res.status(401).json({ error: 'Unauthorized converter request (invalid auth token).' });
+        return;
+      }
     }
     next();
   });
 
   converterRouter.get('/version', async (_req: Request, res: Response) => {
-    const [ffmpegAvailable, state] = await Promise.all([
+    const [ffmpegAvailable, state, srvStatus] = await Promise.all([
       checkFfmpegAvailable(),
       Promise.resolve(getEngineState()),
+      getMaskedServerConfigStatus(),
     ]);
     res.json({
       ok: true,
@@ -2118,12 +2437,63 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
       mode: 'skytunes-engine',
       ffmpegAvailable,
       canAutoUpdate: true,
+      serverConfigured: srvStatus.configured,
       supportedFormats: ffmpegAvailable
         ? ['mp3', 'm4a', 'flac', 'opus', 'wav']
         : ['m4a', 'opus', 'wav'],
       updatedAt: state.signatureUpdatedAt,
       note: 'YTMate YouTube-to-MP3 & Public Playlist Conversion Engine (Zero yt-dlp)',
     });
+  });
+
+  converterRouter.get('/server-config', async (_req: Request, res: Response) => {
+    const status = await getMaskedServerConfigStatus();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(status);
+  });
+
+  converterRouter.post('/server-config', async (req: Request, res: Response) => {
+    const serverUrl = typeof req.body?.serverUrl === 'string' ? req.body.serverUrl : '';
+    const authToken = typeof req.body?.authToken === 'string' ? req.body.authToken : undefined;
+    const keepExistingToken = Boolean(req.body?.keepExistingToken);
+    const allowPrivateNetwork = process.env.ALLOW_PRIVATE_CONVERTER_RELAY === 'true';
+
+    const result = await saveEncryptedServerConfig(
+      { serverUrl, authToken, keepExistingToken },
+      undefined,
+      { allowPrivateNetwork }
+    );
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'Invalid server configuration', ...result.status });
+      return;
+    }
+    res.json({ ok: true, ...result.status });
+  });
+
+  converterRouter.delete('/server-config', async (_req: Request, res: Response) => {
+    await clearEncryptedServerConfig();
+    res.json({
+      ok: true,
+      configured: false,
+      serverUrl: '',
+      hasAuthToken: false,
+      maskedToken: '',
+    });
+  });
+
+  converterRouter.post('/server-test', async (req: Request, res: Response) => {
+    const stored = await loadEncryptedServerConfig();
+    const rawUrl = typeof req.body?.serverUrl === 'string' ? req.body.serverUrl.trim() : '';
+    const rawToken = typeof req.body?.authToken === 'string' ? req.body.authToken : undefined;
+    const targetUrl = rawUrl || stored?.serverUrl || '';
+    const targetToken = rawToken !== undefined && rawToken !== '' ? rawToken : stored?.authToken || '';
+    const allowPrivateNetwork = process.env.ALLOW_PRIVATE_CONVERTER_RELAY === 'true';
+
+    const testResult = await testConverterServerConnection(
+      { serverUrl: targetUrl, authToken: targetToken },
+      { allowPrivateNetwork }
+    );
+    res.status(testResult.ok ? 200 : 200).json(testResult);
   });
 
   converterRouter.post('/update', async (_req: Request, res: Response) => {
@@ -2156,7 +2526,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     }
   });
 
-  converterRouter.post('/jobs', (req: Request, res: Response) => {
+  converterRouter.post('/jobs', async (req: Request, res: Response) => {
     const url = typeof req.body?.url === 'string' ? req.body.url : '';
     const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies : undefined;
     if (cookies && cookies.trim()) {
@@ -2177,6 +2547,14 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
       typeof req.body?.targetFolderName === 'string' ? req.body.targetFolderName.trim() : undefined;
     const embedMetadata = req.body?.embedMetadata !== false;
     const normalizeAudio = Boolean(req.body?.normalizeAudio);
+    const existingRaw = Array.isArray(req.body?.existingFileNames)
+      ? (req.body.existingFileNames as unknown[])
+      : [];
+    const existingFileNames = new Set(
+      existingRaw
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim().toLowerCase())
+    );
 
     const authHeader = req.headers.authorization;
     const accessToken =
@@ -2189,6 +2567,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
       return;
     }
 
+    const srvStatus = await getMaskedServerConfigStatus();
     const jobId = randomUUID();
     const workDir = path.resolve(JOBS_ROOT, jobId);
     const job: YtDlpBatchJob = {
@@ -2202,20 +2581,28 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
       status: 'resolving',
       overallPercent: 0,
       currentSpeed: '0 B/s',
+      currentIndex: 0,
+      consecutiveServerFailures: 0,
+      phoneOnlyRemainder: false,
+      serverConfigured: srvStatus.configured,
       stageLabel: 'Initializing YTMate conversion engine...',
       items: [],
     };
 
+    const jobOpts = { embedMetadata, normalizeAudio, accessToken, cookies };
     const record: InternalJobRecord = {
       job,
       workDir,
       clients: new Set<Response>(),
       filesByIndex: new Map(),
       cancelled: false,
+      paused: false,
+      existingFileNames,
+      options: jobOpts,
     };
     activeJobs.set(jobId, record);
 
-    void runConversionJob(record, { embedMetadata, normalizeAudio, accessToken, cookies });
+    void runConversionJob(record, jobOpts, false);
 
     res.status(202).json(job);
   });
@@ -2292,6 +2679,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
             percent: 25,
             speed: 'Local File',
             eta: '00:02',
+            pathUsed: 'phone',
           },
         ],
       };
@@ -2302,10 +2690,14 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
         clients: new Set<Response>(),
         filesByIndex: new Map(),
         cancelled: false,
+        paused: false,
+        existingFileNames: new Set(),
+        options: { embedMetadata, normalizeAudio, accessToken },
       };
       activeJobs.set(jobId, record);
 
       void (async () => {
+        const startedMs = Date.now();
         try {
           const item = job.items[0];
           const hasFfmpeg = await checkFfmpegAvailable();
@@ -2335,6 +2727,11 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
           } else if (rawExt !== job.format) {
             finalFormat = rawExt as YtDlpFormat;
             item.actualFormat = rawExt;
+          }
+
+          const audioCheck = await verifyAudioFileOnDisk(finalFilePath, finalFormat);
+          if (!audioCheck.ok) {
+            throw new Error(audioCheck.reason || 'Local converted output failed real-audio validation');
           }
 
           const cleanName = sanitizeAudioFilename(baseTitle, finalFormat);
@@ -2369,6 +2766,8 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
 
           item.status = 'completed';
           item.percent = 100;
+          item.pathUsed = 'phone';
+          item.durationMs = Math.max(1, Date.now() - startedMs);
           job.status = 'completed';
           job.overallPercent = 100;
           job.currentSpeed = '0 B/s';
@@ -2379,6 +2778,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
             const msg = err instanceof Error ? err.message : 'Local file conversion failed';
             job.items[0].status = 'error';
             job.items[0].error = msg;
+            job.items[0].durationMs = Math.max(1, Date.now() - startedMs);
             job.status = 'error';
             job.error = msg;
             job.stageLabel = msg;
@@ -2445,6 +2845,53 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     fs.createReadStream(entry.filePath).pipe(res);
   });
 
+  converterRouter.post('/jobs/:jobId/pause', (req: Request, res: Response) => {
+    const rec = activeJobs.get(req.params.jobId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Job not found' });
+      return;
+    }
+    if (rec.job.status === 'completed' || rec.job.status === 'cancelled' || rec.job.status === 'error') {
+      res.json(rec.job);
+      return;
+    }
+    rec.paused = true;
+    rec.job.status = 'paused';
+    rec.job.currentSpeed = 'Paused';
+    const curIdx = rec.job.currentIndex ?? 0;
+    const total = rec.job.items.length || 1;
+    rec.job.stageLabel = `Paused at Song ${Math.min(curIdx + 1, total)} of ${total}`;
+    if (rec.process) {
+      rec.process.kill('SIGTERM');
+    }
+    broadcastJobUpdate(rec);
+    res.json(rec.job);
+  });
+
+  converterRouter.post('/jobs/:jobId/resume', (req: Request, res: Response) => {
+    const rec = activeJobs.get(req.params.jobId || '');
+    if (!rec) {
+      res.status(404).json({ error: 'Job not found' });
+      return;
+    }
+    if (rec.cancelled) {
+      res.status(409).json({ error: 'Cancelled jobs cannot be resumed' });
+      return;
+    }
+    if (rec.job.status !== 'paused') {
+      res.json(rec.job);
+      return;
+    }
+    rec.paused = false;
+    rec.job.status = 'running';
+    const curIdx = rec.job.currentIndex ?? 0;
+    const total = rec.job.items.length || 1;
+    rec.job.stageLabel = `Resuming Song ${Math.min(curIdx + 1, total)} of ${total}...`;
+    broadcastJobUpdate(rec);
+    void runConversionJob(rec, rec.options, rec.job.items.length > 0);
+    res.json(rec.job);
+  });
+
   converterRouter.post('/jobs/:jobId/cancel', async (req: Request, res: Response) => {
     const rec = activeJobs.get(req.params.jobId || '');
     if (!rec) {
@@ -2453,6 +2900,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     }
 
     rec.cancelled = true;
+    rec.paused = false;
     rec.job.status = 'cancelled';
     rec.job.stageLabel = 'Conversion cancelled';
     if (rec.process) {
@@ -2587,6 +3035,169 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
         plainLyrics: '',
         source: 'lrclib',
       } satisfies LyricsResult);
+    }
+  });
+
+  const resolveServerLocalAudioHeaderBytes = async (
+    rawStreamUrl: string
+  ): Promise<Uint8Array | null> => {
+    const trimmed = (rawStreamUrl || '').trim();
+    if (!trimmed) return null;
+    try {
+      const parsedUrl = new URL(trimmed, 'http://localhost');
+      const pathPart = parsedUrl.pathname;
+      if (pathPart.startsWith('/api/demo-audio/')) {
+        const trackId = decodeURIComponent(pathPart.slice('/api/demo-audio/'.length));
+        const spec = DEMO_TRACK_SPECS.find((t) => t.id === trackId);
+        if (!spec) return null;
+        const filePath = await ensureDemoAudioFile(spec);
+        const fh = await fsp.open(filePath, 'r');
+        try {
+          const stat = await fh.stat();
+          const headLen = Math.min(262144, stat.size);
+          const headBuf = Buffer.alloc(headLen);
+          await fh.read(headBuf, 0, headLen, 0);
+          return new Uint8Array(headBuf);
+        } finally {
+          await fh.close();
+        }
+      }
+      if (pathPart.startsWith('/api/drive/stream/')) {
+        const fileId = extractDriveFileId(
+          decodeURIComponent(pathPart.slice('/api/drive/stream/'.length))
+        );
+        if (!fileId) return null;
+        const rk = parsedUrl.searchParams.get('resourcekey') || undefined;
+        const upstream = await resolvePublicDriveUpstream(
+          fileId,
+          rk,
+          'bytes=0-262143',
+          'GET'
+        );
+        if (!upstream || !upstream.body) return null;
+        const reader = upstream.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        while (total < 262144) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          chunks.push(value);
+          total += value.byteLength;
+        }
+        await reader.cancel().catch(() => {});
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.byteLength;
+        }
+        return merged;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  app.all('/api/artwork/image', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ error: 'Method not allowed' });
+      return;
+    }
+    const title = typeof req.query.title === 'string' ? req.query.title : '';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist : '';
+    const album = typeof req.query.album === 'string' ? req.query.album : '';
+    const fileName = typeof req.query.fileName === 'string' ? req.query.fileName : '';
+    const streamUrl = typeof req.query.streamUrl === 'string' ? req.query.streamUrl : '';
+
+    try {
+      const record = await resolveAndCacheArtwork({
+        title,
+        artist,
+        album,
+        fileName,
+        streamUrl,
+        localAudioResolver: resolveServerLocalAudioHeaderBytes,
+      });
+      const bytes = await readCachedArtworkBytes(record);
+      if (!bytes || bytes.length === 0) {
+        res.status(500).end();
+        return;
+      }
+      res.setHeader('Content-Type', record.mimeType);
+      res.setHeader('Content-Length', String(bytes.byteLength));
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-Skytunes-Artwork-Source', record.source);
+      res.setHeader('X-Skytunes-Artwork-Cached', record.cached ? '1' : '0');
+      res.setHeader('X-Skytunes-Artwork-Width', String(record.width));
+      res.setHeader('X-Skytunes-Artwork-Height', String(record.height));
+      res.setHeader('X-Skytunes-Artwork-Color', record.dominantColor);
+      res.setHeader('X-Skytunes-Artwork-Key', record.hashHex);
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      res.send(Buffer.from(bytes));
+    } catch {
+      res.status(500).json({ error: 'Failed to resolve artwork image' });
+    }
+  });
+
+  app.post('/api/artwork/resolve', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+      const rawItems = Array.isArray(req.body?.items)
+        ? req.body.items
+        : [req.body || {}];
+      const items = rawItems.slice(0, 20);
+      const results = await Promise.all(
+        items.map(async (item: Record<string, unknown>) => {
+          const title = typeof item?.title === 'string' ? item.title : '';
+          const artist = typeof item?.artist === 'string' ? item.artist : '';
+          const album = typeof item?.album === 'string' ? item.album : '';
+          const fileName = typeof item?.fileName === 'string' ? item.fileName : '';
+          const streamUrl = typeof item?.streamUrl === 'string' ? item.streamUrl : '';
+          const trackId = typeof item?.trackId === 'string' ? item.trackId : undefined;
+          const record = await resolveAndCacheArtwork({
+            title,
+            artist,
+            album,
+            fileName,
+            streamUrl,
+            localAudioResolver: resolveServerLocalAudioHeaderBytes,
+          });
+          return {
+            trackId,
+            title: record.title,
+            artist: record.artist,
+            album: record.album,
+            tagSource: record.tagSource,
+            source: record.source,
+            width: record.width,
+            height: record.height,
+            dominantColor: record.dominantColor,
+            cacheKey: record.cacheKey,
+            hashHex: record.hashHex,
+            cached: Boolean(record.cached),
+            artworkUrl: buildArtworkImageUrl({
+              title: record.title,
+              artist: record.artist,
+              album: record.album,
+              fileName,
+              streamUrl,
+              trackId,
+            }),
+          };
+        })
+      );
+      res.json(Array.isArray(req.body?.items) ? { results } : results[0]);
+    } catch {
+      res.status(500).json({ error: 'Artwork resolution failed' });
     }
   });
 

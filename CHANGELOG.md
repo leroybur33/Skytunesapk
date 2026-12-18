@@ -1,5 +1,67 @@
 # Skytunes Changelog
 
+## v1.6.8 (Build 35) — Server-First Converter + On-Phone Fallback + Strict Sequential Queue (VPN OFF)
+
+### Summary of Changes (Conversion Path, Queue & Endpoint Settings Only)
+1. **Configurable Server-First Endpoint (Plain Internet, No VPN Assumed)**:
+   - Added **Server-First Converter Endpoint** configuration in Settings (`SettingsView.tsx` -> `/api/converter/server-config` & `/api/converter/server-test`), backed by `src/server/converterEndpoint.ts` (`AES-256-GCM` encrypted `converter-server.enc` + `0600` key) and `SkytunesYtDlpEngine.java` (`skytunes_converter_endpoint.enc` + `AES-GCM` encrypted preferences).
+   - No URLs or auth tokens are hardcoded in source or APK. Connections go directly over normal HTTP/HTTPS (`Bearer` + `X-Auth-Token` headers) with zero VPN assumed or required.
+2. **Short Timeouts, Real-Audio Verification & Immediate Fallback**:
+   - **Timeouts**: `5,000 ms` HTTP connect timeout, `10,000 ms` transfer-start timeout, `12,000 ms` stall watchdog, and `45,000 ms` per-track server cap (`SERVER_*` constants). Any HTTP `401`/`403`/`4xx`/`5xx`, YouTube bot-check, slow start, or stall immediately abandons the server attempt for that song and executes the on-phone engine automatically.
+   - **Audio Verification Before Save**: `verifyRealAudioBuffer` (`src/utils/youtubeEngine.ts`) and `verifyAudioFileHeaderAndSize` (`SkytunesYtDlpEngine.java`) require `>= 4,096` bytes and a valid container/frame header (`ID3`, MPEG audio sync, `ftyp` M4A, `RIFF..WAVE`, `fLaC`, `OggS`, or WebM EBML) while explicitly rejecting HTML/XML/JSON error pages.
+3. **3-in-a-Row Circuit Breaker & Per-Song Telemetry**:
+   - Tracks `pathUsed` (`'server' | 'phone' | 'skipped'`), `durationMs`, and `serverFailureReason` per song and renders them in the **Conversion Log** (`ExtractorView.tsx`).
+   - If the server fails **3 consecutive tracks**, `phoneOnlyRemainder` trips automatically and routes all remaining queue tracks directly to the phone engine with a status banner.
+4. **Strict One-by-One Sequential Queue, Skip & Pause/Resume**:
+   - Processes both playlists and single-song conversions strictly one song at a time (`0` prefetch, `0` parallel conversions), waiting for download + convert + verify + auto-save before starting the next index.
+   - Skips already-downloaded tracks in place (`SkytunesAutoSaveHelper.findExistingAudioFileInCustomFolder` / `isTrackAlreadyInExistingSet`), formats active progress as `Song X of N · Title · P% · Path`, and supports clean Pause/Cancel + Resume from the exact paused index (`POST /api/converter/jobs/:jobId/pause` & `/resume`).
+   - Strict scope preserved: diff audit against `v1.6.8` backup confirmed zero changes to player playback, EQ, visualizer, artwork, or auto-save destination folder logic.
+
+### Real Verification & Honest Limitations
+- **Done & Tested (`npx --yes tsx --test src/utils/skytunes.test.ts` — 51 / 51 passed)**:
+  - **Audio Header Verification & Encrypted Storage (Tests 48–49)**: Verified `ID3`, MPEG sync, `ftyp`, `RIFF..WAVE`, `fLaC`, `OggS` pass while `<4096 B` payloads, `<!DOCTYPE html>`, and JSON errors fail; verified `AES-256-GCM` config encrypts URL + token (`••••9876` masked readout) with zero plaintext secrets on disk.
+  - **VPN-OFF Live HTTP 4-Song Sequential Playlist + Pause/Resume (Test 50, `235.9 ms`)**: Local HTTP converter server (`127.0.0.1`) serving verified `8,192 B` `ID3` MP3 bytes processed `[1: server, 2: skipped (already downloaded), 3: server, 4: server]` with `maxConcurrentServerRequests === 1`, `maxConcurrentQueueCallbacks === 1`, monotonic `startedAtMs[i] >= finishedAtMs[i-1]` timestamps, zero overlap, and Pause/Resume resuming cleanly at exact index `2` (`[3, 4]`).
+  - **Bad/403/HTML/Corrupt Server Fallback + 3-in-a-Row Breaker (Test 51, `21.1 ms`)**: 4-track run against failing server (Track 1 HTTP `403`, Track 2 HTML masquerading as `audio/mpeg`, Track 3 `<4096 B` corrupt stub) fell back to `phone` on Tracks 1–3 (`6,144 B` verified MP3), tripped `phoneOnlyRemainder = true` at failure #3, and sent Track 4 directly to `phone` with `serverCalls === 3`.
+- **Web Build, TypeScript Lint & Headless Browser (`playwright-cli` on `http://localhost:3000`)**:
+  - `npm run build` (`vite build`) + `tsc --noEmit` succeeded (`0` errors).
+  - Inspected Settings **Server-First Converter Endpoint** save/mask readout (`Stored: ••••n-42`, `Server-First + Phone Fallback` badge) and Import view header badge (`v3.1.0 · Server-First + Phone Fallback`) in Chromium (`0` console errors, `0` warnings).
+- **Native Android APK & `classes.dex` Compilation**:
+  - Built & signed `android-dist/skytunes.apk` (`5.5 MB` / `5.49 MB`, v1/v2/v3 verified via `apksigner`).
+  - Verified inside extracted `classes.dex` via `dexdump` & `strings`: `SkytunesYtDlpEngine$PausedByUserException`, `tryConvertViaConfiguredServer`, `saveEncryptedServerConfigJava`, `testConfiguredServerConnection`, `validateServerEndpointUrlJava`, `verifyAudioFileHeaderAndSize`, `handlePauseJob`, `handleResumeJob`, `SkytunesAutoSaveHelper.findExistingAudioFileInCustomFolder`, `skytunes_converter_endpoint.enc`, `phoneOnlyRemainder`, `serverFailureReason`, and `"Server failed 3 songs in a row..."`.
+- **NOT Done / Cannot Verify in Linux Container**:
+  - End-to-end sideload run on a physical Android phone over cellular/home Wi-Fi against an external remote Utunes converter host could not be executed inside this Linux container (tested via Java compilation against `android-23`, `classes.dex` bytecode verification, headless Chromium inspection, and in-process Node HTTP converter harnesses).
+
+## v1.6.8 (Build 35) — Media Notification & Track Artwork Pipeline
+
+### Summary of Changes (Artwork & MediaSession Only)
+1. **MP3 ID3 Tag & Filename Metadata Extraction**:
+   - Web/Server (`src/utils/artworkEngine.ts`, `src/server/artworkService.ts`) & Native Android (`SkytunesArtworkEngine.java`, `SkytunesLocalServer.java`): Parse `TIT2`/`TPE1`/`TPE2`/`TALB` and embedded `APIC`/`PIC` covers (ID3v2.2/v2.3/v2.4 with UTF-8, UTF-16 BOM, Latin-1, unsync, and ID3v1 fallback), plus `MediaMetadataRetriever` SAF fallback on Android, falling back to cleaned filename parsing when tags are missing. Fixed a missing word boundary (`\b`) before `ft`/`feat` in title cleanup so titles containing words ending in `ft` (e.g., `Drift`) are not truncated.
+2. **Real Cover Art Lookup (`>= 600x600`)**:
+   - Searches **iTunes Search API** first (upscaling artwork URLs to `600x600bb`/`1000x1000bb`), falling back to **MusicBrainz + Cover Art Archive** (`front-1200`/`front`). Validates downloaded dimensions (`>= 600x600`).
+3. **Persistent Cache by Normalized `artist+title`**:
+   - Caches cover image bytes, dimensions, source, and dominant color under normalized `artist::title` hash on both Node (`os.tmpdir()/skytunes-artwork-cache`) and Android (`cacheDir/skytunes_artwork_cache` + `LruCache`), avoiding duplicate downloads across requests and reloads.
+4. **Deterministic Gradient Fallback (`600x600`, Never Empty)**:
+   - When no real cover qualifies (`>= 600x600`) or metadata is untagged/obscure, generates a deterministic `600x600` gradient card with rendered title & artist typography (`ffmpeg` PNG on Node, `Canvas` JPEG on Android, SVG fallback if rasterizer is unavailable).
+5. **Android MediaSession, Notification & UI Sync**:
+   - Updated `PlaybackService.java` to resolve artwork synchronously (cache/gradient) and asynchronously (ID3 + online `>= 600x600` fetch) on every track change (`handlePlayQueue`, `startNativeTrackAt`, gapless `onCompletion`, `applyWebPlaybackState`).
+   - Passes the `>= 600x600` `ARGB_8888` Bitmap to `MediaMetadata.METADATA_KEY_ALBUM_ART`, `METADATA_KEY_ART`, and `METADATA_KEY_DISPLAY_ICON` plus `Notification.Builder.setLargeIcon(art)` with `MediaStyle` + `setMediaSession(token)` so the Android media notification derives its color palette from each track's cover.
+   - Unified player deck (`SpaceshipDeck`), library/search/playlist/activity track rows, and browser `navigator.mediaSession.metadata` around `/api/artwork/image` so all surfaces display the exact same artwork and update on every track switch.
+   - Strict scope preserved: conversion engine, player controls, EQ, visualizer, queue logic, and UI layout untouched.
+
+### Real Verification & Honest Limitations
+- **Done & Tested**:
+  - **Automated Suite (`npx --yes tsx --test src/utils/skytunes.test.ts`)**: **47 / 47 passed** (tests 45–47 cover ID3v2/ID3v1/APIC/filename parsing, `600x600` checks, deterministic gradients, tagged MP3 live iTunes/CAA fetch, `artist+title` cache hit, and untagged gradient fallback).
+  - **Live HTTP Artwork Endpoints (`http://localhost:3000`)**:
+    - Tagged track (`The Weeknd — Blinding Lights`): returned HTTP `200`, `image/jpeg`, `89,521` bytes, `600x600`, `X-Skytunes-Artwork-Source: itunes`, `X-Skytunes-Artwork-Color: #42392A`, second lookup `cached: true` (`X-Skytunes-Artwork-Cached: 1`).
+    - Untagged track (`Local Test Artist — Untitled Drift Mix 99421.mp3`): returned HTTP `200`, `image/png`, `150,309` bytes, `600x600`, `tagSource: "filename"`, `X-Skytunes-Artwork-Source: gradient`, `X-Skytunes-Artwork-Color: #E11D48`.
+  - **Headless Chromium Browser Verification (`playwright-cli` on Desktop `1440x900` & Mobile `390x844`)**:
+    - Verified Library rows, SpaceshipDeck player artwork, and `navigator.mediaSession.metadata` all loaded `600x600` covers (`complete: true`, `0` console errors, `0` console warnings) and switched cleanly when advancing from `Blinding Lights` (real cover) to `Untitled Drift Mix 99421` (gradient art).
+  - **Native Android APK & `classes.dex` Compilation**:
+    - Built & signed `android-dist/skytunes.apk` (`5.5 MB`, v1/v2/v3 verified via `apksigner`).
+    - Verified via `dexdump` & `strings` on `classes.dex`: `Lapp/skytunes/android/SkytunesArtworkEngine;`, `resolveArtworkForCurrentTrack`, `refreshNotificationAndSession`, `serveArtworkImage`, `serveArtworkResolve`, `android.media.metadata.ALBUM_ART`, `android.media.metadata.ART`, and `android.media.metadata.DISPLAY_ICON` are compiled into DEX.
+- **NOT Done / Cannot Verify in Linux Container**:
+  - Physical Android device installation and visual inspection of the SystemUI media notification shade / lock-screen color palette extraction on Android hardware could not be run in this headless Linux container (verified via Java compilation against `android-23`, `classes.dex` symbol inspection, and HTTP/browser tests).
+
 ## v1.6.8 (Build 35) — YTMate Conversion Engine Fix (Engine v3.1.0)
 
 ### Audio CDN HTTP 403 Mid-Download: Actual Root Causes

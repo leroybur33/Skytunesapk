@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.skytunes.android"
-    android:versionCode="35"
-    android:versionName="1.6.8">
+    android:versionCode="36"
+    android:versionName="1.6.9">
 
     <uses-sdk
         android:minSdkVersion="23"
@@ -39,7 +39,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:theme="@style/SkytunesTheme.Splash"
         android:usesCleartextTraffic="true">
 
         <activity
@@ -47,7 +47,8 @@
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode"
             android:exported="true"
             android:hardwareAccelerated="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:theme="@style/SkytunesTheme.Splash">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

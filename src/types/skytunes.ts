@@ -1,4 +1,4 @@
-export type AppTab = 'library' | 'search' | 'playlists' | 'extractor' | 'activity' | 'settings';
+export type AppTab = 'home' | 'library' | 'search' | 'playlists' | 'extractor' | 'activity' | 'settings';
 
 export type ThemeMode = 'auto' | 'dark' | 'light';
 
@@ -214,6 +214,17 @@ export interface LyricsResult {
   source: 'lrclib';
 }
 
+export type ConversionPathUsed = 'server' | 'phone' | 'skipped';
+
+export interface ConverterServerConfigStatus {
+  configured: boolean;
+  serverUrl: string;
+  hasAuthToken: boolean;
+  maskedToken: string;
+  updatedAt?: number;
+  note?: string;
+}
+
 export interface YtDlpTrackItem {
   index: number;
   title: string;
@@ -229,6 +240,10 @@ export interface YtDlpTrackItem {
   fileName?: string;
   actualFormat?: string;
   autoSaved?: boolean;
+  pathUsed?: ConversionPathUsed;
+  durationMs?: number;
+  serverFailureReason?: string;
+  alreadyDownloaded?: boolean;
   error?: string;
 }
 
@@ -240,10 +255,15 @@ export interface YtDlpBatchJob {
   destination: 'google-drive' | 'direct-download';
   targetFolderId?: string;
   targetFolderName?: string;
-  status: 'resolving' | 'running' | 'completed' | 'error' | 'cancelled';
+  status: 'resolving' | 'running' | 'paused' | 'completed' | 'error' | 'cancelled';
   overallPercent: number;
   currentSpeed: string;
   stageLabel: string;
+  currentIndex?: number;
+  consecutiveServerFailures?: number;
+  phoneOnlyRemainder?: boolean;
+  circuitBreakerNote?: string;
+  serverConfigured?: boolean;
   items: YtDlpTrackItem[];
   error?: string;
 }
@@ -258,6 +278,7 @@ export interface YtDlpEngineInfo {
   canAutoUpdate: boolean;
   supportedFormats: YtDlpFormat[];
   relayUrl?: string;
+  serverConfigured?: boolean;
   updatedAt?: string;
   note?: string;
 }

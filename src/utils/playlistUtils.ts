@@ -15,7 +15,7 @@ export interface SavedViewState {
 }
 
 export const DEFAULT_VIEW_STATE: SavedViewState = {
-  activeTab: 'library',
+  activeTab: 'home',
   libraryFolderId: 'all',
   librarySearchQuery: '',
   librarySortMode: 'default',
@@ -28,7 +28,7 @@ export const DEFAULT_VIEW_STATE: SavedViewState = {
   lastQueueTrackIds: [],
 };
 
-const VALID_TABS: readonly AppTab[] = ['library', 'search', 'playlists', 'extractor', 'activity', 'settings'];
+const VALID_TABS: readonly AppTab[] = ['home', 'library', 'search', 'playlists', 'extractor', 'activity', 'settings'];
 const VALID_SORT_MODES: readonly LibrarySortMode[] = [
   'default',
   'title-asc',
@@ -79,7 +79,7 @@ export function normalizeSavedViewState(
   const activeTab: AppTab =
     source.activeTab && VALID_TABS.includes(source.activeTab)
       ? source.activeTab
-      : 'library';
+      : 'home';
 
   const rawFolderId =
     typeof source.libraryFolderId === 'string' ? source.libraryFolderId : 'all';

@@ -47,6 +47,10 @@ import {
   syncNativeStreamCacheConfig,
 } from '../utils/streamCache';
 import {
+  buildArtworkImageUrl,
+  generateGradientArtworkDataUrl,
+} from '../utils/artworkEngine';
+import {
   handleVisualizerPrePromptConfirm,
   resolveResumePermissionTransition,
   resolveVisualizerPermissionStatus,
@@ -101,6 +105,10 @@ interface UseSkytunesAudioOptions {
   onListeningTick?: (track: Track, deltaSec: number) => void;
   onFavoriteToggle?: (track: Track) => void;
   onTrackAudioSpecsDiscovered?: (trackId: string, specs: TrackAudioSpecs, durationSec?: number) => void;
+  onTrackArtworkDiscovered?: (
+    trackId: string,
+    patch: { title?: string; artist?: string; album?: string; artworkUrl?: string }
+  ) => void;
 }
 
 interface NativeSyncSnapshot {
@@ -109,6 +117,7 @@ interface NativeSyncSnapshot {
   title?: string;
   artist?: string;
   album?: string;
+  artworkUrl?: string;
   isPlaying?: boolean;
   isBuffering?: boolean;
   isCrossfading?: boolean;
@@ -198,6 +207,8 @@ interface SkytunesAndroidBridgeApi {
   openAppSettings?: () => void;
   setVisualizerScreenOpen?: (open: boolean) => void;
   getAudioOutputStatus?: () => string;
+  onFirstFrameReady?: () => void;
+  syncThemeChrome?: (bgHex: string, isDark: boolean) => void;
 }
 
 export interface WatchdogPingResult {
@@ -220,6 +231,7 @@ declare global {
     __skytunesApkInstallStatus?: (statusJson: string) => void;
     __skytunesOutputChanged?: (outputJson: string) => void;
     __skytunesVisualizerPermChanged?: (permJson: string) => void;
+    __skytunesHandleBack?: () => boolean;
   }
 }
 
@@ -309,6 +321,7 @@ export function useSkytunesAudio({
   onListeningTick,
   onFavoriteToggle,
   onTrackAudioSpecsDiscovered,
+  onTrackArtworkDiscovered,
 }: UseSkytunesAudioOptions) {
   const initialIndex =
     initialTrack && initialQueue.length > 0
@@ -546,6 +559,8 @@ export function useSkytunesAudio({
   onFavoriteToggleRef.current = onFavoriteToggle;
   const onTrackAudioSpecsDiscoveredRef = useRef(onTrackAudioSpecsDiscovered);
   onTrackAudioSpecsDiscoveredRef.current = onTrackAudioSpecsDiscovered;
+  const onTrackArtworkDiscoveredRef = useRef(onTrackArtworkDiscovered);
+  onTrackArtworkDiscoveredRef.current = onTrackArtworkDiscovered;
 
   const rescanAudioOutput = useCallback(async () => {
     try {
@@ -1139,6 +1154,15 @@ export function useSkytunesAudio({
         }
       }
 
+      if (snapshot.trackId && snapshot.artworkUrl) {
+        onTrackArtworkDiscoveredRef.current?.(snapshot.trackId, {
+          artworkUrl: snapshot.artworkUrl,
+          title: snapshot.title || undefined,
+          artist: snapshot.artist || undefined,
+          album: snapshot.album || undefined,
+        });
+      }
+
       setState((prev) => {
         let matchedTrack = prev.currentTrack;
         let nextQueue = prev.queue;
@@ -1173,10 +1197,59 @@ export function useSkytunesAudio({
                 folderName: snapshot.album || 'Drive Stream',
                 streamUrl: '',
                 downloadUrl: '',
-                artworkUrl: '/pwa-192x192.png',
+                artworkUrl:
+                  snapshot.artworkUrl ||
+                  buildArtworkImageUrl({
+                    trackId: snapshot.trackId,
+                    title: snapshot.title,
+                    artist: snapshot.artist || 'Unknown Artist',
+                    album: snapshot.album || '',
+                  }),
                 sourceType: 'drive-public',
               };
             }
+          }
+        }
+
+        if (matchedTrack && snapshot.trackId === matchedTrack.id) {
+          const patchedArt =
+            snapshot.artworkUrl && snapshot.artworkUrl !== matchedTrack.artworkUrl
+              ? snapshot.artworkUrl
+              : matchedTrack.artworkUrl;
+          const patchedTitle =
+            snapshot.title &&
+            snapshot.title !== 'Skytunes Audio Deck' &&
+            snapshot.title !== matchedTrack.title
+              ? snapshot.title
+              : matchedTrack.title;
+          const patchedArtist =
+            snapshot.artist &&
+            snapshot.artist !== 'Unknown Artist' &&
+            snapshot.artist !== 'Public Drive Relay' &&
+            snapshot.artist !== matchedTrack.artist
+              ? snapshot.artist
+              : matchedTrack.artist;
+          const patchedAlbum =
+            snapshot.album && snapshot.album !== 'Skytunes' && snapshot.album !== matchedTrack.album
+              ? snapshot.album
+              : matchedTrack.album;
+
+          if (
+            patchedArt !== matchedTrack.artworkUrl ||
+            patchedTitle !== matchedTrack.title ||
+            patchedArtist !== matchedTrack.artist ||
+            patchedAlbum !== matchedTrack.album
+          ) {
+            matchedTrack = {
+              ...matchedTrack,
+              artworkUrl: patchedArt,
+              title: patchedTitle,
+              artist: patchedArtist,
+              album: patchedAlbum,
+            };
+            nextQueue = nextQueue.map((item) =>
+              item.id === matchedTrack!.id ? matchedTrack! : item
+            );
           }
         }
 
@@ -2465,6 +2538,91 @@ export function useSkytunesAudio({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [pingAudioWatchdog]);
 
+  // Keep currentTrack and queue artwork/metadata synced with library updates
+  useEffect(() => {
+    if (!allTracks || allTracks.length === 0) return;
+    const byId = new Map(allTracks.map((t) => [t.id, t]));
+    setState((prev) => {
+      const curUpdated = prev.currentTrack ? byId.get(prev.currentTrack.id) : undefined;
+      let changed = false;
+      const nextCurrent =
+        curUpdated &&
+        (curUpdated.artworkUrl !== prev.currentTrack?.artworkUrl ||
+          curUpdated.title !== prev.currentTrack?.title ||
+          curUpdated.artist !== prev.currentTrack?.artist)
+          ? {
+              ...prev.currentTrack!,
+              artworkUrl: curUpdated.artworkUrl,
+              title: curUpdated.title,
+              artist: curUpdated.artist,
+              album: curUpdated.album,
+            }
+          : prev.currentTrack;
+      if (nextCurrent !== prev.currentTrack) changed = true;
+
+      const nextQueue = prev.queue.map((q) => {
+        const libMatch = byId.get(q.id);
+        if (
+          libMatch &&
+          (libMatch.artworkUrl !== q.artworkUrl ||
+            libMatch.title !== q.title ||
+            libMatch.artist !== q.artist)
+        ) {
+          changed = true;
+          return {
+            ...q,
+            artworkUrl: libMatch.artworkUrl,
+            title: libMatch.title,
+            artist: libMatch.artist,
+            album: libMatch.album,
+          };
+        }
+        return q;
+      });
+      return changed ? { ...prev, currentTrack: nextCurrent, queue: nextQueue } : prev;
+    });
+  }, [allTracks]);
+
+  // Resolve ID3 tags + high-res cached cover metadata on track change (Web/PWA)
+  const resolvedArtworkTrackIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (hasNativeAndroidPlayer()) return;
+    const track = state.currentTrack;
+    if (!track || resolvedArtworkTrackIdsRef.current.has(track.id)) return;
+    resolvedArtworkTrackIdsRef.current.add(track.id);
+
+    let cancelled = false;
+    fetch('/api/artwork/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        fileName: track.fileName,
+        streamUrl: track.streamUrl.startsWith('blob:') ? '' : track.streamUrl,
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { title?: string; artist?: string; album?: string; artworkUrl?: string } | null) => {
+        if (cancelled || !data || !data.artworkUrl) return;
+        const keepBlob = track.artworkUrl.startsWith('blob:') ? track.artworkUrl : data.artworkUrl;
+        onTrackArtworkDiscoveredRef.current?.(track.id, {
+          title: data.title || track.title,
+          artist: data.artist || track.artist,
+          album: data.album || track.album,
+          artworkUrl: keepBlob,
+        });
+      })
+      .catch(() => {
+        // Fallback already handled via deterministic /api/artwork/image or gradient SVG
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.currentTrack?.id]);
+
   // Wire Media Session API for iOS Lock Screen / Control Center & Chrome notifications
   useEffect(() => {
     if (hasNativeAndroidPlayer()) return;
@@ -2473,15 +2631,32 @@ export function useSkytunesAudio({
     if (!track) return;
 
     try {
+      const rawArtUrl =
+        track.artworkUrl ||
+        buildArtworkImageUrl({
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          fileName: track.fileName,
+          streamUrl: track.streamUrl,
+        }) ||
+        generateGradientArtworkDataUrl(track.title, track.artist);
+
+      let absoluteArtUrl = rawArtUrl;
+      if (rawArtUrl.startsWith('/') && typeof window !== 'undefined') {
+        absoluteArtUrl = `${window.location.origin}${rawArtUrl}`;
+      }
+
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title,
         artist: track.artist,
         album: track.album || 'Skytunes',
         artwork: [
           {
-            src: track.artworkUrl || '/pwa-512x512.png',
-            sizes: '512x512',
-            type: 'image/jpeg',
+            src: absoluteArtUrl,
+            sizes: '600x600',
+            type: rawArtUrl.startsWith('data:image/svg+xml') ? 'image/svg+xml' : 'image/png',
           },
         ],
       });
@@ -2522,7 +2697,7 @@ export function useSkytunesAudio({
         state.isPlaying,
         Math.round((state.currentTime || 0) * 1000),
         Math.round((state.duration || 0) * 1000),
-        track.artworkUrl || ''
+        track.artworkUrl || buildArtworkImageUrl(track)
       );
     } catch {
       // ignore

@@ -28,6 +28,7 @@ import {
   type VisualizerPermissionStatus,
 } from '../utils/visualizerPermission';
 import { SettingsSelect } from './SettingsSelect';
+import { SpectrumVisualizer } from './SpectrumVisualizer';
 
 export type NowPlayingSheetTab = 'eq' | 'effects' | 'visualizer';
 
@@ -48,8 +49,12 @@ interface NowPlayingSheetProps {
     fadeOut?: boolean
   ) => void;
   visualizerPermissionStatus: VisualizerPermissionStatus;
+  visualizerPermissionGranted?: boolean;
   visualizerInitFailed: boolean;
   visualizerError: string;
+  analyserRef?: React.RefObject<AnalyserNode | null>;
+  nativeFftBinsRef?: React.RefObject<Uint8Array | null>;
+  isPlaying?: boolean;
   onRequestVisualizerPermission: () => void;
   onOpenAppSettings: () => void;
   onRecheckPermission: () => void;
@@ -68,8 +73,12 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
   sleepRemainingSec = 0,
   onSetSleepTimer,
   visualizerPermissionStatus,
+  visualizerPermissionGranted = false,
   visualizerInitFailed,
   visualizerError,
+  analyserRef,
+  nativeFftBinsRef,
+  isPlaying = false,
   onRequestVisualizerPermission,
   onOpenAppSettings,
   onRecheckPermission,
@@ -498,6 +507,26 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
 
           {openTab === 'visualizer' && (
             <>
+              {analyserRef && (
+                <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-slate-950 p-3 dark:border-white/10">
+                  <SpectrumVisualizer
+                    analyserRef={analyserRef}
+                    nativeFftBinsRef={nativeFftBinsRef}
+                    isPlaying={isPlaying}
+                    neonColorHex={settings.neonColorHex}
+                    lowPowerBackground={settings.lowPowerBackground}
+                    style={settings.visualizerStyle}
+                    visualizerPermissionGranted={visualizerPermissionGranted}
+                    visualizerPermissionStatus={visualizerPermissionStatus}
+                    visualizerInitFailed={visualizerInitFailed}
+                    visualizerError={visualizerError}
+                    onRequestVisualizerPermission={onRequestVisualizerPermission}
+                    onOpenAppSettings={onOpenAppSettings}
+                    heightClassName="h-28"
+                  />
+                </div>
+              )}
+
               <SettingsSelect
                 id="sheet-visualizer-style"
                 data-testid="sheet-visualizer-style"

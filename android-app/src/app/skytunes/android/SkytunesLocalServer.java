@@ -94,7 +94,7 @@ public class SkytunesLocalServer {
             "\\b(?:public\\s+drive\\s+(?:folder|archive)|google\\s+drive\\s*(?:picker|folder|archive)?|drive\\s+(?:stream|archive)|y2mate\\.com|ytmate)\\b",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern LEADING_TRACK_NUM_RE = Pattern.compile("^\\d{1,2}\\s*[.)_-]+\\s+(?=\\S)");
-    private static final Pattern TRAILING_FEAT_RE = Pattern.compile("\\s*(?:ft\\.?|feat\\.?|featuring)\\s+[^-|(\\[]+$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TRAILING_FEAT_RE = Pattern.compile("\\s*\\b(?:ft\\.?|feat\\.?|featuring)\\s+[^-|(\\[]+$", Pattern.CASE_INSENSITIVE);
     private static final Pattern GENERIC_FOLDER_RE = Pattern.compile(
             "(?:folder|drive|downloads|archive|library|playlist|relay|music|songs|audio)",
             Pattern.CASE_INSENSITIVE);
@@ -135,6 +135,7 @@ public class SkytunesLocalServer {
     private final AssetManager assets;
     private final String remoteApiBase;
     private final SkytunesYtDlpEngine ytDlpEngine;
+    private final SkytunesArtworkEngine artworkEngine;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, TicketEntry> streamTickets = new ConcurrentHashMap<String, TicketEntry>();
     private final ConcurrentHashMap<String, UpstreamCacheEntry> driveUpstreamCache = new ConcurrentHashMap<String, UpstreamCacheEntry>();
@@ -160,6 +161,7 @@ public class SkytunesLocalServer {
         this.assets = assets;
         this.remoteApiBase = remoteApiBase == null ? "" : remoteApiBase.replaceAll("/+$", "");
         this.ytDlpEngine = new SkytunesYtDlpEngine(context);
+        this.artworkEngine = SkytunesArtworkEngine.getInstance(context);
         loadDiskCacheConfigFromFile();
     }
 
@@ -300,6 +302,10 @@ public class SkytunesLocalServer {
                 serveMobileApkDownload(out, isHead);
             } else if ("/api/lyrics".equals(path)) {
                 serveLyricsProxy(out, query, isHead);
+            } else if ("/api/artwork/image".equals(path)) {
+                serveArtworkImage(out, query, isHead);
+            } else if ("/api/artwork/resolve".equals(path) && "POST".equals(method)) {
+                serveArtworkResolve(out, body);
             } else if ("/api/cast/network-info".equals(path)) {
                 serveCastNetworkInfo(out, isHead);
             } else if ("/api/local-folder/scan".equals(path)) {
@@ -714,6 +720,141 @@ public class SkytunesLocalServer {
             } catch (Throwable ignored) {
                 sendJson(out, 500, "{\"found\":false}", isHead);
             }
+        }
+    }
+
+    private String resolveStreamUrlForLocalServer(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String t = raw.trim();
+        if (t.startsWith("/")) {
+            return "http://127.0.0.1:" + getPort() + t;
+        }
+        return t;
+    }
+
+    private static String buildArtworkQueryUrl(String title, String artist, String album, String fileName, String streamUrl, String trackId) {
+        try {
+            StringBuilder sb = new StringBuilder("/api/artwork/image?");
+            boolean first = true;
+            if (title != null && !title.isEmpty()) {
+                sb.append("title=").append(URLEncoder.encode(title, "UTF-8"));
+                first = false;
+            }
+            if (artist != null && !artist.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("artist=").append(URLEncoder.encode(artist, "UTF-8"));
+                first = false;
+            }
+            if (album != null && !album.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("album=").append(URLEncoder.encode(album, "UTF-8"));
+                first = false;
+            }
+            if (fileName != null && !fileName.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("fileName=").append(URLEncoder.encode(fileName, "UTF-8"));
+                first = false;
+            }
+            if (streamUrl != null && !streamUrl.isEmpty() && !streamUrl.startsWith("blob:")) {
+                if (!first) sb.append("&");
+                sb.append("streamUrl=").append(URLEncoder.encode(streamUrl, "UTF-8"));
+                first = false;
+            }
+            if (trackId != null && !trackId.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("trackId=").append(URLEncoder.encode(trackId, "UTF-8"));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "/api/artwork/image";
+        }
+    }
+
+    private void serveArtworkImage(OutputStream out, String query, boolean isHead) throws IOException {
+        try {
+            String title = extractQueryParam(query, "title");
+            String artist = extractQueryParam(query, "artist");
+            String album = extractQueryParam(query, "album");
+            String fileName = extractQueryParam(query, "fileName");
+            String streamUrl = resolveStreamUrlForLocalServer(extractQueryParam(query, "streamUrl"));
+
+            SkytunesArtworkEngine.ResolvedArtwork resolved = artworkEngine.resolveBlocking(
+                    title, artist, album, fileName, streamUrl
+            );
+            byte[] img = resolved.imageBytes;
+            if (img == null || img.length == 0) {
+                sendJson(out, 500, "{\"error\":\"Artwork bytes empty\"}", isHead);
+                return;
+            }
+            Map<String, String> hdrs = new HashMap<String, String>();
+            hdrs.put("Access-Control-Allow-Origin", "*");
+            hdrs.put("Cache-Control", "public, max-age=86400");
+            hdrs.put("X-Skytunes-Artwork-Source", resolved.source);
+            hdrs.put("X-Skytunes-Artwork-Cached", resolved.fromCache ? "1" : "0");
+            hdrs.put("X-Skytunes-Artwork-Width", String.valueOf(resolved.width));
+            hdrs.put("X-Skytunes-Artwork-Height", String.valueOf(resolved.height));
+            hdrs.put("X-Skytunes-Artwork-Color", resolved.dominantColorHex);
+            hdrs.put("X-Skytunes-Artwork-Key", resolved.hashHex);
+            writeResponse(out, 200, "OK", resolved.mimeType, img, hdrs, isHead);
+        } catch (Throwable err) {
+            sendJson(out, 500, "{\"error\":\"Failed to resolve artwork\"}", isHead);
+        }
+    }
+
+    private void serveArtworkResolve(OutputStream out, byte[] body) throws IOException {
+        try {
+            String raw = new String(body, StandardCharsets.UTF_8);
+            JSONObject reqObj = raw.trim().startsWith("{") ? new JSONObject(raw) : new JSONObject();
+            JSONArray items = reqObj.optJSONArray("items");
+            boolean isBatch = items != null;
+            if (!isBatch) {
+                items = new JSONArray();
+                items.put(reqObj);
+            }
+            JSONArray results = new JSONArray();
+            int limit = Math.min(20, items.length());
+            for (int i = 0; i < limit; i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                String trackId = item.optString("trackId", "");
+                String title = item.optString("title", "");
+                String artist = item.optString("artist", "");
+                String album = item.optString("album", "");
+                String fileName = item.optString("fileName", "");
+                String rawStream = item.optString("streamUrl", "");
+                String resolvedStream = resolveStreamUrlForLocalServer(rawStream);
+
+                SkytunesArtworkEngine.ResolvedArtwork resolved = artworkEngine.resolveBlocking(
+                        title, artist, album, fileName, resolvedStream
+                );
+                JSONObject r = new JSONObject();
+                if (!trackId.isEmpty()) r.put("trackId", trackId);
+                r.put("title", resolved.title);
+                r.put("artist", resolved.artist);
+                r.put("album", resolved.album);
+                r.put("tagSource", resolved.tagSource);
+                r.put("source", resolved.source);
+                r.put("width", resolved.width);
+                r.put("height", resolved.height);
+                r.put("dominantColor", resolved.dominantColorHex);
+                r.put("cacheKey", resolved.cacheKey);
+                r.put("hashHex", resolved.hashHex);
+                r.put("cached", resolved.fromCache);
+                r.put("artworkUrl", buildArtworkQueryUrl(
+                        resolved.title, resolved.artist, resolved.album, fileName, rawStream, trackId));
+                results.put(r);
+            }
+            if (isBatch) {
+                JSONObject wrap = new JSONObject();
+                wrap.put("results", results);
+                sendJson(out, 200, wrap.toString(), false);
+            } else if (results.length() > 0) {
+                sendJson(out, 200, results.getJSONObject(0).toString(), false);
+            } else {
+                sendJson(out, 400, "{\"error\":\"Empty artwork request\"}", false);
+            }
+        } catch (Throwable err) {
+            sendJson(out, 500, "{\"error\":\"Artwork resolution error\"}", false);
         }
     }
 
@@ -2332,8 +2473,8 @@ public class SkytunesLocalServer {
     private static Map<String, String> createStreamCorsHeaders() {
         Map<String, String> map = new HashMap<String, String>();
         map.put("Access-Control-Allow-Origin", "*");
-        map.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-        map.put("Access-Control-Allow-Headers", "Range, Content-Type, Authorization");
+        map.put("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
+        map.put("Access-Control-Allow-Headers", "Range, Content-Type, Authorization, X-Auth-Token");
         map.put("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type");
         return map;
     }

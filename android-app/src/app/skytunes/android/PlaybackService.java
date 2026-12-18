@@ -51,6 +51,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -60,6 +61,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class PlaybackService extends MediaBrowserService {
     private static final String TAG = "SkytunesPlayback";
@@ -154,6 +156,8 @@ public class PlaybackService extends MediaBrowserService {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService stateIoPool = Executors.newSingleThreadExecutor();
+    private final ExecutorService artworkPool = Executors.newFixedThreadPool(2);
+    private final AtomicLong artworkRequestSeq = new AtomicLong(0L);
     private final Random random = new Random();
     private final LruCache<String, Bitmap> artworkLruCache = new LruCache<String, Bitmap>(6 * 1024 * 1024) {
         @Override
@@ -163,6 +167,7 @@ public class PlaybackService extends MediaBrowserService {
     };
 
     private SkytunesLocalServer localServer;
+    private SkytunesArtworkEngine artworkEngine;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private AudioManager audioManager;
@@ -170,6 +175,8 @@ public class PlaybackService extends MediaBrowserService {
     private Bitmap defaultArtwork;
     private Bitmap currentArtwork;
     private String currentArtworkUrl = "";
+    private String currentArtworkSource = "gradient";
+    private String currentArtworkColor = "#1E1B4B";
 
     // Native dual-deck MediaPlayer engine + gapless chaining + AudioFX
     private final List<NativeTrackItem> queue = new ArrayList<NativeTrackItem>();
@@ -219,7 +226,7 @@ public class PlaybackService extends MediaBrowserService {
     public static final int SANE_DEFAULT_LOUDNESS_MB = 180;            // Sane tuned LoudnessEnhancer target (+1.8 dB)
 
     private boolean eqEnabled = false;
-    private boolean normalizationEnabled = true;
+    private boolean normalizationEnabled = false;
     private final float[] eqGains = new float[10];
     private float eqPreampDb = 0.0f;
     private int fxBassBoostStrength = 0;
@@ -469,6 +476,7 @@ public class PlaybackService extends MediaBrowserService {
         }
 
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        artworkEngine = SkytunesArtworkEngine.getInstance(this);
         defaultArtwork = loadDefaultArtwork();
 
         initMediaSession();
@@ -1060,6 +1068,7 @@ public class PlaybackService extends MediaBrowserService {
             localServer = null;
         }
         stateIoPool.shutdown();
+        artworkPool.shutdownNow();
         stopForeground(true);
         if (shouldResurrect) {
             scheduleWatchdogResurrection(350L);
@@ -1306,6 +1315,16 @@ public class PlaybackService extends MediaBrowserService {
             currentDurationMs = track.durationSec > 0 ? Math.round(track.durationSec * 1000.0) : 0L;
             currentIsPlaying = false;
             currentIsBuffering = false;
+            resolveArtworkForCurrentTrack(
+                    track.id,
+                    currentTitle,
+                    currentArtist,
+                    currentAlbum,
+                    extractFileNameFromStreamUrl(track.streamUrl, currentTitle),
+                    track.streamUrl,
+                    track.artworkUrl
+            );
+            refreshNotificationAndSession();
             emitNativeSnapshot();
         }
     }
@@ -1389,10 +1408,15 @@ public class PlaybackService extends MediaBrowserService {
         lastProgressAdvancedAtMs = SystemClock.elapsedRealtime();
 
         String artUrl = track.artworkUrl == null ? "" : track.artworkUrl.trim();
-        if (!artUrl.equals(currentArtworkUrl)) {
-            currentArtworkUrl = artUrl;
-            currentArtwork = loadArtworkFromAsset(artUrl);
-        }
+        resolveArtworkForCurrentTrack(
+                track.id,
+                currentTitle,
+                currentArtist,
+                currentAlbum,
+                extractFileNameFromStreamUrl(track.streamUrl, currentTitle),
+                track.streamUrl,
+                artUrl
+        );
 
         probeAudioSpecsAsync(track.id, resolveLocalStreamUrl(track.streamUrl));
         refreshNotificationAndSession();
@@ -1788,10 +1812,15 @@ public class PlaybackService extends MediaBrowserService {
                 try { dur = gPlayer.getDuration(); } catch (Throwable ignored) {}
                 currentDurationMs = dur > 0 ? dur : (track.durationSec > 0 ? Math.round(track.durationSec * 1000.0) : 0L);
                 String artUrl = track.artworkUrl == null ? "" : track.artworkUrl.trim();
-                if (!artUrl.equals(currentArtworkUrl)) {
-                    currentArtworkUrl = artUrl;
-                    currentArtwork = loadArtworkFromAsset(artUrl);
-                }
+                resolveArtworkForCurrentTrack(
+                        track.id,
+                        currentTitle,
+                        currentArtist,
+                        currentAlbum,
+                        extractFileNameFromStreamUrl(track.streamUrl, currentTitle),
+                        track.streamUrl,
+                        artUrl
+                );
 
                 attachAudioEffectsToPlayer(gPlayer);
                 applyDeckVolumes();
@@ -2912,6 +2941,9 @@ public class PlaybackService extends MediaBrowserService {
             obj.put("nativeEqHardware", hwEq != null ? hwEq : JSONObject.NULL);
             obj.put("audioSpecs", (currentTrackId.equals(currentTrackSpecsTrackId) && currentTrackSpecsJson != null)
                     ? currentTrackSpecsJson : JSONObject.NULL);
+            obj.put("artworkUrl", currentArtworkUrl);
+            obj.put("artworkSource", currentArtworkSource);
+            obj.put("artworkColor", currentArtworkColor);
             String json = obj.toString();
 
             NativeSyncListener listener = nativeSyncListener;
@@ -3123,9 +3155,18 @@ public class PlaybackService extends MediaBrowserService {
         this.currentDurationMs = nextDur;
         this.lastSyncElapsedMs = nowElapsed;
 
-        if (!normalizedArt.equals(this.currentArtworkUrl)) {
-            this.currentArtworkUrl = normalizedArt;
-            this.currentArtwork = loadArtworkFromAsset(normalizedArt);
+        if (!normalizedArt.equals(this.currentArtworkUrl)
+                || !nextTitle.equals(this.currentTitle)
+                || !nextArtist.equals(this.currentArtist)) {
+            resolveArtworkForCurrentTrack(
+                    this.currentTrackId,
+                    this.currentTitle,
+                    this.currentArtist,
+                    this.currentAlbum,
+                    this.currentTitle,
+                    "",
+                    normalizedArt
+            );
         }
 
         if (isPlaying) {
@@ -3143,6 +3184,138 @@ public class PlaybackService extends MediaBrowserService {
         }
     }
 
+    private static String extractFileNameFromStreamUrl(String streamUrl, String fallbackTitle) {
+        if (streamUrl != null && !streamUrl.isEmpty()) {
+            int qIdx = streamUrl.indexOf('?');
+            if (qIdx >= 0 && qIdx + 1 < streamUrl.length()) {
+                for (String pair : streamUrl.substring(qIdx + 1).split("&")) {
+                    int eq = pair.indexOf('=');
+                    if (eq > 0 && "name".equals(pair.substring(0, eq))) {
+                        try {
+                            String decoded = java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim();
+                            if (!decoded.isEmpty()) return decoded;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return fallbackTitle == null ? "" : fallbackTitle;
+    }
+
+    private static String buildLocalArtworkImageUrl(String title, String artist, String album, String fileName, String streamUrl, String trackId) {
+        try {
+            StringBuilder sb = new StringBuilder("/api/artwork/image?");
+            boolean first = true;
+            if (title != null && !title.isEmpty()) {
+                sb.append("title=").append(URLEncoder.encode(title, "UTF-8"));
+                first = false;
+            }
+            if (artist != null && !artist.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("artist=").append(URLEncoder.encode(artist, "UTF-8"));
+                first = false;
+            }
+            if (album != null && !album.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("album=").append(URLEncoder.encode(album, "UTF-8"));
+                first = false;
+            }
+            if (fileName != null && !fileName.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("fileName=").append(URLEncoder.encode(fileName, "UTF-8"));
+                first = false;
+            }
+            if (streamUrl != null && !streamUrl.isEmpty() && !streamUrl.startsWith("blob:")) {
+                if (!first) sb.append("&");
+                sb.append("streamUrl=").append(URLEncoder.encode(streamUrl, "UTF-8"));
+                first = false;
+            }
+            if (trackId != null && !trackId.isEmpty()) {
+                if (!first) sb.append("&");
+                sb.append("trackId=").append(URLEncoder.encode(trackId, "UTF-8"));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "/api/artwork/image";
+        }
+    }
+
+    private void resolveArtworkForCurrentTrack(
+            final String trackId,
+            final String rawTitle,
+            final String rawArtist,
+            final String rawAlbum,
+            final String fileName,
+            final String streamUrl,
+            final String rawArtworkUrl) {
+        if (artworkEngine == null) {
+            artworkEngine = SkytunesArtworkEngine.getInstance(this);
+        }
+        final long reqId = artworkRequestSeq.incrementAndGet();
+        final String safeTrackId = trackId == null ? "" : trackId;
+        final String resolvedStream = resolveLocalStreamUrl(streamUrl == null ? "" : streamUrl);
+
+        // Step 1: Synchronous cache/gradient artwork so notification is NEVER blank/stale
+        SkytunesArtworkEngine.ResolvedArtwork instant =
+                artworkEngine.resolveInstantCachedOrGradient(rawTitle, rawArtist, rawAlbum, fileName);
+        this.currentArtwork = instant.bitmap;
+        this.currentArtworkSource = instant.source;
+        this.currentArtworkColor = instant.dominantColorHex;
+
+        String canonicalUrl = (rawArtworkUrl != null && rawArtworkUrl.startsWith("blob:"))
+                ? rawArtworkUrl
+                : buildLocalArtworkImageUrl(instant.title, instant.artist, rawAlbum, fileName, streamUrl, safeTrackId);
+        this.currentArtworkUrl = canonicalUrl;
+
+        // If already cached real cover art (embedded/itunes/musicbrainz) or cached gradient hit, still verify tags if needed
+        if (instant.fromCache) {
+            return;
+        }
+
+        // Step 2: Async ID3 tag parse + iTunes -> MusicBrainz/CAA >=600x600 fetch + persistent cache
+        artworkPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final SkytunesArtworkEngine.ResolvedArtwork resolved = artworkEngine.resolveBlocking(
+                            rawTitle, rawArtist, rawAlbum, fileName, resolvedStream
+                    );
+                    if (reqId != artworkRequestSeq.get()) return;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (reqId != artworkRequestSeq.get()) return;
+                            if (!safeTrackId.isEmpty() && !safeTrackId.equals(currentTrackId)) return;
+                            if (resolved.bitmap != null) {
+                                currentArtwork = resolved.bitmap;
+                            }
+                            currentArtworkSource = resolved.source;
+                            currentArtworkColor = resolved.dominantColorHex;
+                            if ("id3v2".equals(resolved.tagSource) || "id3v1".equals(resolved.tagSource)) {
+                                if (resolved.title != null && !resolved.title.isEmpty()) {
+                                    currentTitle = resolved.title;
+                                }
+                                if (resolved.artist != null && !resolved.artist.isEmpty()
+                                        && !"Unknown Artist".equals(resolved.artist)) {
+                                    currentArtist = resolved.artist;
+                                }
+                                if (resolved.album != null && !resolved.album.isEmpty()) {
+                                    currentAlbum = resolved.album;
+                                }
+                            }
+                            currentArtworkUrl = buildLocalArtworkImageUrl(
+                                    currentTitle, currentArtist, currentAlbum, fileName, streamUrl, safeTrackId);
+                            refreshNotificationAndSession();
+                            emitNativeSnapshot();
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     private Bitmap loadArtworkFromAsset(String artworkUrl) {
         if (artworkUrl != null && !artworkUrl.isEmpty()) {
             Bitmap cached = artworkLruCache.get(artworkUrl);
@@ -3152,21 +3325,8 @@ public class PlaybackService extends MediaBrowserService {
             if (artworkUrl.startsWith("/")) {
                 String assetPath = "www" + artworkUrl;
                 try {
-                    BitmapFactory.Options bounds = new BitmapFactory.Options();
-                    bounds.inJustDecodeBounds = true;
-                    InputStream bs = getAssets().open(assetPath);
-                    BitmapFactory.decodeStream(bs, null, bounds);
-                    bs.close();
-
-                    int sample = 1;
-                    while ((bounds.outWidth / sample) > 512 || (bounds.outHeight / sample) > 512) {
-                        sample *= 2;
-                    }
-                    BitmapFactory.Options opts = new BitmapFactory.Options();
-                    opts.inSampleSize = sample;
-                    opts.inPreferredConfig = Bitmap.Config.RGB_565;
                     InputStream is = getAssets().open(assetPath);
-                    Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
+                    Bitmap bmp = BitmapFactory.decodeStream(is);
                     is.close();
                     if (bmp != null) {
                         artworkLruCache.put(artworkUrl, bmp);
@@ -3176,7 +3336,7 @@ public class PlaybackService extends MediaBrowserService {
                 }
             }
         }
-        return defaultArtwork;
+        return SkytunesArtworkEngine.generateGradientBitmap(currentTitle, currentArtist, SkytunesArtworkEngine.MIN_COVER_SIZE_PX);
     }
 
     @SuppressWarnings("deprecation")
@@ -3266,9 +3426,13 @@ public class PlaybackService extends MediaBrowserService {
                     .putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum)
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs);
             Bitmap art = currentArtwork != null ? currentArtwork : defaultArtwork;
+            if (art == null) {
+                art = SkytunesArtworkEngine.generateGradientBitmap(currentTitle, currentArtist, SkytunesArtworkEngine.MIN_COVER_SIZE_PX);
+            }
             if (art != null) {
                 meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art);
                 meta.putBitmap(MediaMetadata.METADATA_KEY_ART, art);
+                meta.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, art);
             }
             mediaSession.setMetadata(meta.build());
             updateMediaSessionPlaybackState();

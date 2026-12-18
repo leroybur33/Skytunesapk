@@ -1,4 +1,5 @@
 import type { DriveFolderSource, Playlist, Track } from '../types/skytunes';
+import { buildArtworkImageUrl } from '../utils/artworkEngine';
 
 export const ARTWORK_ORBITER = '/src/assets/images/skytunes_orbiter_art_1795399162770.jpg';
 export const ARTWORK_NEBULA = '/src/assets/images/skytunes_nebula_art_1795399163762.jpg';
@@ -33,7 +34,14 @@ export const BUILTIN_TRACKS: Track[] = [
     folderName: 'Deep Space Relay (Open Broadcast)',
     streamUrl: '/api/demo-audio/orbiter-horizon',
     downloadUrl: '/api/demo-audio/orbiter-horizon?download=1',
-    artworkUrl: ARTWORK_ORBITER,
+    artworkUrl: buildArtworkImageUrl({
+      trackId: 'relay-orbiter-horizon',
+      title: 'Orbiter Horizon',
+      artist: 'Vega Propulsion',
+      album: 'Deep Space Relay I',
+      fileName: 'Vega Propulsion - Orbiter Horizon.mp3',
+      streamUrl: '/api/demo-audio/orbiter-horizon',
+    }),
     sourceType: 'station-relay',
   },
   {
@@ -49,7 +57,14 @@ export const BUILTIN_TRACKS: Track[] = [
     folderName: 'Deep Space Relay (Open Broadcast)',
     streamUrl: '/api/demo-audio/ion-drift',
     downloadUrl: '/api/demo-audio/ion-drift?download=1',
-    artworkUrl: ARTWORK_NEBULA,
+    artworkUrl: buildArtworkImageUrl({
+      trackId: 'relay-ion-drift',
+      title: 'Ion Drift Telemetry',
+      artist: 'Kepler Synth Core',
+      album: 'Deep Space Relay I',
+      fileName: 'Kepler Synth Core - Ion Drift Telemetry.mp3',
+      streamUrl: '/api/demo-audio/ion-drift',
+    }),
     sourceType: 'station-relay',
   },
   {
@@ -65,7 +80,14 @@ export const BUILTIN_TRACKS: Track[] = [
     folderName: 'Deep Space Relay (Open Broadcast)',
     streamUrl: '/api/demo-audio/nebula-resonance',
     downloadUrl: '/api/demo-audio/nebula-resonance?download=1',
-    artworkUrl: ARTWORK_NEBULA,
+    artworkUrl: buildArtworkImageUrl({
+      trackId: 'relay-nebula-resonance',
+      title: 'Nebula Resonance',
+      artist: 'Aetheris Array',
+      album: 'Orbital Chamber',
+      fileName: 'Aetheris Array - Nebula Resonance.mp3',
+      streamUrl: '/api/demo-audio/nebula-resonance',
+    }),
     sourceType: 'station-relay',
   },
   {
@@ -81,7 +103,14 @@ export const BUILTIN_TRACKS: Track[] = [
     folderName: 'Deep Space Relay (Open Broadcast)',
     streamUrl: '/api/demo-audio/warp-harmonics',
     downloadUrl: '/api/demo-audio/warp-harmonics?download=1',
-    artworkUrl: ARTWORK_HYPERDRIVE,
+    artworkUrl: buildArtworkImageUrl({
+      trackId: 'relay-warp-harmonics',
+      title: 'Warp Harmonics',
+      artist: 'Solstice Hull',
+      album: 'Hyperdrive Vault',
+      fileName: 'Solstice Hull - Warp Harmonics.mp3',
+      streamUrl: '/api/demo-audio/warp-harmonics',
+    }),
     sourceType: 'station-relay',
   },
 ];

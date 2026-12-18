@@ -483,11 +483,213 @@ export function buildYtmateConvertRequestUrl(
   return `${cleanBase}${sep}v=${encodeURIComponent(videoId)}&f=${format}&_=${timestampMs}`;
 }
 
+export const SERVER_CONSECUTIVE_FAILURE_LIMIT = 3;
+export const SERVER_START_TIMEOUT_MS = 10_000;
+export const SERVER_STALL_TIMEOUT_MS = 12_000;
+export const SERVER_HTTP_CONNECT_TIMEOUT_MS = 5_000;
+export const MIN_VERIFIED_AUDIO_BYTES = 4096;
+
+export interface AudioHeaderVerificationResult {
+  ok: boolean;
+  detectedFormat?: YtDlpFormat;
+  reason?: string;
+}
+
+function isValidMpegFrameHeader(b0: number, b1: number, b2: number): boolean {
+  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return false;
+  const versionBits = (b1 >> 3) & 0x03; // 01 reserved
+  const layerBits = (b1 >> 1) & 0x03; // 00 reserved
+  const bitrateIdx = (b2 >> 4) & 0x0f; // 1111 invalid
+  const sampleRateIdx = (b2 >> 2) & 0x03; // 11 reserved
+  return versionBits !== 1 && layerBits !== 0 && bitrateIdx !== 0x0f && bitrateIdx !== 0 && sampleRateIdx !== 3;
+}
+
+/**
+ * Verifies that downloaded/converted bytes represent a real audio file (minimum size + valid container/frame header)
+ * rather than an HTML error page, JSON error payload, or truncated/corrupt stub.
+ */
+export function verifyRealAudioBuffer(
+  bytes: Uint8Array,
+  expectedFormat?: YtDlpFormat
+): AudioHeaderVerificationResult {
+  if (!bytes || bytes.byteLength < MIN_VERIFIED_AUDIO_BYTES) {
+    return {
+      ok: false,
+      reason: `Audio file too small (${bytes ? bytes.byteLength : 0} bytes < ${MIN_VERIFIED_AUDIO_BYTES} byte minimum)`,
+    };
+  }
+
+  const headLen = Math.min(bytes.byteLength, 512);
+  let headAscii = '';
+  for (let i = 0; i < headLen; i++) {
+    headAscii += String.fromCharCode(bytes[i]);
+  }
+  const trimmedLower = headAscii.replace(/^\uFEFF/, '').trimStart().toLowerCase();
+  if (
+    trimmedLower.startsWith('<!doctype') ||
+    trimmedLower.startsWith('<html') ||
+    trimmedLower.startsWith('<head') ||
+    trimmedLower.startsWith('<body') ||
+    trimmedLower.startsWith('<?xml') ||
+    (trimmedLower.startsWith('{') &&
+      (trimmedLower.includes('"error"') || trimmedLower.includes('"message"')))
+  ) {
+    return {
+      ok: false,
+      reason: 'Server returned an HTML/XML/JSON error page instead of real audio bytes',
+    };
+  }
+
+  // 1. MP3 ID3v2 header ("ID3")
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return { ok: true, detectedFormat: 'mp3' };
+  }
+
+  // 2. M4A / MP4 ISO BMFF ("ftyp" at byte offset 4)
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    return { ok: true, detectedFormat: 'm4a' };
+  }
+
+  // 3. RIFF / WAVE
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  ) {
+    return { ok: true, detectedFormat: 'wav' };
+  }
+
+  // 4. FLAC ("fLaC")
+  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+    return { ok: true, detectedFormat: 'flac' };
+  }
+
+  // 5. Ogg / Opus ("OggS")
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    return { ok: true, detectedFormat: 'opus' };
+  }
+
+  // 6. WebM / Matroska EBML header (0x1A 0x45 0xDF 0xA3)
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return { ok: true, detectedFormat: 'opus' };
+  }
+
+  // 7. Raw MP3 / ADTS frame sync (without ID3v2 prefix) inside first 2048 bytes
+  const scanLimit = Math.min(bytes.byteLength - 4, 2048);
+  for (let i = 0; i < scanLimit; i++) {
+    if (isValidMpegFrameHeader(bytes[i], bytes[i + 1], bytes[i + 2])) {
+      return {
+        ok: true,
+        detectedFormat: expectedFormat === 'm4a' ? 'm4a' : 'mp3',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    reason: 'Unrecognized or corrupt audio header (expected MP3/M4A/WAV/FLAC/OPUS)',
+  };
+}
+
+export function isPrivateOrMetadataIpHost(hostRaw: string): boolean {
+  const host = hostRaw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+    return true;
+  }
+  return false;
+}
+
+export function validateConverterServerEndpointUrl(
+  rawUrl: string,
+  opts?: { allowPrivateNetwork?: boolean }
+): { valid: boolean; normalizedUrl?: string; reason?: string } {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return { valid: true, normalizedUrl: '' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: 'Enter a valid http:// or https:// converter server URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { valid: false, reason: 'Converter server URL must start with https:// or http://.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === '169.254.169.254' || host === 'metadata.google.internal') {
+    return { valid: false, reason: 'Metadata host addresses are not allowed.' };
+  }
+  if (!opts?.allowPrivateNetwork && isPrivateOrMetadataIpHost(host)) {
+    return {
+      valid: false,
+      reason: 'Cloud server cannot proxy to loopback or private network addresses.',
+    };
+  }
+  return { valid: true, normalizedUrl: parsed.toString().replace(/\/+$/, '') };
+}
+
+export function formatSongProgressStage(opts: {
+  songNumber: number;
+  totalSongs: number;
+  title: string;
+  percent: number;
+  pathUsed?: 'server' | 'phone' | 'skipped';
+}): string {
+  const num = Math.max(1, Math.round(opts.songNumber));
+  const total = Math.max(num, Math.round(opts.totalSongs));
+  const pct = Math.max(0, Math.min(100, Math.round(opts.percent)));
+  const pathLabel =
+    opts.pathUsed === 'server'
+      ? 'Server'
+      : opts.pathUsed === 'skipped'
+        ? 'Skipped'
+        : 'Phone';
+  return `Song ${num} of ${total} · ${opts.title} · ${pct}% · ${pathLabel}`;
+}
+
 export interface ConversionQueueSummary {
   totalCount: number;
   completedCount: number;
   errorCount: number;
   autoSavedCount: number;
+  skippedCount: number;
+  serverCount: number;
+  phoneCount: number;
   activeItem: YtDlpTrackItem | null;
   lastCompletedItem: YtDlpTrackItem | null;
 }
@@ -497,12 +699,23 @@ export function summarizeConversionQueue(items: YtDlpTrackItem[]): ConversionQue
   let completedCount = 0;
   let errorCount = 0;
   let autoSavedCount = 0;
+  let skippedCount = 0;
+  let serverCount = 0;
+  let phoneCount = 0;
   let activeInFlight: YtDlpTrackItem | null = null;
   let firstQueued: YtDlpTrackItem | null = null;
   let lastCompletedItem: YtDlpTrackItem | null = null;
   let lastErrorItem: YtDlpTrackItem | null = null;
 
   for (const item of items) {
+    if (item.pathUsed === 'skipped' || item.alreadyDownloaded) {
+      skippedCount++;
+    } else if (item.pathUsed === 'server' && item.status === 'completed') {
+      serverCount++;
+    } else if (item.pathUsed === 'phone' && item.status === 'completed') {
+      phoneCount++;
+    }
+
     if (item.status === 'completed') {
       completedCount++;
       if (item.autoSaved) autoSavedCount++;
@@ -533,7 +746,311 @@ export function summarizeConversionQueue(items: YtDlpTrackItem[]): ConversionQue
     completedCount,
     errorCount,
     autoSavedCount,
+    skippedCount,
+    serverCount,
+    phoneCount,
     activeItem,
     lastCompletedItem,
   };
 }
+
+export interface SequentialTrackAttemptResult {
+  ok: boolean;
+  fileName?: string;
+  actualFormat?: YtDlpFormat;
+  audioBytes?: Uint8Array;
+  alreadyDownloaded?: boolean;
+  error?: string;
+}
+
+export interface SequentialQueueRunResult {
+  status: 'completed' | 'paused' | 'cancelled' | 'error';
+  pausedAtIndex: number;
+  phoneOnlyRemainder: boolean;
+  consecutiveServerFailures: number;
+  circuitBreakerNote?: string;
+  items: YtDlpTrackItem[];
+  log: Array<{
+    index: number;
+    title: string;
+    pathUsed: 'server' | 'phone' | 'skipped';
+    durationMs: number;
+    status: 'completed' | 'error';
+    startedAtMs: number;
+    finishedAtMs: number;
+    serverFailureReason?: string;
+    error?: string;
+  }>;
+}
+
+/**
+ * Pure sequential conversion orchestrator (strictly one song at a time, zero overlap, zero prefetch).
+ * Shared by unit/integration tests and runtime queue verification.
+ */
+export async function executeSequentialServerFirstQueue(opts: {
+  items: YtDlpTrackItem[];
+  startIndex?: number;
+  serverConfigured: boolean;
+  consecutiveServerFailures?: number;
+  phoneOnlyRemainder?: boolean;
+  expectedFormat?: YtDlpFormat;
+  isAlreadyDownloaded: (item: YtDlpTrackItem) => Promise<boolean> | boolean;
+  convertViaServer: (item: YtDlpTrackItem) => Promise<SequentialTrackAttemptResult>;
+  convertViaPhone: (item: YtDlpTrackItem) => Promise<SequentialTrackAttemptResult>;
+  isPaused?: () => boolean;
+  isCancelled?: () => boolean;
+  onProgress?: (item: YtDlpTrackItem, stage: string, index: number) => void;
+}): Promise<SequentialQueueRunResult> {
+  const items = opts.items.map((it) => ({ ...it }));
+  let index = Math.max(0, Math.min(items.length, opts.startIndex ?? 0));
+  let consecutiveServerFailures = opts.consecutiveServerFailures ?? 0;
+  let phoneOnlyRemainder = Boolean(opts.phoneOnlyRemainder);
+  let circuitBreakerNote: string | undefined = phoneOnlyRemainder
+    ? 'Server failed 3 songs in a row — using phone-only engine for remaining tracks.'
+    : undefined;
+  const log: SequentialQueueRunResult['log'] = [];
+
+  while (index < items.length) {
+    if (opts.isCancelled?.()) {
+      return {
+        status: 'cancelled',
+        pausedAtIndex: index,
+        phoneOnlyRemainder,
+        consecutiveServerFailures,
+        circuitBreakerNote,
+        items,
+        log,
+      };
+    }
+    if (opts.isPaused?.()) {
+      return {
+        status: 'paused',
+        pausedAtIndex: index,
+        phoneOnlyRemainder,
+        consecutiveServerFailures,
+        circuitBreakerNote,
+        items,
+        log,
+      };
+    }
+
+    const item = items[index];
+    const startedAtMs = Date.now();
+    let pathUsed: 'server' | 'phone' | 'skipped' = 'phone';
+    let serverFailureReason: string | undefined;
+
+    if (await opts.isAlreadyDownloaded(item)) {
+      pathUsed = 'skipped';
+      item.status = 'completed';
+      item.percent = 100;
+      item.pathUsed = 'skipped';
+      item.alreadyDownloaded = true;
+      item.autoSaved = true;
+      const finishedAtMs = Date.now();
+      item.durationMs = Math.max(1, finishedAtMs - startedAtMs);
+      opts.onProgress?.(
+        item,
+        formatSongProgressStage({
+          songNumber: index + 1,
+          totalSongs: items.length,
+          title: item.title,
+          percent: 100,
+          pathUsed: 'skipped',
+        }),
+        index
+      );
+      log.push({
+        index: item.index,
+        title: item.title,
+        pathUsed: 'skipped',
+        durationMs: item.durationMs,
+        status: 'completed',
+        startedAtMs,
+        finishedAtMs,
+      });
+      index++;
+      continue;
+    }
+
+    let resolvedResult: SequentialTrackAttemptResult | null = null;
+    const canTryServer = opts.serverConfigured && !phoneOnlyRemainder;
+
+    if (canTryServer) {
+      pathUsed = 'server';
+      item.status = 'downloading';
+      item.pathUsed = 'server';
+      item.percent = 10;
+      opts.onProgress?.(
+        item,
+        formatSongProgressStage({
+          songNumber: index + 1,
+          totalSongs: items.length,
+          title: item.title,
+          percent: 10,
+          pathUsed: 'server',
+        }),
+        index
+      );
+
+      const serverRes = await opts.convertViaServer(item);
+      if (opts.isCancelled?.() || opts.isPaused?.()) {
+        item.status = 'queued';
+        item.percent = 0;
+        return {
+          status: opts.isCancelled?.() ? 'cancelled' : 'paused',
+          pausedAtIndex: index,
+          phoneOnlyRemainder,
+          consecutiveServerFailures,
+          circuitBreakerNote,
+          items,
+          log,
+        };
+      }
+
+      if (serverRes.ok && serverRes.audioBytes) {
+        const headerCheck = verifyRealAudioBuffer(
+          serverRes.audioBytes,
+          serverRes.actualFormat || opts.expectedFormat
+        );
+        if (headerCheck.ok) {
+          resolvedResult = {
+            ...serverRes,
+            actualFormat: headerCheck.detectedFormat || serverRes.actualFormat,
+          };
+          consecutiveServerFailures = 0;
+        } else {
+          serverFailureReason = headerCheck.reason || 'Corrupt server audio output';
+        }
+      } else {
+        serverFailureReason = serverRes.error || 'Server conversion failed';
+      }
+
+      if (!resolvedResult) {
+        consecutiveServerFailures++;
+        if (consecutiveServerFailures >= SERVER_CONSECUTIVE_FAILURE_LIMIT) {
+          phoneOnlyRemainder = true;
+          circuitBreakerNote =
+            'Server failed 3 tracks in a row — switched remaining queue to phone-only engine.';
+        }
+      }
+    }
+
+    if (!resolvedResult) {
+      pathUsed = 'phone';
+      item.status = 'downloading';
+      item.pathUsed = 'phone';
+      item.serverFailureReason = serverFailureReason;
+      item.percent = 20;
+      opts.onProgress?.(
+        item,
+        formatSongProgressStage({
+          songNumber: index + 1,
+          totalSongs: items.length,
+          title: item.title,
+          percent: 20,
+          pathUsed: 'phone',
+        }),
+        index
+      );
+
+      const phoneRes = await opts.convertViaPhone(item);
+      if (opts.isCancelled?.() || opts.isPaused?.()) {
+        item.status = 'queued';
+        item.percent = 0;
+        return {
+          status: opts.isCancelled?.() ? 'cancelled' : 'paused',
+          pausedAtIndex: index,
+          phoneOnlyRemainder,
+          consecutiveServerFailures,
+          circuitBreakerNote,
+          items,
+          log,
+        };
+      }
+
+      if (phoneRes.ok && phoneRes.audioBytes) {
+        const headerCheck = verifyRealAudioBuffer(
+          phoneRes.audioBytes,
+          phoneRes.actualFormat || opts.expectedFormat
+        );
+        if (headerCheck.ok) {
+          resolvedResult = {
+            ...phoneRes,
+            actualFormat: headerCheck.detectedFormat || phoneRes.actualFormat,
+          };
+        } else {
+          resolvedResult = {
+            ok: false,
+            error: headerCheck.reason || 'Corrupt fallback audio output',
+          };
+        }
+      } else {
+        resolvedResult = phoneRes;
+      }
+    }
+
+    const finishedAtMs = Date.now();
+    item.durationMs = Math.max(1, finishedAtMs - startedAtMs);
+    item.pathUsed = pathUsed;
+    if (serverFailureReason) {
+      item.serverFailureReason = serverFailureReason;
+    }
+
+    if (resolvedResult?.ok) {
+      item.status = 'completed';
+      item.percent = 100;
+      item.fileName = resolvedResult.fileName || item.fileName;
+      item.actualFormat = resolvedResult.actualFormat || item.actualFormat;
+      item.autoSaved = true;
+      opts.onProgress?.(
+        item,
+        formatSongProgressStage({
+          songNumber: index + 1,
+          totalSongs: items.length,
+          title: item.title,
+          percent: 100,
+          pathUsed,
+        }),
+        index
+      );
+      log.push({
+        index: item.index,
+        title: item.title,
+        pathUsed,
+        durationMs: item.durationMs,
+        status: 'completed',
+        startedAtMs,
+        finishedAtMs,
+        serverFailureReason,
+      });
+    } else {
+      item.status = 'error';
+      item.error = resolvedResult?.error || 'Conversion failed';
+      log.push({
+        index: item.index,
+        title: item.title,
+        pathUsed,
+        durationMs: item.durationMs,
+        status: 'error',
+        startedAtMs,
+        finishedAtMs,
+        serverFailureReason,
+        error: item.error,
+      });
+    }
+
+    index++;
+  }
+
+  const anyCompleted = items.some((it) => it.status === 'completed');
+  return {
+    status: anyCompleted ? 'completed' : 'error',
+    pausedAtIndex: index,
+    phoneOnlyRemainder,
+    consecutiveServerFailures,
+    circuitBreakerNote,
+    items,
+    log,
+  };
+}
+

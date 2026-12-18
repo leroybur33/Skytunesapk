@@ -66,11 +66,21 @@ public class SkytunesYtDlpEngine {
     private static final String COOKIE_ENC_FILE = "skytunes_cookies.enc";
     private static final String COOKIE_KEY_FILE = "skytunes_cookie.key";
     private static final String COOKIE_KEYSTORE_ALIAS = "skytunes_cookie_aes_key_v1";
+    private static final String SERVER_CFG_ENC_FILE = "skytunes_converter_endpoint.enc";
+    private static final String SERVER_CFG_KEY_FILE = "skytunes_converter_endpoint.key";
+    private static final String SERVER_CFG_KEYSTORE_ALIAS = "skytunes_converter_endpoint_aes_v1";
     private static final String DEFAULT_ENGINE_VERSION = "3.1.0";
     private static final String DEFAULT_WEB_VERSION = "2.20261020.01.00";
     private static final int MAX_PLAYLIST_ENTRIES = 350;
     private static final long CONVERTER_CHUNK_SIZE_BYTES = 2L * 1024L * 1024L;
     private static final int MAX_CDN_403_RETRIES = 3;
+    private static final int SERVER_CONSECUTIVE_FAILURE_LIMIT = 3;
+    private static final int SERVER_CONNECT_TIMEOUT_MS = 5000;
+    private static final int SERVER_READ_TIMEOUT_MS = 8000;
+    private static final long SERVER_START_TIMEOUT_MS = 10000L;
+    private static final long SERVER_STALL_TIMEOUT_MS = 12000L;
+    private static final long SERVER_OVERALL_TIMEOUT_MS = 45000L;
+    private static final long MIN_VERIFIED_AUDIO_BYTES = 4096L;
     private static final String ANDROID_VR_UA =
             "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     private static final String WEB_UA =
@@ -78,6 +88,12 @@ public class SkytunesYtDlpEngine {
 
     private static final Pattern VIDEO_ID_RE = Pattern.compile("^[a-zA-Z0-9_-]{11}$");
     private static final Pattern PLAYLIST_ID_RE = Pattern.compile("^[a-zA-Z0-9_-]{8,128}$");
+
+    private static final class PausedByUserException extends IOException {
+        PausedByUserException() {
+            super("Paused by user");
+        }
+    }
 
     private static final class ClientProfile {
         final String profileKey;
@@ -168,6 +184,10 @@ public class SkytunesYtDlpEngine {
         String fileName;
         String actualFormat;
         boolean autoSaved = false;
+        String pathUsed;
+        long durationMs = 0L;
+        String serverFailureReason;
+        boolean alreadyDownloaded = false;
         String error;
 
         JSONObject toJson() throws Exception {
@@ -186,6 +206,10 @@ public class SkytunesYtDlpEngine {
             if (fileName != null) o.put("fileName", fileName);
             if (actualFormat != null) o.put("actualFormat", actualFormat);
             if (autoSaved) o.put("autoSaved", true);
+            if (pathUsed != null) o.put("pathUsed", pathUsed);
+            if (durationMs > 0L) o.put("durationMs", durationMs);
+            if (serverFailureReason != null) o.put("serverFailureReason", serverFailureReason);
+            if (alreadyDownloaded) o.put("alreadyDownloaded", true);
             if (error != null) o.put("error", error);
             return o;
         }
@@ -216,6 +240,7 @@ public class SkytunesYtDlpEngine {
         final String accessToken;
         final String cookies;
         final File workDir;
+        final Set<String> existingFileNames = new HashSet<String>();
 
         volatile String status = "resolving";
         volatile int overallPercent = 0;
@@ -223,6 +248,12 @@ public class SkytunesYtDlpEngine {
         volatile String stageLabel = "Initializing extractor...";
         volatile String error = null;
         volatile boolean cancelled = false;
+        volatile boolean paused = false;
+        volatile int currentIndex = 0;
+        volatile int consecutiveServerFailures = 0;
+        volatile boolean phoneOnlyRemainder = false;
+        volatile String circuitBreakerNote = null;
+        volatile boolean serverConfigured = false;
 
         final List<TrackEntry> items = new ArrayList<TrackEntry>();
         final ConcurrentHashMap<Integer, ReadyFile> filesByIndex = new ConcurrentHashMap<Integer, ReadyFile>();
@@ -269,6 +300,13 @@ public class SkytunesYtDlpEngine {
                 o.put("overallPercent", overallPercent);
                 o.put("currentSpeed", currentSpeed);
                 o.put("stageLabel", stageLabel);
+                o.put("currentIndex", currentIndex);
+                o.put("consecutiveServerFailures", consecutiveServerFailures);
+                o.put("phoneOnlyRemainder", phoneOnlyRemainder);
+                o.put("serverConfigured", serverConfigured);
+                if (circuitBreakerNote != null && !circuitBreakerNote.isEmpty()) {
+                    o.put("circuitBreakerNote", circuitBreakerNote);
+                }
                 if (error != null) o.put("error", error);
                 JSONArray arr = new JSONArray();
                 for (TrackEntry t : items) {
@@ -297,18 +335,22 @@ public class SkytunesYtDlpEngine {
         try {
             HttpURLConnection conn = (HttpURLConnection) new URL(relay + "/api/converter/version").openConnection();
             conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(2500);
-            conn.setReadTimeout(2500);
+            conn.setConnectTimeout(SERVER_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(SERVER_CONNECT_TIMEOUT_MS);
             int code = conn.getResponseCode();
             String ct = conn.getContentType();
             conn.disconnect();
-            return code == 200 && ct != null && ct.toLowerCase(Locale.US).contains("application/json");
+            return code >= 200 && code < 300 && ct != null && ct.toLowerCase(Locale.US).contains("application/json");
         } catch (Throwable ignored) {
             return false;
         }
     }
 
     public String getConfiguredRelayUrl() {
+        String[] enc = loadEncryptedServerConfigJava();
+        if (enc[0] != null && !enc[0].isEmpty()) {
+            return enc[0];
+        }
         JSONObject cfg = readConfig();
         return cfg.optString("relayUrl", "").trim().replaceAll("/+$", "");
     }
@@ -334,19 +376,18 @@ public class SkytunesYtDlpEngine {
 
         String subPath = stripConverterPrefix(path);
 
-        // Optional user-configured external server relay (only used when explicitly configured & reachable)
+        if ("/server-config".equals(subPath)) {
+            handleServerConfig(out, method, body);
+            return true;
+        }
+        if ("/server-test".equals(subPath) && "POST".equals(method)) {
+            handleServerTest(out, body);
+            return true;
+        }
         if ("/relay".equals(subPath) && "POST".equals(method)) {
             handleSetRelay(out, body);
             return true;
         }
-
-        String relay = getConfiguredRelayUrl();
-        if (!relay.isEmpty() && !"/version".equals(subPath) && !"/update".equals(subPath)) {
-            if (tryProxyRelay(out, relay, method, fullPath, headers, body)) {
-                return true;
-            }
-        }
-
         if ("/version".equals(subPath) && "GET".equals(method)) {
             handleVersion(out);
             return true;
@@ -374,6 +415,16 @@ public class SkytunesYtDlpEngine {
                 handleJobEvents(out, jobId);
                 return true;
             }
+            if (rest.endsWith("/pause") && "POST".equals(method)) {
+                String jobId = rest.substring(0, rest.length() - "/pause".length());
+                handlePauseJob(out, jobId);
+                return true;
+            }
+            if (rest.endsWith("/resume") && "POST".equals(method)) {
+                String jobId = rest.substring(0, rest.length() - "/resume".length());
+                handleResumeJob(out, jobId);
+                return true;
+            }
             if (rest.endsWith("/cancel") && "POST".equals(method)) {
                 String jobId = rest.substring(0, rest.length() - "/cancel".length());
                 handleCancelJob(out, jobId);
@@ -396,20 +447,90 @@ public class SkytunesYtDlpEngine {
         return true;
     }
 
+    private void handleServerConfig(OutputStream out, String method, byte[] body) throws IOException {
+        if ("GET".equals(method)) {
+            sendJson(out, 200, getMaskedServerConfigJson());
+            return;
+        }
+        if ("DELETE".equals(method)) {
+            clearEncryptedServerConfigJava();
+            JSONObject resp = new JSONObject();
+            try {
+                resp.put("ok", true);
+                resp.put("configured", false);
+                resp.put("serverUrl", "");
+                resp.put("hasAuthToken", false);
+                resp.put("maskedToken", "");
+            } catch (Throwable ignored) {
+            }
+            sendJson(out, 200, resp.toString());
+            return;
+        }
+        if ("POST".equals(method)) {
+            try {
+                JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                String nextUrl = req.optString("serverUrl", "").trim().replaceAll("/+$", "");
+                String authToken = req.has("authToken") && !req.isNull("authToken")
+                        ? req.optString("authToken", "")
+                        : null;
+                boolean keepExisting = req.optBoolean("keepExistingToken", false);
+                String err = validateServerEndpointUrlJava(nextUrl);
+                if (err != null) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("ok", false);
+                    bad.put("error", err);
+                    sendJson(out, 400, bad.toString());
+                    return;
+                }
+                if (nextUrl.isEmpty()) {
+                    clearEncryptedServerConfigJava();
+                } else {
+                    saveEncryptedServerConfigJava(nextUrl, authToken, keepExisting);
+                }
+                JSONObject okJson = new JSONObject(getMaskedServerConfigJson());
+                okJson.put("ok", true);
+                sendJson(out, 200, okJson.toString());
+            } catch (Throwable err) {
+                sendJson(out, 400, "{\"ok\":false,\"error\":\"Invalid converter server configuration\"}");
+            }
+            return;
+        }
+        sendJson(out, 405, "{\"error\":\"Method not allowed\"}");
+    }
+
+    private void handleServerTest(OutputStream out, byte[] body) throws IOException {
+        try {
+            JSONObject req = body != null && body.length > 0
+                    ? new JSONObject(new String(body, StandardCharsets.UTF_8))
+                    : new JSONObject();
+            String[] stored = loadEncryptedServerConfigJava();
+            String rawUrl = req.optString("serverUrl", "").trim().replaceAll("/+$", "");
+            String targetUrl = !rawUrl.isEmpty() ? rawUrl : stored[0];
+            String rawToken = req.has("authToken") && !req.isNull("authToken") ? req.optString("authToken", "") : "";
+            String targetToken = !rawToken.isEmpty() ? rawToken : stored[1];
+            String resultJson = testConfiguredServerConnection(targetUrl, targetToken);
+            sendJson(out, 200, resultJson);
+        } catch (Throwable err) {
+            sendJson(out, 200, "{\"ok\":false,\"latencyMs\":0,\"message\":\"Connection test failed\"}");
+        }
+    }
+
     private void handleSetRelay(OutputStream out, byte[] body) throws IOException {
         try {
             JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
             String nextRelay = req.optString("relayUrl", "").trim().replaceAll("/+$", "");
-            if (!nextRelay.isEmpty()) {
-                URL u = new URL(nextRelay);
-                if (!"http".equalsIgnoreCase(u.getProtocol()) && !"https".equalsIgnoreCase(u.getProtocol())) {
-                    sendJson(out, 400, "{\"error\":\"Relay URL must start with http:// or https://\"}");
-                    return;
-                }
+            String err = validateServerEndpointUrlJava(nextRelay);
+            if (err != null) {
+                JSONObject bad = new JSONObject();
+                bad.put("error", err);
+                sendJson(out, 400, bad.toString());
+                return;
             }
-            JSONObject cfg = readConfig();
-            cfg.put("relayUrl", nextRelay);
-            saveConfig(cfg);
+            if (nextRelay.isEmpty()) {
+                clearEncryptedServerConfigJava();
+            } else {
+                saveEncryptedServerConfigJava(nextRelay, null, true);
+            }
 
             boolean reachable = !nextRelay.isEmpty() && isCustomRelayReachable();
             JSONObject resp = new JSONObject();
@@ -423,12 +544,10 @@ public class SkytunesYtDlpEngine {
     }
 
     private void handleVersion(OutputStream out) throws IOException {
-        String relay = getConfiguredRelayUrl();
-        if (!relay.isEmpty() && tryProxyRelay(out, relay, "GET", "/api/converter/version", new HashMap<String, String>(), new byte[0])) {
-            return;
-        }
         try {
             JSONObject cfg = readConfig();
+            String[] enc = loadEncryptedServerConfigJava();
+            boolean serverConfigured = enc[0] != null && !enc[0].isEmpty();
             String currentVer = cfg.optString("version", DEFAULT_ENGINE_VERSION);
             String latestVer = cfg.optString("latestVersion", "");
             JSONObject resp = new JSONObject();
@@ -439,15 +558,18 @@ public class SkytunesYtDlpEngine {
             resp.put("mode", "android-native");
             resp.put("ffmpegAvailable", false);
             resp.put("canAutoUpdate", true);
+            resp.put("serverConfigured", serverConfigured);
             JSONArray fmts = new JSONArray();
             fmts.put("mp3");
             fmts.put("m4a");
             fmts.put("wav");
             fmts.put("opus");
             resp.put("supportedFormats", fmts);
-            resp.put("relayUrl", relay);
+            resp.put("relayUrl", enc[0]);
             resp.put("updatedAt", cfg.optString("updatedAt", ""));
-            resp.put("note", "YTMate Android Engine · Native MP3 via YTMate + M4A/WAV/OPUS");
+            resp.put("note", serverConfigured
+                    ? "Server-First Configured · Automatic On-Phone Fallback Active"
+                    : "On-Phone Conversion Engine (Configure optional Server-First URL in Settings)");
             sendJson(out, 200, resp.toString());
         } catch (Throwable err) {
             sendJson(out, 500, "{\"ok\":false,\"error\":\"Failed to read Skytunes engine version\"}");
@@ -625,12 +747,23 @@ public class SkytunesYtDlpEngine {
                     jobId, normalizedUrl, format, bitrate, destination,
                     targetFolderId, targetFolderName, embedMetadata, normalizeAudio,
                     accessToken, cookies, workDir);
+            String[] srvCfg = loadEncryptedServerConfigJava();
+            job.serverConfigured = srvCfg[0] != null && !srvCfg[0].isEmpty();
+            JSONArray existingArr = req.optJSONArray("existingFileNames");
+            if (existingArr != null) {
+                for (int i = 0; i < existingArr.length(); i++) {
+                    String fn = existingArr.optString(i, "").trim().toLowerCase(Locale.US);
+                    if (!fn.isEmpty()) {
+                        job.existingFileNames.add(fn);
+                    }
+                }
+            }
             activeJobs.put(jobId, job);
 
             workerPool.execute(new Runnable() {
                 @Override
                 public void run() {
-                    runBatchJob(job);
+                    runBatchJob(job, false);
                 }
             });
 
@@ -828,12 +961,61 @@ public class SkytunesYtDlpEngine {
         }
     }
 
+    private void handlePauseJob(OutputStream out, String jobId) throws IOException {
+        BatchJob job = activeJobs.get(jobId);
+        if (job == null) {
+            sendJson(out, 404, "{\"error\":\"Job not found\"}");
+            return;
+        }
+        if (isTerminalStatus(job.status)) {
+            sendJson(out, 409, "{\"error\":\"Job has already finished\"}");
+            return;
+        }
+        job.paused = true;
+        job.status = "paused";
+        job.currentSpeed = "0 B/s";
+        if (!job.items.isEmpty() && job.currentIndex < job.items.size()) {
+            TrackEntry cur = job.items.get(job.currentIndex);
+            job.stageLabel = "Paused at Song " + (job.currentIndex + 1) + " of " + job.items.size() + " (" + cur.title + ")";
+        } else {
+            job.stageLabel = "Conversion queue paused";
+        }
+        broadcastJob(job);
+        sendJson(out, 200, job.toJsonString());
+    }
+
+    private void handleResumeJob(OutputStream out, String jobId) throws IOException {
+        final BatchJob job = activeJobs.get(jobId);
+        if (job == null) {
+            sendJson(out, 404, "{\"error\":\"Job not found\"}");
+            return;
+        }
+        if (!"paused".equals(job.status) || job.cancelled) {
+            sendJson(out, 409, "{\"error\":\"Job is not paused\"}");
+            return;
+        }
+        job.paused = false;
+        job.cancelled = false;
+        job.status = "running";
+        int resumePos = Math.min(job.currentIndex + 1, Math.max(1, job.items.size()));
+        job.stageLabel = "Resuming at Song " + resumePos + " of " + job.items.size() + "...";
+        broadcastJob(job);
+        workerPool.execute(new Runnable() {
+            @Override
+            public void run() {
+                runBatchJob(job, true);
+            }
+        });
+        sendJson(out, 200, job.toJsonString());
+    }
+
     private void handleCancelJob(OutputStream out, String jobId) throws IOException {
         BatchJob job = activeJobs.get(jobId);
         if (job == null) {
             sendJson(out, 404, "{\"error\":\"Job not found\"}");
             return;
         }
+        job.paused = false;
         job.cancelled = true;
         job.status = "cancelled";
         job.stageLabel = "Extraction cancelled";
@@ -892,150 +1074,303 @@ public class SkytunesYtDlpEngine {
         out.flush();
     }
 
-    private void runBatchJob(final BatchJob job) {
+    private static String formatSongStage(int songNum, int totalSongs, String title, double percent, String pathUsed) {
+        int pct = Math.max(0, Math.min(100, (int) Math.round(percent)));
+        String pathLabel = "server".equals(pathUsed)
+                ? "Server"
+                : ("skipped".equals(pathUsed) ? "Skipped" : "Phone");
+        return "Song " + songNum + " of " + totalSongs + " \u00b7 " + title + " \u00b7 " + pct + "% \u00b7 " + pathLabel;
+    }
+
+    private void runBatchJob(final BatchJob job, final boolean isResume) {
         try {
-            job.status = "resolving";
-            job.stageLabel = "Resolving source tracks on device...";
-            broadcastJob(job);
+            if (!isResume) {
+                job.status = "resolving";
+                job.stageLabel = "Resolving source tracks in playlist order...";
+                broadcastJob(job);
 
-            String[] ids = extractYouTubeIds(job.sourceUrl);
-            String videoId = ids[0];
-            String playlistId = ids[1];
+                String[] ids = extractYouTubeIds(job.sourceUrl);
+                String videoId = ids[0];
+                String playlistId = ids[1];
 
-            List<TrackEntry> resolved = new ArrayList<TrackEntry>();
-            if (playlistId != null && shouldTreatAsPlaylist(job.sourceUrl, playlistId)) {
-                JSONObject plInfo = inspectPublicPlaylist(playlistId);
-                if (plInfo != null) {
-                    JSONArray entries = plInfo.optJSONArray("entries");
-                    if (entries != null) {
-                        for (int i = 0; i < entries.length(); i++) {
-                            JSONObject e = entries.optJSONObject(i);
-                            if (e == null) continue;
-                            TrackEntry te = new TrackEntry();
-                            te.index = i + 1;
-                            te.title = e.optString("title", "Track " + (i + 1));
-                            te.url = e.optString("url", "");
-                            te.durationSec = e.optDouble("durationSec", 0);
-                            String[] eIds = extractYouTubeIds(te.url);
-                            te.videoId = eIds[0];
-                            resolved.add(te);
+                List<TrackEntry> resolved = new ArrayList<TrackEntry>();
+                if (playlistId != null && shouldTreatAsPlaylist(job.sourceUrl, playlistId)) {
+                    JSONObject plInfo = inspectPublicPlaylist(playlistId);
+                    if (plInfo != null) {
+                        JSONArray entries = plInfo.optJSONArray("entries");
+                        if (entries != null) {
+                            for (int i = 0; i < entries.length(); i++) {
+                                JSONObject e = entries.optJSONObject(i);
+                                if (e == null) continue;
+                                TrackEntry te = new TrackEntry();
+                                te.index = i + 1;
+                                te.title = e.optString("title", "Track " + (i + 1));
+                                te.url = e.optString("url", "");
+                                te.durationSec = e.optDouble("durationSec", 0);
+                                String[] eIds = extractYouTubeIds(te.url);
+                                te.videoId = eIds[0];
+                                resolved.add(te);
+                            }
                         }
                     }
                 }
-            }
 
-            if (resolved.isEmpty() && videoId != null) {
-                JSONObject singleInfo = inspectSingleVideo(videoId, job.sourceUrl);
-                JSONArray entries = singleInfo.optJSONArray("entries");
-                if (entries != null && entries.length() > 0) {
-                    JSONObject e = entries.optJSONObject(0);
-                    TrackEntry te = new TrackEntry();
-                    te.index = 1;
-                    te.title = e.optString("title", "Extracted Track");
-                    te.url = e.optString("url", job.sourceUrl);
-                    te.videoId = videoId;
-                    te.durationSec = e.optDouble("durationSec", 0);
-                    resolved.add(te);
+                if (resolved.isEmpty() && videoId != null) {
+                    JSONObject singleInfo = inspectSingleVideo(videoId, job.sourceUrl);
+                    JSONArray entries = singleInfo.optJSONArray("entries");
+                    if (entries != null && entries.length() > 0) {
+                        JSONObject e = entries.optJSONObject(0);
+                        TrackEntry te = new TrackEntry();
+                        te.index = 1;
+                        te.title = e.optString("title", "Extracted Track");
+                        te.url = e.optString("url", job.sourceUrl);
+                        te.videoId = videoId;
+                        te.durationSec = e.optDouble("durationSec", 0);
+                        resolved.add(te);
+                    }
+                }
+
+                if (resolved.isEmpty()) {
+                    job.status = "error";
+                    job.error = "Could not find playable audio tracks at that URL. Verify it is a public YouTube song or public playlist.";
+                    job.stageLabel = job.error;
+                    broadcastJob(job);
+                    return;
+                }
+
+                if (job.cancelled || job.paused) return;
+
+                synchronized (job) {
+                    job.items.clear();
+                    job.items.addAll(resolved);
+                    job.currentIndex = 0;
                 }
             }
 
-            if (resolved.isEmpty()) {
-                job.status = "error";
-                job.error = "Could not find playable audio tracks at that URL. Verify it is a public YouTube song or public playlist.";
-                job.stageLabel = job.error;
-                broadcastJob(job);
-                return;
-            }
-
-            if (job.cancelled) return;
-
-            synchronized (job) {
-                job.items.clear();
-                job.items.addAll(resolved);
-            }
             job.status = "running";
-            String effectiveLabel = "flac".equals(job.format)
-                    ? "M4A (Native Android AAC)"
-                    : job.format.toUpperCase(Locale.US);
-            job.stageLabel = "Converting " + resolved.size() + " track(s) as " + effectiveLabel + " via YTMate Engine";
+            String[] serverCfg = loadEncryptedServerConfigJava();
+            job.serverConfigured = serverCfg[0] != null && !serverCfg[0].isEmpty();
+            job.stageLabel = "Sequential Queue (" + (job.currentIndex + 1) + "/" + job.items.size() + ") \u00b7 "
+                    + (job.serverConfigured && !job.phoneOnlyRemainder ? "Server-First + Phone Fallback" : "On-Phone Engine");
             broadcastJob(job);
 
-            for (int i = 0; i < job.items.size(); i++) {
-                if (job.cancelled) break;
-                TrackEntry item = job.items.get(i);
-                processTrackItem(job, item, i, job.items.size());
+            // STRICT ONE-BY-ONE SEQUENTIAL QUEUE: zero overlap, zero prefetch, exact playlist order
+            while (job.currentIndex < job.items.size()) {
+                if (job.cancelled || job.paused) break;
+
+                final int pos = job.currentIndex;
+                final TrackEntry item = job.items.get(pos);
+                final boolean finished = processTrackItem(job, item, pos, job.items.size(), serverCfg);
+
+                if (job.paused || !finished) {
+                    // Preserve exact index on pause and reset interrupted partial track cleanly
+                    item.status = "queued";
+                    item.percent = 0;
+                    item.speed = "0 B/s";
+                    item.eta = "--:--";
+                    job.status = "paused";
+                    job.currentSpeed = "0 B/s";
+                    job.stageLabel = "Paused at Song " + (pos + 1) + " of " + job.items.size() + " (" + item.title + ")";
+                    broadcastJob(job);
+                    return;
+                }
+
                 evictOldAutoSavedCache(job, item.index);
+                job.currentIndex = pos + 1;
                 updateJobOverallPercent(job);
                 broadcastJob(job);
             }
 
-            if (!job.cancelled) {
-                boolean anySuccess = false;
-                int okCount = 0;
-                for (TrackEntry t : job.items) {
-                    if ("completed".equals(t.status)) {
-                        anySuccess = true;
-                        okCount++;
-                    }
-                }
-                job.status = anySuccess ? "completed" : "error";
-                job.overallPercent = 100;
-                job.currentSpeed = "0 B/s";
-                job.stageLabel = anySuccess
-                        ? "Batch complete: " + okCount + "/" + job.items.size() + " ready"
-                        : "Batch finished with errors";
-                if (!anySuccess && job.items.size() > 0 && job.items.get(0).error != null) {
-                    job.error = job.items.get(0).error;
-                }
-                broadcastJob(job);
+            if (job.paused || job.cancelled) {
+                return;
             }
+
+            boolean anySuccess = false;
+            int okCount = 0;
+            int serverCount = 0;
+            int phoneCount = 0;
+            int skippedCount = 0;
+            int errCount = 0;
+            for (TrackEntry t : job.items) {
+                if ("completed".equals(t.status)) {
+                    anySuccess = true;
+                    okCount++;
+                    if ("server".equals(t.pathUsed)) serverCount++;
+                    else if ("skipped".equals(t.pathUsed)) skippedCount++;
+                    else phoneCount++;
+                } else if ("error".equals(t.status)) {
+                    errCount++;
+                }
+            }
+            job.status = anySuccess ? "completed" : "error";
+            job.overallPercent = 100;
+            job.currentSpeed = "0 B/s";
+            String summary = "Queue done: " + okCount + "/" + job.items.size() + " ready ("
+                    + serverCount + " server, " + phoneCount + " phone, " + skippedCount + " skipped"
+                    + (errCount > 0 ? ", " + errCount + " failed" : "") + ")";
+            if (job.phoneOnlyRemainder && job.circuitBreakerNote != null) {
+                summary = summary + " \u00b7 " + job.circuitBreakerNote;
+            }
+            job.stageLabel = anySuccess ? summary : "Queue finished with errors";
+            if (!anySuccess && !job.items.isEmpty() && job.items.get(0).error != null) {
+                job.error = job.items.get(0).error;
+            }
+            logEngineEvent("I", summary);
+            broadcastJob(job);
         } catch (Throwable err) {
-            if (!job.cancelled) {
+            if (!job.cancelled && !job.paused) {
                 job.status = "error";
                 job.error = err.getMessage() != null ? err.getMessage() : "Extraction failed";
                 job.stageLabel = job.error;
                 broadcastJob(job);
             }
         } finally {
-            scheduleCleanup(job.jobId);
+            if (!job.paused) {
+                scheduleCleanup(job.jobId);
+            }
         }
     }
 
-    private void processTrackItem(BatchJob job, TrackEntry item, int pos, int total) {
-        try {
-            item.status = "downloading";
-            item.percent = 0;
-            item.speed = "Resolving...";
-            item.eta = "--:--";
-            job.stageLabel = "Resolving " + (pos + 1) + "/" + total + ": " + item.title;
-            broadcastJob(job);
+    private boolean processTrackItem(
+            BatchJob job,
+            TrackEntry item,
+            int pos,
+            int total,
+            String[] serverCfg) {
+        final long trackStartMs = System.currentTimeMillis();
+        final int songNum = pos + 1;
+        String serverFailureReason = null;
 
-            final boolean wantOpus = "opus".equals(job.format);
-            AudioStreamCandidate stream = resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies, null);
-            if (stream == null) {
-                item.status = "error";
-                item.error = "Unable to extract playable audio stream via InnerTube (ANDROID_VR) or YTMate mirrors. Optional cookies may be required if age-restricted or bot-gated.";
-                return;
+        try {
+            // 1. Skip already-downloaded track cleanly in place
+            String existingName = findAlreadyDownloadedFile(item.title, job);
+            if (existingName != null) {
+                item.status = "completed";
+                item.percent = 100;
+                item.speed = "0 B/s";
+                item.eta = "00:00";
+                item.fileName = existingName;
+                item.autoSaved = true;
+                item.alreadyDownloaded = true;
+                item.pathUsed = "skipped";
+                item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
+                job.stageLabel = formatSongStage(songNum, total, item.title, 100, "skipped");
+                logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" path=skipped (" + item.durationMs + "ms)");
+                return true;
             }
 
-            String rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
-            File rawFile = new File(job.workDir, String.format(Locale.US, "%03d_raw.%s", item.index, rawExt));
-            stream = downloadStreamWithProgress(job, item, stream, rawFile, wantOpus);
-            if (job.cancelled) return;
-            rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
+            File rawFile = null;
+            String rawExt = null;
+            String pathUsed = "phone";
+            boolean resolvedFromServer = false;
+
+            // 2. Server-First attempt (direct internet, no VPN assumed) unless 3 consecutive failures tripped circuit breaker
+            boolean hasServer = serverCfg != null && serverCfg[0] != null && !serverCfg[0].isEmpty();
+            if (hasServer && !job.phoneOnlyRemainder) {
+                pathUsed = "server";
+                item.status = "downloading";
+                item.pathUsed = "server";
+                item.percent = 5;
+                item.speed = "Server...";
+                item.eta = "--:--";
+                job.stageLabel = formatSongStage(songNum, total, item.title, 5, "server");
+                broadcastJob(job);
+
+                File serverTmp = new File(job.workDir, String.format(Locale.US, "%03d_srv.tmp", item.index));
+                String[] srvOutcome = tryConvertViaConfiguredServer(job, item, serverTmp, serverCfg, songNum, total);
+                if (job.paused || job.cancelled) {
+                    if (serverTmp.exists()) serverTmp.delete();
+                    return false;
+                }
+                if ("true".equals(srvOutcome[0])) {
+                    String detectedFmt = srvOutcome[1] != null && !srvOutcome[1].isEmpty() ? srvOutcome[1] : job.format;
+                    File renamedRaw = new File(job.workDir, String.format(Locale.US, "%03d_srv.%s", item.index, detectedFmt));
+                    if (serverTmp.renameTo(renamedRaw)) {
+                        rawFile = renamedRaw;
+                    } else {
+                        rawFile = serverTmp;
+                    }
+                    rawExt = detectedFmt;
+                    resolvedFromServer = true;
+                    job.consecutiveServerFailures = 0;
+                    logEngineEvent("I", "Track #" + item.index + " server-first succeeded fmt=" + detectedFmt + " bytes=" + rawFile.length());
+                } else {
+                    if (serverTmp.exists()) serverTmp.delete();
+                    serverFailureReason = srvOutcome[2] != null && !srvOutcome[2].isEmpty()
+                            ? srvOutcome[2]
+                            : "Server conversion failed";
+                    item.serverFailureReason = serverFailureReason;
+                    job.consecutiveServerFailures++;
+                    logEngineEvent("W", "Track #" + item.index + " server failed (" + job.consecutiveServerFailures + "/"
+                            + SERVER_CONSECUTIVE_FAILURE_LIMIT + "): " + serverFailureReason);
+                    if (job.consecutiveServerFailures >= SERVER_CONSECUTIVE_FAILURE_LIMIT) {
+                        job.phoneOnlyRemainder = true;
+                        job.circuitBreakerNote = "Server failed 3 songs in a row \u2014 using phone-only engine for remaining tracks.";
+                        logEngineEvent("W", job.circuitBreakerNote);
+                    }
+                }
+            }
+
+            // 3. Automatic On-Phone Fallback (or primary when no server / phone-only remainder)
+            boolean isMp3Stream = "mp3".equals(rawExt);
+            boolean isMp4Stream = "m4a".equals(rawExt) || "mp4".equals(rawExt);
+            boolean isWebmOpusStream = "opus".equals(rawExt) || "webm".equals(rawExt);
+
+            if (!resolvedFromServer) {
+                pathUsed = "phone";
+                item.pathUsed = "phone";
+                item.status = "downloading";
+                item.percent = 0;
+                item.speed = serverFailureReason != null ? "Fallback..." : "Resolving...";
+                item.eta = "--:--";
+                job.stageLabel = formatSongStage(songNum, total, item.title, 0, "phone");
+                broadcastJob(job);
+
+                final boolean wantOpus = "opus".equals(job.format);
+                AudioStreamCandidate stream = resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies, null);
+                if (job.paused || job.cancelled) return false;
+                if (stream == null) {
+                    item.status = "error";
+                    item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
+                    item.error = (serverFailureReason != null ? "Server failed (" + serverFailureReason + "); " : "")
+                            + "On-phone engine could not resolve playable audio stream.";
+                    logEngineEvent("E", "Track #" + item.index + " \"" + item.title + "\" path=phone FAILED (" + item.durationMs + "ms): " + item.error);
+                    return true;
+                }
+
+                rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
+                rawFile = new File(job.workDir, String.format(Locale.US, "%03d_raw.%s", item.index, rawExt));
+                stream = downloadStreamWithProgress(job, item, stream, rawFile, wantOpus, songNum, total);
+                if (job.paused || job.cancelled) {
+                    if (rawFile.exists()) rawFile.delete();
+                    return false;
+                }
+                rawExt = stream.isMp3Audio ? "mp3" : (stream.isWebmOpus ? "webm" : "m4a");
+                isMp3Stream = stream.isMp3Audio;
+                isMp4Stream = stream.isMp4Audio;
+                isWebmOpusStream = stream.isWebmOpus;
+            }
+
+            // Verify raw/downloaded bytes are real audio (minimum size + valid audio header)
+            String headerErr = verifyAudioFileHeaderAndSize(rawFile);
+            if (headerErr != null) {
+                if (rawFile != null && rawFile.exists()) rawFile.delete();
+                throw new IOException(headerErr);
+            }
 
             item.status = "converting";
-            item.percent = 100;
+            item.pathUsed = pathUsed;
+            item.percent = 95;
             item.speed = "0 B/s";
-            item.eta = "00:00";
+            item.eta = "00:01";
+            job.stageLabel = formatSongStage(songNum, total, item.title, 95, pathUsed);
+            broadcastJob(job);
 
             String targetExt;
             String mimeType;
             File finalFile;
 
-            if ("wav".equals(job.format)) {
-                job.stageLabel = "Converting " + item.title + " to WAV...";
-                broadcastJob(job);
+            if ("wav".equals(job.format) && !"wav".equals(rawExt)) {
                 File wavFile = new File(job.workDir, String.format(Locale.US, "%03d_out.wav", item.index));
                 if (decodeToWav(rawFile, wavFile)) {
                     rawFile.delete();
@@ -1045,28 +1380,40 @@ public class SkytunesYtDlpEngine {
                 } else {
                     finalFile = rawFile;
                     targetExt = rawExt;
-                    mimeType = stream.isMp3Audio ? "audio/mpeg" : (stream.isWebmOpus ? "audio/webm" : "audio/mp4");
+                    mimeType = isMp3Stream ? "audio/mpeg" : (isWebmOpusStream ? "audio/webm" : "audio/mp4");
                 }
-            } else if ("mp3".equals(job.format) && stream.isMp3Audio) {
+            } else if ("mp3".equals(job.format) && isMp3Stream) {
                 targetExt = "mp3";
                 mimeType = "audio/mpeg";
                 finalFile = rawFile;
-            } else if ("opus".equals(job.format) && stream.isWebmOpus) {
+            } else if ("opus".equals(job.format) && isWebmOpusStream) {
                 targetExt = "opus";
                 mimeType = "audio/webm";
                 finalFile = rawFile;
+            } else if ("wav".equals(rawExt)) {
+                targetExt = "wav";
+                mimeType = "audio/wav";
+                finalFile = rawFile;
+            } else if ("flac".equals(rawExt)) {
+                targetExt = "flac";
+                mimeType = "audio/flac";
+                finalFile = rawFile;
             } else {
-                job.stageLabel = "Packaging " + item.title + " (" + rawExt.toUpperCase(Locale.US) + ")...";
-                broadcastJob(job);
                 File m4aFile = new File(job.workDir, String.format(Locale.US, "%03d_out.m4a", item.index));
-                if (stream.isMp4Audio && remuxToM4a(rawFile, m4aFile)) {
+                if (isMp4Stream && remuxToM4a(rawFile, m4aFile)) {
                     rawFile.delete();
                     finalFile = m4aFile;
                 } else {
                     finalFile = rawFile;
                 }
-                targetExt = stream.isMp3Audio ? "mp3" : (stream.isMp4Audio ? "m4a" : rawExt);
-                mimeType = stream.isMp3Audio ? "audio/mpeg" : (stream.isMp4Audio ? "audio/mp4" : "audio/webm");
+                targetExt = isMp3Stream ? "mp3" : (isMp4Stream ? "m4a" : rawExt);
+                mimeType = isMp3Stream ? "audio/mpeg" : (isMp4Stream ? "audio/mp4" : "audio/webm");
+            }
+
+            String finalCheckErr = verifyAudioFileHeaderAndSize(finalFile);
+            if (finalCheckErr != null) {
+                if (finalFile.exists()) finalFile.delete();
+                throw new IOException(finalCheckErr);
             }
 
             String cleanName = sanitizeFilename(item.title, targetExt);
@@ -1077,7 +1424,6 @@ public class SkytunesYtDlpEngine {
 
             if ("google-drive".equals(job.destination) && job.accessToken != null && !job.accessToken.isEmpty()) {
                 item.status = "uploading";
-                job.stageLabel = "Uploading " + cleanName + " to Google Drive...";
                 broadcastJob(job);
                 try {
                     String[] driveRes = uploadFileToGoogleDrive(
@@ -1094,14 +1440,23 @@ public class SkytunesYtDlpEngine {
                 item.autoSaved = saveFileToDownloadsSkytunes(finalFile, cleanName, mimeType);
                 item.status = "completed";
                 item.percent = 100;
-                String destLabel = SkytunesAutoSaveHelper.getActiveFolderLabel(context);
-                job.stageLabel = item.autoSaved
-                        ? ("Saved " + cleanName + " to " + destLabel)
-                        : ("Converted " + cleanName);
+                job.stageLabel = formatSongStage(songNum, total, item.title, 100, pathUsed);
             }
+            item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
+            logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" path=" + pathUsed
+                    + " status=" + item.status + " time=" + item.durationMs + "ms"
+                    + (serverFailureReason != null ? " serverFailure=\"" + serverFailureReason + "\"" : ""));
+            return true;
+        } catch (PausedByUserException pausedErr) {
+            return false;
         } catch (Throwable err) {
+            if (job.paused || job.cancelled) return false;
             item.status = "error";
+            item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
             item.error = err.getMessage() != null ? err.getMessage() : "Extraction failed";
+            logEngineEvent("E", "Track #" + item.index + " \"" + item.title + "\" path=" + item.pathUsed
+                    + " ERROR (" + item.durationMs + "ms): " + item.error);
+            return true;
         }
     }
 
@@ -1255,7 +1610,9 @@ public class SkytunesYtDlpEngine {
             TrackEntry item,
             AudioStreamCandidate initialStream,
             File destFile,
-            boolean wantOpus) throws IOException {
+            boolean wantOpus,
+            int songNum,
+            int totalSongs) throws IOException {
         final long chunkSize = CONVERTER_CHUNK_SIZE_BYTES;
         AudioStreamCandidate currentStream = initialStream;
         FileOutputStream fos = new FileOutputStream(destFile, false);
@@ -1270,6 +1627,9 @@ public class SkytunesYtDlpEngine {
 
         try {
             while (true) {
+                if (job.paused) {
+                    throw new PausedByUserException();
+                }
                 if (job.cancelled) {
                     throw new IOException("Cancelled by user");
                 }
@@ -1312,6 +1672,9 @@ public class SkytunesYtDlpEngine {
                         Thread.sleep(backoffMs);
                     } catch (InterruptedException ignored) {
                     }
+                    if (job.paused) {
+                        throw new PausedByUserException();
+                    }
                     if (job.cancelled) {
                         throw new IOException("Cancelled by user");
                     }
@@ -1328,7 +1691,6 @@ public class SkytunesYtDlpEngine {
                         boolean sameContainer = isSameContainerMime(currentStream.mimeType, refreshed.mimeType);
                         currentStream = refreshed;
                         if (!sameContainer && bytesReadTotal > 0L) {
-                            // Container MIME changed on fallback client: truncate & restart cleanly from byte 0
                             try {
                                 fos.close();
                             } catch (IOException ignored) {
@@ -1383,6 +1745,9 @@ public class SkytunesYtDlpEngine {
                 try {
                     int n;
                     while ((n = in.read(buf)) != -1) {
+                        if (job.paused) {
+                            throw new PausedByUserException();
+                        }
                         if (job.cancelled) {
                             throw new IOException("Cancelled by user");
                         }
@@ -1398,13 +1763,14 @@ public class SkytunesYtDlpEngine {
                             item.speed = formatBytesPerSec(bps);
                             job.currentSpeed = item.speed;
                             if (totalBytes > 0) {
-                                item.percent = Math.min(99.0, (bytesReadTotal * 100.0) / totalBytes);
+                                item.percent = Math.min(94.0, (bytesReadTotal * 94.0) / totalBytes);
                                 long remBytes = Math.max(0L, totalBytes - bytesReadTotal);
                                 long etaSec = bps > 10 ? (long) (remBytes / bps) : 0L;
                                 item.eta = String.format(Locale.US, "%02d:%02d", etaSec / 60, etaSec % 60);
                             } else {
                                 item.percent = Math.min(90.0, item.percent + 2.0);
                             }
+                            job.stageLabel = formatSongStage(songNum, totalSongs, item.title, item.percent, "phone");
                             updateJobOverallPercent(job);
                             broadcastJob(job);
                         }
@@ -1422,7 +1788,7 @@ public class SkytunesYtDlpEngine {
                 if (totalBytes > 0L && bytesReadTotal >= totalBytes) break;
             }
             fos.flush();
-            item.percent = 100;
+            item.percent = 94;
             return currentStream;
         } finally {
             try {
@@ -3004,6 +3370,655 @@ public class SkytunesYtDlpEngine {
         }
     }
 
+    private SecretKey getOrCreateServerCfgAesKey() throws Exception {
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                if (ks.containsAlias(SERVER_CFG_KEYSTORE_ALIAS)) {
+                    SecretKey existing = (SecretKey) ks.getKey(SERVER_CFG_KEYSTORE_ALIAS, null);
+                    if (existing != null) return existing;
+                }
+                KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                kg.init(new KeyGenParameterSpec.Builder(
+                        SERVER_CFG_KEYSTORE_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build());
+                return kg.generateKey();
+            } catch (Throwable ignored) {
+            }
+        }
+        File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+        File keyFile = new File(baseDir, SERVER_CFG_KEY_FILE);
+        if (keyFile.exists() && keyFile.length() == 32) {
+            return new SecretKeySpec(readFileBytes(keyFile), "AES");
+        }
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        FileOutputStream fos = new FileOutputStream(keyFile, false);
+        try {
+            fos.write(raw);
+            fos.flush();
+        } finally {
+            fos.close();
+        }
+        return new SecretKeySpec(raw, "AES");
+    }
+
+    private static String validateServerEndpointUrlJava(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return null;
+        try {
+            URL u = new URL(rawUrl.trim());
+            String proto = u.getProtocol().toLowerCase(Locale.US);
+            if (!"http".equals(proto) && !"https".equals(proto)) {
+                return "Converter server URL must start with https:// or http://";
+            }
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
+            if ("169.254.169.254".equals(host) || "metadata.google.internal".equals(host)) {
+                return "Metadata host addresses are not allowed";
+            }
+            return null;
+        } catch (Throwable err) {
+            return "Enter a valid converter server URL";
+        }
+    }
+
+    private void saveEncryptedServerConfigJava(String serverUrl, String authToken, boolean keepExistingToken) {
+        synchronized (configLock) {
+            try {
+                String cleanUrl = serverUrl == null ? "" : serverUrl.trim().replaceAll("/+$", "");
+                if (cleanUrl.isEmpty()) {
+                    clearEncryptedServerConfigJava();
+                    return;
+                }
+                String finalToken = "";
+                if (authToken != null && !authToken.trim().isEmpty()) {
+                    finalToken = authToken.trim();
+                } else if (keepExistingToken) {
+                    String[] existing = loadEncryptedServerConfigJava();
+                    if (existing != null && existing.length >= 2) finalToken = existing[1];
+                }
+
+                JSONObject plain = new JSONObject();
+                plain.put("serverUrl", cleanUrl);
+                plain.put("authToken", finalToken);
+                plain.put("updatedAt", System.currentTimeMillis());
+
+                SecretKey key = getOrCreateServerCfgAesKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, key);
+                byte[] iv = cipher.getIV();
+                byte[] enc = cipher.doFinal(plain.toString().getBytes(StandardCharsets.UTF_8));
+                JSONObject wrapper = new JSONObject();
+                wrapper.put("v", 1);
+                wrapper.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
+                wrapper.put("data", Base64.encodeToString(enc, Base64.NO_WRAP));
+
+                File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+                File out = new File(baseDir, SERVER_CFG_ENC_FILE);
+                FileOutputStream fos = new FileOutputStream(out, false);
+                try {
+                    fos.write(wrapper.toString().getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                } finally {
+                    fos.close();
+                }
+            } catch (Throwable err) {
+                logEngineEvent("W", "Failed to save encrypted server endpoint: " + err.getMessage());
+            }
+        }
+    }
+
+    private String[] loadEncryptedServerConfigJava() {
+        synchronized (configLock) {
+            try {
+                File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+                File encFile = new File(baseDir, SERVER_CFG_ENC_FILE);
+                if (!encFile.exists()) return new String[]{"", ""};
+                JSONObject wrapper = new JSONObject(new String(readFileBytes(encFile), StandardCharsets.UTF_8));
+                byte[] iv = Base64.decode(wrapper.optString("iv", ""), Base64.DEFAULT);
+                byte[] data = Base64.decode(wrapper.optString("data", ""), Base64.DEFAULT);
+                if (iv.length == 0 || data.length == 0) return new String[]{"", ""};
+                SecretKey key = getOrCreateServerCfgAesKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                JSONObject plain = new JSONObject(new String(cipher.doFinal(data), StandardCharsets.UTF_8));
+                return new String[]{
+                        plain.optString("serverUrl", "").trim().replaceAll("/+$", ""),
+                        plain.optString("authToken", "").trim()
+                };
+            } catch (Throwable ignored) {
+                return new String[]{"", ""};
+            }
+        }
+    }
+
+    private void clearEncryptedServerConfigJava() {
+        synchronized (configLock) {
+            try {
+                File baseDir = context != null ? context.getFilesDir() : new File("/data/local/tmp");
+                File encFile = new File(baseDir, SERVER_CFG_ENC_FILE);
+                if (encFile.exists()) encFile.delete();
+                JSONObject cfg = readConfig();
+                if (cfg.has("relayUrl")) {
+                    cfg.remove("relayUrl");
+                    saveConfig(cfg);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private String getMaskedServerConfigJson() {
+        String[] cfg = loadEncryptedServerConfigJava();
+        String url = cfg[0] != null ? cfg[0] : "";
+        String tok = cfg[1] != null ? cfg[1] : "";
+        String masked = "";
+        if (!tok.isEmpty()) {
+            masked = tok.length() <= 4 ? "\u2022\u2022\u2022\u2022" : ("\u2022\u2022\u2022\u2022" + tok.substring(tok.length() - 4));
+        }
+        try {
+            JSONObject o = new JSONObject();
+            o.put("configured", !url.isEmpty());
+            o.put("serverUrl", url);
+            o.put("hasAuthToken", !tok.isEmpty());
+            o.put("maskedToken", masked);
+            return o.toString();
+        } catch (Throwable err) {
+            return "{\"configured\":false,\"serverUrl\":\"\",\"hasAuthToken\":false,\"maskedToken\":\"\"}";
+        }
+    }
+
+    private String testConfiguredServerConnection(String targetUrl, String token) {
+        long start = System.currentTimeMillis();
+        String cleanUrl = targetUrl == null ? "" : targetUrl.trim().replaceAll("/+$", "");
+        String err = validateServerEndpointUrlJava(cleanUrl);
+        if (cleanUrl.isEmpty() || err != null) {
+            try {
+                JSONObject bad = new JSONObject();
+                bad.put("ok", false);
+                bad.put("latencyMs", 0);
+                bad.put("message", err != null ? err : "No converter server URL configured.");
+                return bad.toString();
+            } catch (Throwable ignored) {
+                return "{\"ok\":false,\"latencyMs\":0,\"message\":\"Invalid server URL\"}";
+            }
+        }
+
+        String[] probePaths = new String[]{"/api/converter/version", "/api/health", ""};
+        for (String suffix : probePaths) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(cleanUrl + suffix).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(SERVER_CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(SERVER_CONNECT_TIMEOUT_MS);
+                if (token != null && !token.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + token);
+                    conn.setRequestProperty("X-Auth-Token", token);
+                }
+                int code = conn.getResponseCode();
+                conn.disconnect();
+                long latency = Math.max(1L, System.currentTimeMillis() - start);
+                if (code == 401 || code == 403) {
+                    JSONObject o = new JSONObject();
+                    o.put("ok", false);
+                    o.put("statusCode", code);
+                    o.put("latencyMs", latency);
+                    o.put("message", "Server rejected auth token (HTTP " + code + "). Check Auth Token.");
+                    return o.toString();
+                }
+                if (code >= 200 && code < 400) {
+                    JSONObject o = new JSONObject();
+                    o.put("ok", true);
+                    o.put("statusCode", code);
+                    o.put("latencyMs", latency);
+                    o.put("message", "Connected directly over internet (" + latency + " ms, HTTP " + code + ").");
+                    return o.toString();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        long latency = Math.max(1L, System.currentTimeMillis() - start);
+        try {
+            JSONObject fail = new JSONObject();
+            fail.put("ok", false);
+            fail.put("latencyMs", latency);
+            fail.put("message", "Server unreachable within " + SERVER_CONNECT_TIMEOUT_MS + "ms.");
+            return fail.toString();
+        } catch (Throwable ignored) {
+            return "{\"ok\":false,\"latencyMs\":0,\"message\":\"Server unreachable\"}";
+        }
+    }
+
+    private static String verifyAudioFileHeaderAndSize(File f) {
+        if (f == null || !f.exists()) return "Audio file missing";
+        long size = f.length();
+        if (size < MIN_VERIFIED_AUDIO_BYTES) {
+            return "Audio file too small (" + size + " bytes < " + MIN_VERIFIED_AUDIO_BYTES + " minimum)";
+        }
+        String fmt = detectAudioFormatFromFile(f);
+        if (fmt == null) {
+            return "Corrupt or non-audio payload (failed real-audio header verification)";
+        }
+        return null;
+    }
+
+    private static String detectAudioFormatFromFile(File f) {
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(f);
+            byte[] buf = new byte[2048];
+            int len = fis.read(buf);
+            if (len < 12) return null;
+
+            int headLen = Math.min(len, 512);
+            String headStr = new String(buf, 0, headLen, StandardCharsets.US_ASCII).trim().toLowerCase(Locale.US);
+            if (headStr.startsWith("<!doctype") || headStr.startsWith("<html")
+                    || headStr.startsWith("<head") || headStr.startsWith("<body")
+                    || headStr.startsWith("<?xml")
+                    || (headStr.startsWith("{") && (headStr.contains("\"error\"") || headStr.contains("\"message\"")))) {
+                return null;
+            }
+
+            if (buf[0] == 'I' && buf[1] == 'D' && buf[2] == '3') return "mp3";
+            if (buf[4] == 'f' && buf[5] == 't' && buf[6] == 'y' && buf[7] == 'p') return "m4a";
+            if (buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F'
+                    && buf[8] == 'W' && buf[9] == 'A' && buf[10] == 'V' && buf[11] == 'E') return "wav";
+            if (buf[0] == 'f' && buf[1] == 'L' && buf[2] == 'a' && buf[3] == 'C') return "flac";
+            if (buf[0] == 'O' && buf[1] == 'g' && buf[2] == 'g' && buf[3] == 'S') return "opus";
+            if ((buf[0] & 0xFF) == 0x1A && (buf[1] & 0xFF) == 0x45 && (buf[2] & 0xFF) == 0xDF && (buf[3] & 0xFF) == 0xA3) {
+                return "opus";
+            }
+            for (int i = 0; i < len - 3; i++) {
+                int b0 = buf[i] & 0xFF;
+                int b1 = buf[i + 1] & 0xFF;
+                int b2 = buf[i + 2] & 0xFF;
+                if (b0 == 0xFF && (b1 & 0xE0) == 0xE0) {
+                    int ver = (b1 >> 3) & 0x03;
+                    int layer = (b1 >> 1) & 0x03;
+                    int br = (b2 >> 4) & 0x0F;
+                    int sr = (b2 >> 2) & 0x03;
+                    if (ver != 1 && layer != 0 && br != 0 && br != 0x0F && sr != 3) {
+                        return "mp3";
+                    }
+                }
+            }
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private String findAlreadyDownloadedFile(String title, BatchJob job) {
+        if (title == null || title.trim().isEmpty()) return null;
+        String[] exts = new String[]{job.format, "mp3", "m4a", "wav", "opus", "flac"};
+        Set<String> candidateNames = new HashSet<String>();
+        for (String ext : exts) {
+            String candidate = sanitizeFilename(title, ext);
+            candidateNames.add(candidate);
+            if (job.existingFileNames.contains(candidate.toLowerCase(Locale.US))) {
+                return candidate;
+            }
+        }
+
+        if (context == null) return null;
+
+        // Check SAF custom auto-save folder
+        String customHit = SkytunesAutoSaveHelper.findExistingAudioFileInCustomFolder(context, title);
+        if (customHit != null) return customHit;
+
+        // Check public Downloads/Skytunes + MediaStore
+        if (Build.VERSION.SDK_INT >= 29) {
+            android.database.Cursor cursor = null;
+            try {
+                Class<?> downloadsClass = Class.forName("android.provider.MediaStore$Downloads");
+                Field uriField = downloadsClass.getField("EXTERNAL_CONTENT_URI");
+                Uri collection = (Uri) uriField.get(null);
+                cursor = context.getContentResolver().query(
+                        collection,
+                        new String[]{"_display_name", "_size"},
+                        "relative_path LIKE ?",
+                        new String[]{"%Skytunes%"},
+                        null);
+                if (cursor != null) {
+                    while (cursor.moveToNext()) {
+                        String disp = cursor.getString(0);
+                        long sz = cursor.getLong(1);
+                        if (disp != null && sz >= MIN_VERIFIED_AUDIO_BYTES) {
+                            for (String cName : candidateNames) {
+                                if (cName.equalsIgnoreCase(disp)) {
+                                    return disp;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (cursor != null) {
+                    try {
+                        cursor.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        File pubDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Skytunes");
+        if (pubDir.exists() && pubDir.isDirectory()) {
+            for (String cName : candidateNames) {
+                File f = new File(pubDir, cName);
+                if (f.exists() && verifyAudioFileHeaderAndSize(f) == null) {
+                    return cName;
+                }
+            }
+        }
+        return null;
+    }
+
+    private String[] tryConvertViaConfiguredServer(
+            BatchJob job,
+            TrackEntry item,
+            File destFile,
+            String[] serverCfg,
+            int songNum,
+            int totalSongs) {
+        String serverUrl = serverCfg[0] == null ? "" : serverCfg[0].trim().replaceAll("/+$", "");
+        String token = serverCfg[1] == null ? "" : serverCfg[1].trim();
+        if (serverUrl.isEmpty()) {
+            return new String[]{"false", "", "No converter server configured"};
+        }
+
+        final long startMs = System.currentTimeMillis();
+        try {
+            // Mode A: SkyTunes backend (/api/converter/jobs + poll + file download)
+            boolean looksDirect = serverUrl.endsWith("/convert") || serverUrl.endsWith("/extract") || serverUrl.endsWith("/download");
+            if (!looksDirect) {
+                JSONObject jobPayload = new JSONObject();
+                jobPayload.put("url", item.url);
+                jobPayload.put("format", job.format);
+                jobPayload.put("bitrate", job.bitrate);
+                jobPayload.put("destination", "direct-download");
+                jobPayload.put("embedMetadata", job.embedMetadata);
+                jobPayload.put("normalizeAudio", job.normalizeAudio);
+
+                HttpURLConnection startConn = (HttpURLConnection) new URL(serverUrl + "/api/converter/jobs").openConnection();
+                startConn.setInstanceFollowRedirects(true);
+                startConn.setRequestMethod("POST");
+                startConn.setConnectTimeout(SERVER_CONNECT_TIMEOUT_MS);
+                startConn.setReadTimeout(SERVER_READ_TIMEOUT_MS);
+                startConn.setRequestProperty("Content-Type", "application/json");
+                if (!token.isEmpty()) {
+                    startConn.setRequestProperty("Authorization", "Bearer " + token);
+                    startConn.setRequestProperty("X-Auth-Token", token);
+                }
+                startConn.setDoOutput(true);
+                startConn.getOutputStream().write(jobPayload.toString().getBytes(StandardCharsets.UTF_8));
+                int code = startConn.getResponseCode();
+                String respTxt = new String(readStreamSafe(startConn), StandardCharsets.UTF_8);
+                startConn.disconnect();
+
+                if (code == 401 || code == 403 || code >= 500 || isBotOrBlockedText(respTxt)) {
+                    return new String[]{"false", "", "Server returned HTTP " + code + " / blocked"};
+                }
+                if (code >= 200 && code < 300 && respTxt.trim().startsWith("{")) {
+                    JSONObject created = new JSONObject(respTxt);
+                    String remoteJobId = created.optString("jobId", "");
+                    if (!remoteJobId.isEmpty()) {
+                        long lastProgressAt = System.currentTimeMillis();
+                        double lastPct = -1;
+                        String dlPath = null;
+                        while (true) {
+                            if (job.paused) throw new PausedByUserException();
+                            if (job.cancelled) return new String[]{"false", "", "Cancelled"};
+                            long now = System.currentTimeMillis();
+                            if (lastPct <= 0 && now - startMs > SERVER_START_TIMEOUT_MS) {
+                                return new String[]{"false", "", "Server start timeout (>10s)"};
+                            }
+                            if (now - lastProgressAt > SERVER_STALL_TIMEOUT_MS) {
+                                return new String[]{"false", "", "Server conversion stalled (>12s)"};
+                            }
+                            if (now - startMs > SERVER_OVERALL_TIMEOUT_MS) {
+                                return new String[]{"false", "", "Server overall timeout (>45s)"};
+                            }
+
+                            HttpURLConnection pollConn = (HttpURLConnection) new URL(
+                                    serverUrl + "/api/converter/jobs/" + URLEncoder.encode(remoteJobId, "UTF-8")).openConnection();
+                            pollConn.setConnectTimeout(SERVER_CONNECT_TIMEOUT_MS);
+                            pollConn.setReadTimeout(SERVER_READ_TIMEOUT_MS);
+                            if (!token.isEmpty()) {
+                                pollConn.setRequestProperty("Authorization", "Bearer " + token);
+                                pollConn.setRequestProperty("X-Auth-Token", token);
+                            }
+                            int pCode = pollConn.getResponseCode();
+                            String pTxt = new String(readStreamSafe(pollConn), StandardCharsets.UTF_8);
+                            pollConn.disconnect();
+                            if (pCode == 401 || pCode == 403 || pCode >= 500) {
+                                return new String[]{"false", "", "Server poll HTTP " + pCode};
+                            }
+                            if (pCode >= 200 && pCode < 300 && pTxt.trim().startsWith("{")) {
+                                JSONObject pObj = new JSONObject(pTxt);
+                                JSONArray pItems = pObj.optJSONArray("items");
+                                JSONObject first = pItems != null && pItems.length() > 0 ? pItems.optJSONObject(0) : null;
+                                if (first != null) {
+                                    double pct = first.optDouble("percent", 0);
+                                    if (pct > lastPct) {
+                                        lastPct = pct;
+                                        lastProgressAt = System.currentTimeMillis();
+                                        item.percent = Math.min(85, pct * 0.85);
+                                        item.speed = first.optString("speed", "Server");
+                                        job.currentSpeed = item.speed;
+                                        job.stageLabel = formatSongStage(songNum, totalSongs, item.title, item.percent, "server");
+                                        broadcastJob(job);
+                                    }
+                                    String st = first.optString("status", "");
+                                    if ("error".equals(st)) {
+                                        return new String[]{"false", "", first.optString("error", "Server item error")};
+                                    }
+                                    if ("completed".equals(st)) {
+                                        dlPath = first.optString("downloadReadyUrl", "");
+                                        break;
+                                    }
+                                } else if ("error".equals(pObj.optString("status", ""))) {
+                                    return new String[]{"false", "", pObj.optString("error", "Server error")};
+                                }
+                            }
+                            Thread.sleep(550L);
+                        }
+                        if (dlPath == null || dlPath.isEmpty()) {
+                            return new String[]{"false", "", "Server finished without download link"};
+                        }
+                        String fullDlUrl = dlPath.startsWith("http") ? dlPath : (serverUrl + (dlPath.startsWith("/") ? dlPath : "/" + dlPath));
+                        String dlErr = downloadVerifiedServerAudio(job, item, fullDlUrl, token, destFile, songNum, totalSongs);
+                        if (dlErr != null) {
+                            return new String[]{"false", "", dlErr};
+                        }
+                        String detected = detectAudioFormatFromFile(destFile);
+                        return new String[]{"true", detected != null ? detected : job.format, ""};
+                    }
+                }
+            }
+
+            // Mode B: Direct Utunes-style HTTP POST endpoint
+            JSONObject directPayload = new JSONObject();
+            directPayload.put("url", item.url);
+            directPayload.put("videoUrl", item.url);
+            directPayload.put("format", job.format);
+            directPayload.put("bitrate", job.bitrate);
+
+            HttpURLConnection dirConn = (HttpURLConnection) new URL(serverUrl).openConnection();
+            dirConn.setInstanceFollowRedirects(true);
+            dirConn.setRequestMethod("POST");
+            dirConn.setConnectTimeout(SERVER_CONNECT_TIMEOUT_MS);
+            dirConn.setReadTimeout((int) SERVER_STALL_TIMEOUT_MS);
+            dirConn.setRequestProperty("Content-Type", "application/json");
+            dirConn.setRequestProperty("Accept", "audio/*, application/json, application/octet-stream");
+            if (!token.isEmpty()) {
+                dirConn.setRequestProperty("Authorization", "Bearer " + token);
+                dirConn.setRequestProperty("X-Auth-Token", token);
+            }
+            dirConn.setDoOutput(true);
+            dirConn.getOutputStream().write(directPayload.toString().getBytes(StandardCharsets.UTF_8));
+
+            int dCode = dirConn.getResponseCode();
+            String ct = dirConn.getContentType();
+            String ctLower = ct == null ? "" : ct.toLowerCase(Locale.US);
+            if (dCode < 200 || dCode >= 300) {
+                String errBody = new String(readStreamSafe(dirConn), StandardCharsets.UTF_8);
+                dirConn.disconnect();
+                return new String[]{"false", "", "Server HTTP " + dCode + (isBotOrBlockedText(errBody) ? " (bot/blocked)" : "")};
+            }
+            if (ctLower.contains("text/html")) {
+                dirConn.disconnect();
+                return new String[]{"false", "", "Server returned HTML instead of audio"};
+            }
+            if (ctLower.startsWith("audio/") || ctLower.contains("application/octet-stream")) {
+                String dlErr = writeHttpStreamToVerifiedFile(job, item, dirConn, destFile, songNum, totalSongs);
+                dirConn.disconnect();
+                if (dlErr != null) {
+                    return new String[]{"false", "", dlErr};
+                }
+                String detected = detectAudioFormatFromFile(destFile);
+                return new String[]{"true", detected != null ? detected : job.format, ""};
+            }
+
+            String jsonBody = new String(readStreamSafe(dirConn), StandardCharsets.UTF_8);
+            dirConn.disconnect();
+            if (!jsonBody.trim().startsWith("{")) {
+                return new String[]{"false", "", "Unexpected non-audio server response"};
+            }
+            JSONObject obj = new JSONObject(jsonBody);
+            if (!obj.optString("error", "").isEmpty()) {
+                return new String[]{"false", "", obj.optString("error", "Server error")};
+            }
+            String dlUrl = obj.optString("downloadUrl", "");
+            if (dlUrl.isEmpty()) dlUrl = obj.optString("download_url", "");
+            if (dlUrl.isEmpty()) dlUrl = obj.optString("fileUrl", "");
+            if (dlUrl.isEmpty()) dlUrl = obj.optString("url", "");
+            if (dlUrl.isEmpty()) {
+                return new String[]{"false", "", "Server returned no audio downloadUrl"};
+            }
+            String absDlUrl = dlUrl.startsWith("http") ? dlUrl : (serverUrl + (dlUrl.startsWith("/") ? dlUrl : "/" + dlUrl));
+            String dlErr = downloadVerifiedServerAudio(job, item, absDlUrl, token, destFile, songNum, totalSongs);
+            if (dlErr != null) {
+                return new String[]{"false", "", dlErr};
+            }
+            String detected = detectAudioFormatFromFile(destFile);
+            return new String[]{"true", detected != null ? detected : job.format, ""};
+        } catch (PausedByUserException pausedErr) {
+            return new String[]{"false", "", "Paused"};
+        } catch (Throwable err) {
+            String msg = err.getMessage() != null ? err.getMessage() : "Server error";
+            return new String[]{"false", "", msg};
+        }
+    }
+
+    private String downloadVerifiedServerAudio(
+            BatchJob job,
+            TrackEntry item,
+            String audioUrl,
+            String token,
+            File destFile,
+            int songNum,
+            int totalSongs) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(audioUrl).openConnection();
+        conn.setInstanceFollowRedirects(true);
+        conn.setConnectTimeout(SERVER_CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout((int) SERVER_STALL_TIMEOUT_MS);
+        conn.setRequestProperty("Accept", "*/*");
+        if (token != null && !token.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            conn.setRequestProperty("X-Auth-Token", token);
+        }
+        int code = conn.getResponseCode();
+        String ct = conn.getContentType();
+        if (code < 200 || code >= 300) {
+            conn.disconnect();
+            return "Server download returned HTTP " + code;
+        }
+        if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+            conn.disconnect();
+            return "Server returned HTML page instead of audio";
+        }
+        String err = writeHttpStreamToVerifiedFile(job, item, conn, destFile, songNum, totalSongs);
+        conn.disconnect();
+        return err;
+    }
+
+    private String writeHttpStreamToVerifiedFile(
+            BatchJob job,
+            TrackEntry item,
+            HttpURLConnection conn,
+            File destFile,
+            int songNum,
+            int totalSongs) throws IOException {
+        long totalBytes = conn.getContentLength();
+        long bytesRead = 0L;
+        long startNs = System.nanoTime();
+        long lastEmitMs = 0L;
+        InputStream in = new BufferedInputStream(conn.getInputStream());
+        FileOutputStream fos = new FileOutputStream(destFile, false);
+        byte[] buf = new byte[32768];
+        try {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (job.paused) {
+                    throw new PausedByUserException();
+                }
+                if (job.cancelled) {
+                    return "Cancelled";
+                }
+                fos.write(buf, 0, n);
+                bytesRead += n;
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastEmitMs >= 180L) {
+                    lastEmitMs = nowMs;
+                    double elapsedSec = Math.max(0.08, (System.nanoTime() - startNs) / 1_000_000_000.0);
+                    double bps = bytesRead / elapsedSec;
+                    item.speed = formatBytesPerSec(bps);
+                    job.currentSpeed = item.speed;
+                    if (totalBytes > 0) {
+                        item.percent = Math.min(94.0, 20.0 + (bytesRead * 74.0) / totalBytes);
+                    } else {
+                        item.percent = Math.min(90.0, item.percent + 2.0);
+                    }
+                    job.stageLabel = formatSongStage(songNum, totalSongs, item.title, item.percent, "server");
+                    updateJobOverallPercent(job);
+                    broadcastJob(job);
+                }
+            }
+            fos.flush();
+        } finally {
+            try {
+                in.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                fos.close();
+            } catch (IOException ignored) {
+            }
+        }
+        return verifyAudioFileHeaderAndSize(destFile);
+    }
+
+    private static boolean isBotOrBlockedText(String text) {
+        if (text == null || text.isEmpty()) return false;
+        String lower = text.toLowerCase(Locale.US);
+        return lower.contains("not a bot") || lower.contains("login_required")
+                || lower.contains("403") || lower.contains("bot")
+                || lower.contains("forbidden") || lower.contains("captcha");
+    }
+
     private static void logEngineEvent(String level, String msg) {
         try {
             if ("E".equals(level)) {
@@ -3337,8 +4352,8 @@ public class SkytunesYtDlpEngine {
         sb.append("Content-Type: application/json; charset=utf-8\r\n");
         sb.append("Content-Length: ").append(bytes.length).append("\r\n");
         sb.append("Access-Control-Allow-Origin: *\r\n");
-        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-        sb.append("Access-Control-Allow-Headers: Range, Content-Type, Authorization\r\n");
+        sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n");
+        sb.append("Access-Control-Allow-Headers: Range, Content-Type, Authorization, X-Auth-Token\r\n");
         sb.append("Cache-Control: no-store\r\n");
         sb.append("Connection: close\r\n\r\n");
         out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));

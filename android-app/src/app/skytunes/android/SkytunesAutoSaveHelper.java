@@ -153,6 +153,69 @@ public final class SkytunesAutoSaveHelper {
         }
     }
 
+    public static String findExistingAudioFileInCustomFolder(Context context, String baseTitle) {
+        if (context == null || Build.VERSION.SDK_INT < 21 || baseTitle == null || baseTitle.trim().isEmpty()) {
+            return null;
+        }
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String rawUri = prefs.getString(KEY_TREE_URI, "");
+        if (rawUri == null || rawUri.trim().isEmpty()) return null;
+
+        String normTarget = sanitizeTitleBase(baseTitle).toLowerCase(java.util.Locale.US);
+        if (normTarget.isEmpty()) return null;
+
+        android.database.Cursor cursor = null;
+        try {
+            Uri treeUri = Uri.parse(rawUri);
+            String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+            ContentResolver resolver = context.getContentResolver();
+            cursor = resolver.query(
+                    childrenUri,
+                    new String[]{"_display_name", "_size"},
+                    null,
+                    null,
+                    null);
+            if (cursor == null) return null;
+            int nameIdx = cursor.getColumnIndex("_display_name");
+            int sizeIdx = cursor.getColumnIndex("_size");
+            while (cursor.moveToNext()) {
+                String name = nameIdx >= 0 ? cursor.getString(nameIdx) : null;
+                long size = sizeIdx >= 0 ? cursor.getLong(sizeIdx) : 0L;
+                if (name == null || size < 4096L) continue;
+                int dot = name.lastIndexOf('.');
+                if (dot <= 0) continue;
+                String stem = name.substring(0, dot).trim().toLowerCase(java.util.Locale.US);
+                String ext = name.substring(dot + 1).trim().toLowerCase(java.util.Locale.US);
+                boolean audioExt = "mp3".equals(ext) || "m4a".equals(ext) || "wav".equals(ext)
+                        || "opus".equals(ext) || "flac".equals(ext) || "ogg".equals(ext);
+                if (audioExt && stem.equals(normTarget)) {
+                    return name;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String sanitizeTitleBase(String title) {
+        if (title == null) return "";
+        String clean = title
+                .replaceAll("[<>:\"/\\\\|?*\\x00-\\x1f]", "")
+                .replaceAll("^\\.+", "")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (clean.length() > 110) clean = clean.substring(0, 110).trim();
+        return clean;
+    }
+
     private static String sanitizeName(String fileName) {
         if (fileName == null || fileName.trim().isEmpty()) return "skytunes-track.mp3";
         String cleaned = fileName.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1f]", "_").trim();

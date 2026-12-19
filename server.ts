@@ -43,17 +43,27 @@ import {
   getEngineState,
   inspectMediaSource,
   pickTempInputExtension,
-  refreshYouTubeEngineSignatures,
   resolveTrackPlayableSource,
   saveEncryptedCookies,
   transcodeWithFfmpeg,
   youtubeApiKeyPool,
 } from './src/server/youtubeEngine.ts';
 import {
+  convertTrackWithYtDlp,
+  ensureYtDlpInitialized,
+  getYtDlpSnapshotFast,
+  inspectUrlWithYtDlp,
+  triggerLazyInitAndAutoUpdate,
+  updateYtDlpNow,
+  verifyPlayableAudioFileOnDisk,
+} from './src/server/ytDlpEngine.ts';
+import {
   buildArtworkImageUrl,
 } from './src/utils/artworkEngine.ts';
 import {
-  readCachedArtworkBytes,
+  getServerArtworkCacheStats,
+  normalizeServerArtworkSize,
+  readSizedArtworkBytes,
   resolveAndCacheArtwork,
 } from './src/server/artworkService.ts';
 import {
@@ -76,6 +86,7 @@ import type {
   YtDlpBitrate,
   YtDlpBatchJob,
   YtDlpFormat,
+  YtDlpTrackItem,
 } from './src/types/skytunes.ts';
 
 dotenv.config();
@@ -496,28 +507,58 @@ async function runConversionJob(
       job.consecutiveServerFailures = 0;
       job.phoneOnlyRemainder = false;
       job.circuitBreakerNote = undefined;
-      job.stageLabel = 'Resolving public media link with YTMate Engine...';
+      job.stageLabel = 'Resolving public media link with yt-dlp...';
       broadcastJobUpdate(record);
 
-      const inspected = await inspectMediaSource(job.sourceUrl, options.cookies);
-      if (record.cancelled) return;
-      if (record.paused) {
-        job.status = 'paused';
-        job.currentSpeed = 'Paused';
-        job.stageLabel = 'Paused before queue started';
-        broadcastJobUpdate(record);
-        return;
-      }
+      if (job.items.length === 0) {
+        let inspected: { title: string; isPlaylist: boolean; entries: YtDlpTrackItem[] } | null = null;
+        try {
+          inspected = await inspectUrlWithYtDlp(job.sourceUrl, options.cookies);
+        } catch (ytInspectErr) {
+          console.warn(
+            `[Skytunes][converter] yt-dlp inspect failed (${ytInspectErr instanceof Error ? ytInspectErr.message : String(ytInspectErr)}), trying YTMate fallback inspect...`
+          );
+          try {
+            inspected = await inspectMediaSource(job.sourceUrl, options.cookies);
+          } catch {
+            // If both inspectors fail on a single URL, still run a single track item through
+            // yt-dlp -> YTMate fallback so per-song engine logging and honest errors fire cleanly.
+            inspected = {
+              title: 'Track 1',
+              isPlaylist: false,
+              entries: [
+                {
+                  index: 1,
+                  title: 'Track 1',
+                  url: job.sourceUrl,
+                  status: 'queued',
+                  percent: 0,
+                  speed: '0 B/s',
+                  eta: '--:--',
+                },
+              ],
+            };
+          }
+        }
+        if (record.cancelled) return;
+        if (record.paused) {
+          job.status = 'paused';
+          job.currentSpeed = 'Paused';
+          job.stageLabel = 'Paused before queue started';
+          broadcastJobUpdate(record);
+          return;
+        }
 
-      if (inspected.entries.length === 0) {
-        throw new Error('No playable tracks found at that URL.');
-      }
+        if (!inspected || inspected.entries.length === 0) {
+          throw new Error('No playable tracks found at that URL.');
+        }
 
-      job.items = inspected.entries.map((entry) => ({
-        ...entry,
-        status: 'queued',
-        percent: 0,
-      }));
+        job.items = inspected.entries.map((entry) => ({
+          ...entry,
+          status: 'queued',
+          percent: 0,
+        }));
+      }
     }
 
     job.status = 'running';
@@ -557,6 +598,7 @@ async function runConversionJob(
         item.speed = 'Skipped';
         item.eta = '00:00';
         item.pathUsed = 'skipped';
+        item.engineUsed = 'skipped';
         item.alreadyDownloaded = true;
         item.autoSaved = true;
         item.fileName = existingMatch;
@@ -655,6 +697,7 @@ async function runConversionJob(
             finalFilePath = serverDest;
             finalFormat = serverAttempt.actualFormat || job.format;
             preferredFileName = serverAttempt.fileName || '';
+            item.engineUsed = 'server';
             job.consecutiveServerFailures = 0;
           } else {
             await fsp.rm(serverDest, { force: true }).catch(() => {});
@@ -669,7 +712,8 @@ async function runConversionJob(
           }
         }
 
-        // Fallback / Primary local conversion path
+        // PRIMARY LOCAL ENGINE: yt-dlp + FFmpeg (Seal-style, self-updating)
+        let primaryFailureReason: string | undefined;
         if (!finalFilePath) {
           pathUsed = 'phone';
           item.pathUsed = 'phone';
@@ -678,7 +722,7 @@ async function runConversionJob(
           }
           item.status = 'downloading';
           item.percent = 0;
-          item.speed = 'Connecting...';
+          item.speed = 'Starting yt-dlp...';
           item.eta = '--:--';
           job.stageLabel = formatSongProgressStage({
             songNumber: songNum,
@@ -689,13 +733,135 @@ async function runConversionJob(
           });
           broadcastJobUpdate(record);
 
-          const resolved = await resolveTrackPlayableSource(
-            item.url,
-            item.title,
-            options.cookies,
-            undefined,
-            job.format
-          );
+          try {
+            const ytResult = await convertTrackWithYtDlp({
+              url: item.url,
+              workDir,
+              trackIndex: item.index,
+              format: job.format,
+              bitrate: job.bitrate,
+              embedMetadata: options.embedMetadata,
+              normalizeAudio: options.normalizeAudio,
+              cookies: options.cookies,
+              isCancelled: () => record.cancelled || record.paused,
+              onChildProcess: (proc) => {
+                record.process = proc;
+              },
+              onProgress: (upd) => {
+                if (record.cancelled || record.paused) return;
+                if (upd.stage === 'converting') {
+                  item.status = 'converting';
+                  item.percent = Math.max(item.percent, 92);
+                  item.speed = 'FFmpeg';
+                  item.eta = '00:02';
+                } else {
+                  item.status = 'downloading';
+                  if (typeof upd.percent === 'number') {
+                    item.percent = Math.min(90, Math.round(upd.percent * 0.9 * 10) / 10);
+                  }
+                  if (upd.speed) {
+                    item.speed = upd.speed;
+                    job.currentSpeed = upd.speed;
+                  }
+                  if (upd.eta) {
+                    item.eta = upd.eta;
+                  }
+                }
+                job.stageLabel = formatSongProgressStage({
+                  songNumber: songNum,
+                  totalSongs,
+                  title: item.title,
+                  percent: item.percent,
+                  pathUsed: 'phone',
+                });
+                const sum = job.items.reduce((acc, it) => acc + it.percent, 0);
+                job.overallPercent = Math.round(sum / job.items.length);
+                broadcastJobUpdate(record);
+              },
+            });
+
+            if (record.cancelled) break;
+            if (record.paused) {
+              item.status = 'queued';
+              item.percent = 0;
+              item.speed = '0 B/s';
+              item.eta = '--:--';
+              await fsp.rm(ytResult.filePath, { force: true }).catch(() => {});
+              job.currentIndex = i;
+              job.status = 'paused';
+              job.currentSpeed = 'Paused';
+              job.stageLabel = `Paused at Song ${songNum} of ${totalSongs}`;
+              broadcastJobUpdate(record);
+              return;
+            }
+
+            finalFilePath = ytResult.filePath;
+            finalFormat = ytResult.actualFormat;
+            item.engineUsed = 'yt-dlp';
+            item.engineVersion = ytResult.ytdlpVersion;
+            if (!item.durationSec && ytResult.durationSec > 0) {
+              item.durationSec = ytResult.durationSec;
+            }
+            console.log(
+              `[Skytunes][converter] Track #${item.index} "${item.title}" converted via yt-dlp v${ytResult.ytdlpVersion} (${finalFormat}, ${ytResult.durationSec.toFixed(1)}s)`
+            );
+          } catch (ytErr: unknown) {
+            if (record.cancelled) break;
+            if (record.paused) {
+              item.status = 'queued';
+              item.percent = 0;
+              item.speed = '0 B/s';
+              item.eta = '--:--';
+              job.currentIndex = i;
+              job.status = 'paused';
+              job.currentSpeed = 'Paused';
+              job.stageLabel = `Paused at Song ${songNum} of ${totalSongs}`;
+              broadcastJobUpdate(record);
+              return;
+            }
+            primaryFailureReason =
+              ytErr instanceof Error ? ytErr.message : 'yt-dlp conversion failed';
+            item.primaryFailureReason = primaryFailureReason;
+            console.warn(
+              `[Skytunes][converter] Track #${item.index} "${item.title}" yt-dlp failed (${primaryFailureReason}); trying YTMate fallback...`
+            );
+          }
+        }
+
+        // AUTOMATIC FALLBACK ONLY: existing YTMate / InnerTube converter (kept intact)
+        if (!finalFilePath) {
+          pathUsed = 'phone';
+          item.pathUsed = 'phone';
+          item.status = 'downloading';
+          item.percent = 0;
+          item.speed = 'YTMate fallback...';
+          item.eta = '--:--';
+          job.stageLabel = formatSongProgressStage({
+            songNumber: songNum,
+            totalSongs,
+            title: item.title,
+            percent: 0,
+            pathUsed: 'phone',
+          });
+          broadcastJobUpdate(record);
+
+          let resolved;
+          try {
+            resolved = await resolveTrackPlayableSource(
+              item.url,
+              item.title,
+              options.cookies,
+              undefined,
+              job.format
+            );
+          } catch (fbErr: unknown) {
+            const fbMsg = fbErr instanceof Error ? fbErr.message : 'Fallback converter failed';
+            throw new Error(
+              primaryFailureReason
+                ? `${primaryFailureReason} Fallback converter also failed (${fbMsg}).`
+                : fbMsg
+            );
+          }
           if (record.cancelled) break;
           if (record.paused) {
             item.status = 'queued';
@@ -851,15 +1017,24 @@ async function runConversionJob(
             broadcastJobUpdate(record);
             return;
           }
+
+          item.engineUsed = 'ytmate-fallback';
+          item.engineVersion = getEngineState().version;
+          console.log(
+            `[Skytunes][converter] Track #${item.index} "${item.title}" converted via ytmate-fallback v${item.engineVersion}`
+          );
         }
 
-        // Mandatory real-audio verification before exposing/saving output
-        const audioCheck = await verifyAudioFileOnDisk(finalFilePath, finalFormat);
+        // Mandatory real-audio + duration > 0 verification before exposing/saving output
+        const audioCheck = await verifyPlayableAudioFileOnDisk(finalFilePath, finalFormat);
         if (!audioCheck.ok) {
           await fsp.rm(finalFilePath, { force: true }).catch(() => {});
-          throw new Error(audioCheck.reason || 'Converted output failed real-audio validation');
+          throw new Error(audioCheck.reason || 'Converted output failed playable audio verification');
         }
         finalFormat = audioCheck.detectedFormat || finalFormat;
+        if (!item.durationSec && audioCheck.durationSec > 0) {
+          item.durationSec = audioCheck.durationSec;
+        }
 
         const cleanName = preferredFileName || sanitizeAudioFilename(item.title, finalFormat);
         const mimeType = guessAudioMimeType(cleanName);
@@ -913,11 +1088,18 @@ async function runConversionJob(
         if (!record.cancelled && !record.paused) {
           item.status = 'error';
           item.pathUsed = pathUsed;
+          if (!item.engineUsed) {
+            item.engineUsed = 'yt-dlp';
+            item.engineVersion = getYtDlpSnapshotFast().version;
+          }
           item.durationMs = Math.max(1, Date.now() - trackStartedMs);
           if (serverFailureReason) {
             item.serverFailureReason = serverFailureReason;
           }
           item.error = err instanceof Error ? err.message : 'Conversion failed';
+          console.error(
+            `[Skytunes][converter] Track #${item.index} "${item.title}" FAILED (${item.durationMs}ms): ${item.error}`
+          );
         }
       }
 
@@ -961,56 +1143,83 @@ async function createApp() {
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const ffmpegAvailable = await checkFfmpegAvailable();
+    const ytSnap = getYtDlpSnapshotFast();
     res.json({
       ok: true,
-      converterEngine: 'skytunes-engine',
+      converterEngine: 'yt-dlp',
+      ytdlpVersion: ytSnap.version,
+      ytdlpInitialized: ytSnap.initialized,
       ffmpegAvailable,
       driveFallbackKeyCount: driveApiKeyPool.size,
       youtubeFallbackKeyCount: youtubeApiKeyPool.size,
     });
   });
 
-  let cachedApkBadging:
-    | { key: string; versionName: string; versionCode: number }
-    | null = null;
+  const APK_RANGE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB chunks stay well under Cloud Run's 32 MiB HTTP response limit
+  const persistentApkReleasePath = path.join(
+    process.env.SKYTUNES_DATA_DIR?.trim() || path.join(os.homedir(), '.skytunes'),
+    'apk-release',
+    'skytunes.apk'
+  );
 
-  const readApkMeta = async () => {
-    const apkPath = path.resolve(__dirname, 'android-dist', 'skytunes.apk');
-    const manifestPath = path.resolve(__dirname, 'android-app', 'AndroidManifest.xml');
-    let versionName = '1.6.6';
-    let versionCode = 33;
-    try {
-      const manifestXml = await fsp.readFile(manifestPath, 'utf8');
-      const vcMatch = manifestXml.match(/android:versionCode="(\d+)"/);
-      const vnMatch = manifestXml.match(/android:versionName="([^"]+)"/);
-      if (vcMatch) versionCode = Number(vcMatch[1]);
-      if (vnMatch) versionName = vnMatch[1].trim();
-    } catch {
-      // fallback to defaults
-    }
+  const cachedApkBadgingMap = new Map<
+    string,
+    { key: string; versionName: string; versionCode: number }
+  >();
+
+  const inspectApkCandidate = async (
+    apkPath: string,
+    fallbackVersionName: string,
+    fallbackVersionCode: number
+  ) => {
     try {
       const stat = await fsp.stat(apkPath);
-      if (!stat.isFile() || stat.size === 0) {
-        return { available: false, apkPath, versionName, versionCode, sizeBytes: 0, updatedAt: '' };
-      }
+      if (!stat.isFile() || stat.size < 4096) return null;
       const mtimeMs = Math.floor(stat.mtimeMs);
       const cacheKey = `${apkPath}:${mtimeMs}:${stat.size}`;
-      if (cachedApkBadging && cachedApkBadging.key === cacheKey) {
-        versionName = cachedApkBadging.versionName;
-        versionCode = cachedApkBadging.versionCode;
+      let versionName = fallbackVersionName;
+      let versionCode = fallbackVersionCode;
+      const cached = cachedApkBadgingMap.get(apkPath);
+      if (cached && cached.key === cacheKey) {
+        versionName = cached.versionName;
+        versionCode = cached.versionCode;
       } else {
+        let parsed = false;
         try {
-          const { stdout } = await execFileAsync('aapt', ['dump', 'badging', apkPath], {
-            timeout: 4000,
-          });
-          const vcDump = stdout.match(/versionCode='(\d+)'/);
-          const vnDump = stdout.match(/versionName='([^']+)'/);
-          if (vcDump) versionCode = Number(vcDump[1]);
-          if (vnDump) versionName = vnDump[1].trim();
-          cachedApkBadging = { key: cacheKey, versionName, versionCode };
+          const sidecar = `${apkPath}.meta.json`;
+          const raw = JSON.parse(await fsp.readFile(sidecar, 'utf8')) as {
+            versionName?: string;
+            versionCode?: number;
+            sizeBytes?: number;
+          };
+          if (
+            raw &&
+            raw.sizeBytes === stat.size &&
+            typeof raw.versionCode === 'number' &&
+            typeof raw.versionName === 'string' &&
+            raw.versionName.trim()
+          ) {
+            versionName = raw.versionName.trim();
+            versionCode = raw.versionCode;
+            parsed = true;
+          }
         } catch {
-          // If aapt isn't available at runtime, keep AndroidManifest fallback
+          // fall through to aapt
         }
+        if (!parsed) {
+          try {
+            const { stdout } = await execFileAsync('aapt', ['dump', 'badging', apkPath], {
+              timeout: 4000,
+            });
+            const vcDump = stdout.match(/versionCode='(\d+)'/);
+            const vnDump = stdout.match(/versionName='([^']+)'/);
+            if (vcDump) versionCode = Number(vcDump[1]);
+            if (vnDump) versionName = vnDump[1].trim();
+          } catch {
+            // If aapt isn't available at runtime, keep AndroidManifest fallback
+          }
+        }
+        cachedApkBadgingMap.set(apkPath, { key: cacheKey, versionName, versionCode });
       }
       return {
         available: true,
@@ -1022,8 +1231,50 @@ async function createApp() {
         updatedAt: stat.mtime.toISOString(),
       };
     } catch {
-      return { available: false, apkPath, versionName, versionCode, sizeBytes: 0, updatedAt: '' };
+      return null;
     }
+  };
+
+  const readApkMeta = async () => {
+    const workspaceApkPath = path.resolve(__dirname, 'android-dist', 'skytunes.apk');
+    const manifestPath = path.resolve(__dirname, 'android-app', 'AndroidManifest.xml');
+    let versionName = '1.6.10';
+    let versionCode = 37;
+    try {
+      const manifestXml = await fsp.readFile(manifestPath, 'utf8');
+      const vcMatch = manifestXml.match(/android:versionCode="(\d+)"/);
+      const vnMatch = manifestXml.match(/android:versionName="([^"]+)"/);
+      if (vcMatch) versionCode = Number(vcMatch[1]);
+      if (vnMatch) versionName = vnMatch[1].trim();
+    } catch {
+      // fallback to defaults
+    }
+
+    const candidates = (
+      await Promise.all([
+        inspectApkCandidate(workspaceApkPath, versionName, versionCode),
+        inspectApkCandidate(persistentApkReleasePath, versionName, versionCode),
+      ])
+    ).filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+    if (candidates.length === 0) {
+      return {
+        available: false,
+        apkPath: workspaceApkPath,
+        versionName,
+        versionCode,
+        sizeBytes: 0,
+        mtimeMs: 0,
+        updatedAt: '',
+      };
+    }
+
+    // Prefer the highest versionCode (and newest mtime on ties) so workspace sync caps never downgrade the served APK
+    candidates.sort((a, b) => {
+      if (b.versionCode !== a.versionCode) return b.versionCode - a.versionCode;
+      return b.mtimeMs - a.mtimeMs;
+    });
+    return candidates[0];
   };
 
   app.get('/api/mobile/apk-info', async (req: Request, res: Response) => {
@@ -1052,44 +1303,387 @@ async function createApp() {
       absoluteDownloadUrl: origin ? `${origin}/api/mobile/skytunes.apk?${versionSuffix}` : undefined,
       browserUrl: origin ? `${origin}/api/mobile/install?${versionSuffix}` : `/api/mobile/install?${versionSuffix}`,
       directReachable: true,
+      supportsRange: true,
+      recommendedChunkBytes: APK_RANGE_CHUNK_BYTES,
     });
   });
 
-  // Download compiled, signed standalone Android application (.apk)
+  // Download compiled, signed standalone Android application (.apk) with full RFC 7233 Byte-Range support
   const serveAndroidApk = async (req: Request, res: Response) => {
     const meta = await readApkMeta();
     if (!meta.available) {
       res.status(404).json({ error: 'Compiled Android APK is not available yet.' });
       return;
     }
+
+    const totalSize = meta.sizeBytes;
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
     res.setHeader('Content-Disposition', `attachment; filename="Skytunes-v${meta.versionName}.apk"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Length', String(meta.sizeBytes));
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Skytunes-Apk-Size', String(totalSize));
     res.setHeader('ETag', `"skytunes-${meta.versionCode}-${meta.mtimeMs}"`);
     res.setHeader('Last-Modified', new Date(meta.mtimeMs || Date.now()).toUTCString());
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, X-Skytunes-Apk-Size, Content-Disposition'
+    );
+
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+      if (!match) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+      const startStr = match[1];
+      const endStr = match[2];
+      let start = 0;
+      let end = totalSize - 1;
+      if (startStr === '' && endStr !== '') {
+        const suffixLen = Number.parseInt(endStr, 10);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${totalSize}`);
+          res.end();
+          return;
+        }
+        start = Math.max(0, totalSize - suffixLen);
+      } else {
+        start = Number.parseInt(startStr, 10);
+        end = endStr ? Math.min(totalSize - 1, Number.parseInt(endStr, 10)) : totalSize - 1;
+      }
+
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        start >= totalSize ||
+        end < start
+      ) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+
+      const chunkLength = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(chunkLength));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(meta.apkPath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      req.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
     if (req.method === 'HEAD') {
       res.status(200).end();
       return;
     }
-    fs.createReadStream(meta.apkPath).pipe(res);
+    const stream = fs.createReadStream(meta.apkPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    req.on('close', () => stream.destroy());
+    stream.pipe(res);
   };
 
   app.get('/api/mobile/skytunes.apk', serveAndroidApk);
   app.head('/api/mobile/skytunes.apk', serveAndroidApk);
 
-  // Standalone browser APK installer page (escapes iframe sandbox download restrictions)
+  // ============================================================================
+  // SkyTunes v2.0.0-native (True Native Kotlin + Jetpack Compose + Media3 APK)
+  // Kept strictly separate from v1.6.11 routes above so v1.6.11 remains untouched
+  // ============================================================================
+  const readNativeApkMeta = async () => {
+    const candidates = [
+      path.resolve(os.homedir(), '.skytunes', 'native-apk-release', 'skytunes-v2.0.0-native.apk'),
+      path.resolve(__dirname, 'native-dist', 'skytunes-v2.0.0-native.apk'),
+    ];
+    for (const apkPath of candidates) {
+      try {
+        const stat = await fsp.stat(apkPath);
+        if (!stat.isFile() || stat.size < 1_000_000) continue;
+        let versionName = '2.0.0-native';
+        let versionCode = 40;
+        let abi = 'arm64-v8a';
+        let stack = 'Kotlin + Jetpack Compose Material 3 + Media3 ExoPlayer + SQLite + Coil + WorkManager + youtubedl-android 0.18.1';
+        try {
+          const raw = await fsp.readFile(`${apkPath}.meta.json`, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (typeof parsed.versionName === 'string' && parsed.versionName) versionName = parsed.versionName;
+          if (Number.isFinite(Number(parsed.versionCode))) versionCode = Number(parsed.versionCode);
+          if (typeof parsed.abi === 'string' && parsed.abi) abi = parsed.abi;
+          if (typeof parsed.stack === 'string' && parsed.stack) stack = parsed.stack;
+        } catch {
+          // Use defaults
+        }
+        return {
+          available: true,
+          apkPath,
+          versionName,
+          versionCode,
+          sizeBytes: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          updatedAt: new Date(stat.mtimeMs).toISOString(),
+          abi,
+          stack,
+          zeroWebView: true,
+        };
+      } catch {
+        // Try next candidate
+      }
+    }
+    return {
+      available: false,
+      apkPath: '',
+      versionName: '2.0.0-native',
+      versionCode: 40,
+      sizeBytes: 0,
+      mtimeMs: 0,
+      updatedAt: null as string | null,
+      abi: 'arm64-v8a',
+      stack: '',
+      zeroWebView: true,
+    };
+  };
+
+  app.get('/api/mobile/native-apk-info', async (req: Request, res: Response) => {
+    const meta = await readNativeApkMeta();
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+    const origin =
+      process.env.APP_URL && !process.env.APP_URL.includes('MY_APP_URL')
+        ? process.env.APP_URL.replace(/\/$/, '')
+        : host
+          ? `${proto}://${host}`
+          : '';
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const versionSuffix = `v=${meta.versionCode}&t=${meta.mtimeMs || Date.now()}`;
+    res.json({
+      available: meta.available,
+      versionName: meta.versionName,
+      versionCode: meta.versionCode,
+      sizeBytes: meta.sizeBytes,
+      updatedAt: meta.updatedAt,
+      abi: meta.abi,
+      stack: meta.stack,
+      zeroWebView: true,
+      fileName: `SkyTunes-v${meta.versionName}.apk`,
+      downloadUrl: `/api/mobile/skytunes-native.apk?${versionSuffix}`,
+      absoluteDownloadUrl: origin ? `${origin}/api/mobile/skytunes-native.apk?${versionSuffix}` : undefined,
+      browserUrl: origin ? `${origin}/api/mobile/install-native?${versionSuffix}` : `/api/mobile/install-native?${versionSuffix}`,
+      directReachable: true,
+      supportsRange: true,
+      recommendedChunkBytes: APK_RANGE_CHUNK_BYTES,
+    });
+  });
+
+  const serveNativeAndroidApk = async (req: Request, res: Response) => {
+    const meta = await readNativeApkMeta();
+    if (!meta.available) {
+      res.status(404).json({ error: 'Compiled native SkyTunes v2.0.0-native APK is not available yet.' });
+      return;
+    }
+    const totalSize = meta.sizeBytes;
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="SkyTunes-v${meta.versionName}.apk"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Skytunes-Apk-Size', String(totalSize));
+    res.setHeader('ETag', `"skytunes-native-${meta.versionCode}-${meta.mtimeMs}"`);
+    res.setHeader('Last-Modified', new Date(meta.mtimeMs || Date.now()).toUTCString());
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Accept-Ranges, X-Skytunes-Apk-Size, Content-Disposition'
+    );
+
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+      if (!match) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+      const startStr = match[1];
+      const endStr = match[2];
+      let start = 0;
+      let end = totalSize - 1;
+      if (startStr === '' && endStr !== '') {
+        const suffixLen = Number.parseInt(endStr, 10);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${totalSize}`);
+          res.end();
+          return;
+        }
+        start = Math.max(0, totalSize - suffixLen);
+      } else {
+        start = Number.parseInt(startStr, 10);
+        end = endStr ? Math.min(totalSize - 1, Number.parseInt(endStr, 10)) : totalSize - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+      const chunkLength = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(chunkLength));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(meta.apkPath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      req.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    const stream = fs.createReadStream(meta.apkPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    req.on('close', () => stream.destroy());
+    stream.pipe(res);
+  };
+
+  app.get('/api/mobile/skytunes-native.apk', serveNativeAndroidApk);
+  app.head('/api/mobile/skytunes-native.apk', serveNativeAndroidApk);
+
+  app.get('/api/mobile/install-native', async (_req: Request, res: Response) => {
+    const meta = await readNativeApkMeta();
+    const ver = meta.versionName;
+    const code = meta.versionCode;
+    const fileName = `SkyTunes-v${ver}.apk`;
+    const downloadUrl = `/api/mobile/skytunes-native.apk?v=${code}&t=${meta.mtimeMs || Date.now()}`;
+    const sizeMb = meta.sizeBytes > 0 ? (meta.sizeBytes / (1024 * 1024)).toFixed(2) : '0';
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Install SkyTunes v${ver}</title>
+<style>
+body{margin:0;background:#090B10;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:20px}
+.card{max-width:440px;width:100%;background:#111622;border:1px solid #1E293B;border-radius:18px;padding:24px}
+h1{margin:0 0 8px;font-size:22px}p{color:#94A3B8;font-size:14px;line-height:1.5}
+.btn{display:block;width:100%;padding:14px;border:0;border-radius:12px;background:#38BDF8;color:#04101A;font-weight:700;font-size:15px;cursor:pointer;margin-top:16px}
+.bar{height:8px;background:#1E293B;border-radius:999px;overflow:hidden;margin-top:14px}.fill{height:100%;width:0%;background:#38BDF8;transition:width .2s}
+.meta{font-size:12px;color:#64748B;margin-top:10px}
+</style></head><body><div class="card">
+<h1>SkyTunes v${ver}</h1>
+<p>100% Native Kotlin + Jetpack Compose + Media3 ExoPlayer (ZERO WebView) • Build ${code} • ${sizeMb} MB (arm64-v8a)</p>
+<button id="dl" class="btn">Download ${fileName}</button>
+<div class="bar"><div id="fill" class="fill"></div></div>
+<p id="status" class="meta">Uses resumable 8 MB chunks for reliable mobile browser download.</p>
+<script>
+const URL_DL = ${JSON.stringify(downloadUrl)};
+const FILE_NAME = ${JSON.stringify(fileName)};
+const TOTAL = ${meta.sizeBytes};
+const CHUNK = 8 * 1024 * 1024;
+document.getElementById('dl').onclick = async () => {
+  const btn = document.getElementById('dl');
+  const st = document.getElementById('status');
+  const fill = document.getElementById('fill');
+  btn.disabled = true;
+  try {
+    const parts = [];
+    let offset = 0;
+    while (offset < TOTAL) {
+      const end = Math.min(TOTAL - 1, offset + CHUNK - 1);
+      const expected = end - offset + 1;
+      let buf = null;
+      let lastErr = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const r = await fetch(URL_DL, {
+            credentials: 'include',
+            cache: 'no-store',
+            headers: { Range: 'bytes=' + offset + '-' + end }
+          });
+          if (!r.ok && r.status !== 206) throw new Error('HTTP ' + r.status);
+          const ab = await r.arrayBuffer();
+          if (r.status === 206 && ab.byteLength !== expected) {
+            throw new Error('Chunk size mismatch (' + ab.byteLength + '/' + expected + ')');
+          }
+          if (offset === 0) {
+            const h = new Uint8Array(ab.slice(0, 4));
+            if (h.length < 4 || h[0] !== 0x50 || h[1] !== 0x4b) {
+              throw new Error('Response is not a valid APK archive');
+            }
+          }
+          buf = ab;
+          break;
+        } catch (err) {
+          lastErr = err;
+          await new Promise((res) => setTimeout(res, 400 * attempt));
+        }
+      }
+      if (!buf) throw lastErr || new Error('Chunk download failed');
+      parts.push(buf);
+      offset += buf.byteLength;
+      const pct = Math.min(100, Math.round((offset / TOTAL) * 100));
+      fill.style.width = pct + '%';
+      st.textContent = 'Downloading... ' + pct + '% (' + (offset / 1048576).toFixed(1) + ' / ' + (TOTAL / 1048576).toFixed(1) + ' MB)';
+    }
+    const blob = new Blob(parts, { type: 'application/vnd.android.package-archive' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = FILE_NAME;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { a.remove(); }, 5000);
+    st.textContent = 'Download complete! Open ' + FILE_NAME + ' to install on your Galaxy A16.';
+  } catch (e) {
+    st.textContent = 'Chunked download error (' + (e && e.message ? e.message : e) + '). Try tapping again or copy this URL into Chrome on Android.';
+  } finally { btn.disabled = false; }
+};
+</script></div></body></html>`);
+  });
+
+  // Standalone browser APK installer page (uses 8 MiB Range chunks to stay under Cloud Run's 32 MiB response cap)
   app.get('/api/mobile/install', async (_req: Request, res: Response) => {
     const meta = await readApkMeta();
     const ver = meta.versionName;
     const code = meta.versionCode;
     const fileName = `Skytunes-v${ver}.apk`;
     const downloadUrl = `/api/mobile/skytunes.apk?v=${code}&t=${meta.mtimeMs || Date.now()}`;
-    const sizeMb = meta.sizeBytes > 0 ? `${(meta.sizeBytes / (1024 * 1024)).toFixed(2)} MB` : 'Signed APK';
+    const sizeBytes = meta.sizeBytes || 0;
+    const sizeMb = sizeBytes > 0 ? `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB` : 'Signed APK';
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.send(`<!doctype html>
@@ -1106,22 +1700,26 @@ async function createApp() {
     .badge { display:inline-block; font-family:monospace; font-size:12px; color:#38bdf8; background:rgba(6,182,212,0.12); border:1px solid rgba(6,182,212,0.25); padding:3px 8px; border-radius:6px; margin-bottom:14px; }
     .btn { display:flex; align-items:center; justify-content:center; width:100%; box-sizing:border-box; padding:14px 18px; border-radius:14px; background:#06b6d4; color:#041016; font-weight:700; font-size:15px; text-decoration:none; border:0; cursor:pointer; transition:opacity .15s; }
     .btn:hover { opacity:.9; }
+    .btn:disabled { opacity:.6; cursor:not-allowed; }
     .btn-sec { margin-top:10px; background:#1e293b; color:#e2e8f0; font-weight:600; font-size:13px; }
     .btn-sec:hover { background:#334155; }
+    .bar-wrap { margin-top:12px; height:8px; border-radius:999px; background:#1e293b; overflow:hidden; display:none; }
+    .bar { height:100%; width:0%; background:#22d3ee; transition:width .15s ease; }
     .steps { margin-top:16px; padding:12px 14px; background:#070c16; border-radius:12px; border:1px solid #1e293b; }
     .steps h2 { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:#38bdf8; }
     .steps ol { margin:0; padding-left:18px; font-size:12px; color:#94a3b8; line-height:1.6; }
-    #status { margin-top:14px; font-size:13px; color:#67e8f9; min-height:20px; text-align:center; }
+    #status { margin-top:12px; font-size:13px; color:#67e8f9; min-height:20px; text-align:center; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Skytunes Android Installer</h1>
-    <div class="badge">Version ${ver} (Build ${code}) · ${sizeMb} · Release APK</div>
-    <p>Tap below to download <strong>${fileName}</strong>. Works seamlessly across any Android phone, tablet, or TV device.</p>
-    <a id="dl-link" class="btn" href="${downloadUrl}" download="${fileName}">Download ${fileName}</a>
-    <button id="blob-btn" class="btn btn-sec" type="button">Alternate Memory-Stream Download</button>
+    <div class="badge">Version ${ver} (Build ${code}) · ${sizeMb} · Signed Release APK</div>
+    <p>Tap below to download <strong>${fileName}</strong> with verified chunked transfer (bypasses proxy size limits).</p>
+    <button id="chunk-btn" class="btn" type="button">Download ${fileName}</button>
+    <a id="dl-link" class="btn btn-sec" href="${downloadUrl}" download="${fileName}">Direct Single-Request Fallback</a>
     <button id="copy-btn" class="btn btn-sec" type="button">Copy Direct APK URL</button>
+    <div id="bar-wrap" class="bar-wrap"><div id="bar" class="bar"></div></div>
     <div id="status"></div>
     <div class="steps">
       <h2>Installation & Update Steps:</h2>
@@ -1137,43 +1735,98 @@ async function createApp() {
     (function () {
       var url = ${JSON.stringify(downloadUrl)};
       var file = ${JSON.stringify(fileName)};
+      var totalSize = ${sizeBytes};
+      var chunkBytes = ${APK_RANGE_CHUNK_BYTES};
       var status = document.getElementById('status');
-      var link = document.getElementById('dl-link');
-      var blobBtn = document.getElementById('blob-btn');
+      var chunkBtn = document.getElementById('chunk-btn');
       var copyBtn = document.getElementById('copy-btn');
-      setTimeout(function () {
-        if (status) status.textContent = 'Download starting automatically... Tap button above if not started.';
-        try { link.click(); } catch (e) {}
-      }, 350);
-      if (blobBtn) {
-        blobBtn.addEventListener('click', function () {
-          status.textContent = 'Streaming APK into memory...';
-          fetch(url, { credentials: 'include' }).then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.blob();
-          }).then(function (b) {
-            var objUrl = URL.createObjectURL(b);
-            var a = document.createElement('a');
-            a.href = objUrl;
-            a.download = file;
-            document.body.appendChild(a);
-            a.click();
-            status.textContent = 'APK ready! Saved to your device Downloads.';
-            setTimeout(function () { URL.revokeObjectURL(objUrl); }, 60000);
-          }).catch(function (err) {
-            status.textContent = 'Stream error: ' + err.message;
-          });
-        });
+      var barWrap = document.getElementById('bar-wrap');
+      var bar = document.getElementById('bar');
+      var active = false;
+
+      async function fetchChunkWithRetry(start, end) {
+        var lastErr = null;
+        for (var attempt = 1; attempt <= 3; attempt++) {
+          try {
+            var r = await fetch(url, {
+              credentials: 'include',
+              cache: 'no-store',
+              headers: { Range: 'bytes=' + start + '-' + end }
+            });
+            if (r.status !== 206 && r.status !== 200) {
+              throw new Error('HTTP ' + r.status);
+            }
+            var buf = new Uint8Array(await r.arrayBuffer());
+            var expected = end - start + 1;
+            if (r.status === 206 && buf.byteLength !== expected) {
+              throw new Error('Truncated chunk (' + buf.byteLength + '/' + expected + ')');
+            }
+            return buf;
+          } catch (e) {
+            lastErr = e;
+            await new Promise(function (res) { setTimeout(res, 400 * attempt); });
+          }
+        }
+        throw lastErr || new Error('Chunk transfer failed');
       }
+
+      async function startChunkedDownload() {
+        if (active) return;
+        active = true;
+        if (chunkBtn) chunkBtn.disabled = true;
+        if (barWrap) barWrap.style.display = 'block';
+        try {
+          var size = totalSize;
+          if (!size || size <= 0) {
+            var h = await fetch(url, { method: 'HEAD', credentials: 'include', cache: 'no-store' });
+            size = Number(h.headers.get('x-skytunes-apk-size') || h.headers.get('content-length') || 0);
+          }
+          if (!size || size <= 0) throw new Error('Could not determine APK size');
+          var parts = [];
+          var received = 0;
+          for (var start = 0; start < size; start += chunkBytes) {
+            var end = Math.min(size - 1, start + chunkBytes - 1);
+            var part = await fetchChunkWithRetry(start, end);
+            if (start === 0 && (part.byteLength < 2 || part[0] !== 0x50 || part[1] !== 0x4b)) {
+              throw new Error('Server did not return a valid APK archive');
+            }
+            parts.push(part);
+            received += part.byteLength;
+            var pct = Math.min(100, Math.round((received / size) * 100));
+            if (bar) bar.style.width = pct + '%';
+            if (status) {
+              status.textContent = 'Downloading ' + file + ' (' + pct + '% · ' + (received / 1048576).toFixed(1) + ' / ' + (size / 1048576).toFixed(1) + ' MB)...';
+            }
+          }
+          if (received !== size) {
+            throw new Error('Downloaded size mismatch (' + received + ' of ' + size + ' bytes)');
+          }
+          var blob = new Blob(parts, { type: 'application/vnd.android.package-archive' });
+          var objUrl = URL.createObjectURL(blob);
+          var a = document.createElement('a');
+          a.href = objUrl;
+          a.download = file;
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(function () { try { document.body.removeChild(a); } catch (e) {} }, 500);
+          setTimeout(function () { URL.revokeObjectURL(objUrl); }, 120000);
+          if (status) status.textContent = 'Verified ' + file + ' (' + (blob.size / 1048576).toFixed(2) + ' MB) saved to Downloads!';
+        } catch (err) {
+          if (status) status.textContent = 'Download failed: ' + (err && err.message ? err.message : String(err));
+        } finally {
+          active = false;
+          if (chunkBtn) chunkBtn.disabled = false;
+        }
+      }
+
+      if (chunkBtn) chunkBtn.addEventListener('click', startChunkedDownload);
       if (copyBtn) {
         copyBtn.addEventListener('click', function () {
           var fullUrl = window.location.origin + url;
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(fullUrl).then(function () {
               status.textContent = 'APK link copied to clipboard!';
-            }).catch(function () {
-              status.textContent = fullUrl;
-            });
+            }).catch(function () { status.textContent = fullUrl; });
           } else {
             status.textContent = fullUrl;
           }
@@ -2423,26 +3076,51 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     next();
   });
 
+  converterRouter.post('/init', async (_req: Request, res: Response) => {
+    const ready = await ensureYtDlpInitialized();
+    const snap = getYtDlpSnapshotFast();
+    // Kick off silent 24h auto-update check in the background (never blocks response)
+    triggerLazyInitAndAutoUpdate(true);
+    res.json({
+      ok: ready,
+      initialized: snap.initialized,
+      initializing: snap.initializing,
+      version: snap.version,
+      lastUpdatedAt: snap.lastUpdatedAt,
+      lastUpdatedMs: snap.lastUpdatedMs,
+      initDurationMs: snap.initDurationMs,
+      error: snap.initError,
+    });
+  });
+
   converterRouter.get('/version', async (_req: Request, res: Response) => {
-    const [ffmpegAvailable, state, srvStatus] = await Promise.all([
+    const [ffmpegAvailable, srvStatus] = await Promise.all([
       checkFfmpegAvailable(),
-      Promise.resolve(getEngineState()),
       getMaskedServerConfigStatus(),
     ]);
+    const snap = getYtDlpSnapshotFast();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      version: state.version,
-      latestVersion: state.version,
+      version: snap.version,
+      ytdlpVersion: snap.version,
+      initialized: snap.initialized,
+      initializing: snap.initializing,
+      latestVersion: null,
       updateAvailable: false,
-      mode: 'skytunes-engine',
+      mode: 'yt-dlp',
+      fallbackEngine: 'ytmate',
       ffmpegAvailable,
       canAutoUpdate: true,
       serverConfigured: srvStatus.configured,
       supportedFormats: ffmpegAvailable
         ? ['mp3', 'm4a', 'flac', 'opus', 'wav']
         : ['m4a', 'opus', 'wav'],
-      updatedAt: state.signatureUpdatedAt,
-      note: 'YTMate YouTube-to-MP3 & Public Playlist Conversion Engine (Zero yt-dlp)',
+      updatedAt: snap.lastUpdatedAt,
+      lastUpdatedAt: snap.lastUpdatedAt,
+      lastUpdatedMs: snap.lastUpdatedMs,
+      lastUpdateStatus: snap.lastUpdateStatus,
+      note: `yt-dlp ${snap.version} + FFmpeg (YTMate fallback active)`,
     });
   });
 
@@ -2497,10 +3175,10 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
   });
 
   converterRouter.post('/update', async (_req: Request, res: Response) => {
-    const result = await refreshYouTubeEngineSignatures();
+    const result = await updateYtDlpNow();
     res.status(result.ok ? 200 : 502).json({
       ...result,
-      mode: 'skytunes-engine',
+      mode: 'yt-dlp',
     });
   });
 
@@ -2517,25 +3195,66 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     }
 
     try {
-      const info = await inspectMediaSource(check.normalizedUrl, cookies);
+      const info = await inspectUrlWithYtDlp(check.normalizedUrl, cookies);
       res.json(info);
-    } catch (err: unknown) {
-      res.status(422).json({
-        error: err instanceof Error ? err.message : 'Unable to inspect media URL.',
-      });
+    } catch (ytErr: unknown) {
+      try {
+        const fallbackInfo = await inspectMediaSource(check.normalizedUrl, cookies);
+        res.json(fallbackInfo);
+      } catch (fbErr: unknown) {
+        res.status(422).json({
+          error:
+            ytErr instanceof Error
+              ? ytErr.message
+              : fbErr instanceof Error
+                ? fbErr.message
+                : 'Unable to inspect media URL.',
+        });
+      }
     }
   });
 
   converterRouter.post('/jobs', async (req: Request, res: Response) => {
     const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    const rawUrls = Array.isArray(req.body?.urls) ? (req.body.urls as unknown[]) : null;
     const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies : undefined;
     if (cookies && cookies.trim()) {
       void saveEncryptedCookies(cookies);
     }
-    const check = validateMediaUrl(url);
-    if (!check.valid || !check.normalizedUrl) {
-      res.status(400).json({ error: check.reason || 'Invalid URL' });
-      return;
+
+    let normalizedSourceUrl = '';
+    const prebuiltItems: YtDlpTrackItem[] = [];
+
+    if (rawUrls && rawUrls.length > 0) {
+      for (const candidate of rawUrls.slice(0, 350)) {
+        if (typeof candidate !== 'string') continue;
+        const cCheck = validateMediaUrl(candidate);
+        if (!cCheck.valid || !cCheck.normalizedUrl) {
+          res.status(400).json({ error: cCheck.reason || 'Invalid URL in queue' });
+          return;
+        }
+        prebuiltItems.push({
+          index: prebuiltItems.length + 1,
+          title: `Track ${prebuiltItems.length + 1}`,
+          url: cCheck.normalizedUrl,
+          status: 'queued',
+          percent: 0,
+          speed: '0 B/s',
+          eta: '--:--',
+        });
+      }
+      if (prebuiltItems.length === 0) {
+        res.status(400).json({ error: 'Provide at least one valid URL.' });
+        return;
+      }
+      normalizedSourceUrl = prebuiltItems[0].url;
+    } else {
+      const check = validateMediaUrl(url);
+      if (!check.valid || !check.normalizedUrl) {
+        res.status(400).json({ error: check.reason || 'Invalid URL' });
+        return;
+      }
+      normalizedSourceUrl = check.normalizedUrl;
     }
 
     const { fmt, kbps } = getValidatedFormats(req.body?.format, req.body?.bitrate);
@@ -2572,7 +3291,7 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     const workDir = path.resolve(JOBS_ROOT, jobId);
     const job: YtDlpBatchJob = {
       jobId,
-      sourceUrl: check.normalizedUrl,
+      sourceUrl: normalizedSourceUrl,
       format: fmt,
       bitrate: kbps,
       destination,
@@ -2585,8 +3304,8 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
       consecutiveServerFailures: 0,
       phoneOnlyRemainder: false,
       serverConfigured: srvStatus.configured,
-      stageLabel: 'Initializing YTMate conversion engine...',
-      items: [],
+      stageLabel: 'Initializing yt-dlp conversion engine...',
+      items: prebuiltItems,
     };
 
     const jobOpts = { embedMetadata, normalizeAudio, accessToken, cookies };
@@ -3099,6 +3818,12 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     return null;
   };
 
+  app.get('/api/artwork/stats', (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getServerArtworkCacheStats());
+  });
+
   app.all('/api/artwork/image', async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     if (req.method === 'OPTIONS') {
@@ -3114,6 +3839,8 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
     const album = typeof req.query.album === 'string' ? req.query.album : '';
     const fileName = typeof req.query.fileName === 'string' ? req.query.fileName : '';
     const streamUrl = typeof req.query.streamUrl === 'string' ? req.query.streamUrl : '';
+    const requestedSize = normalizeServerArtworkSize(req.query.size);
+    const thumbMode = req.query.thumb === '1' || requestedSize <= 256;
 
     try {
       const record = await resolveAndCacheArtwork({
@@ -3122,27 +3849,29 @@ with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_STORED, allowZip64=True) as zf:
         album,
         fileName,
         streamUrl,
+        thumbMode,
         localAudioResolver: resolveServerLocalAudioHeaderBytes,
       });
-      const bytes = await readCachedArtworkBytes(record);
-      if (!bytes || bytes.length === 0) {
+      const payload = await readSizedArtworkBytes(record, requestedSize);
+      if (!payload || payload.bytes.length === 0) {
         res.status(500).end();
         return;
       }
-      res.setHeader('Content-Type', record.mimeType);
-      res.setHeader('Content-Length', String(bytes.byteLength));
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Content-Type', payload.mimeType);
+      res.setHeader('Content-Length', String(payload.bytes.byteLength));
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
       res.setHeader('X-Skytunes-Artwork-Source', record.source);
       res.setHeader('X-Skytunes-Artwork-Cached', record.cached ? '1' : '0');
-      res.setHeader('X-Skytunes-Artwork-Width', String(record.width));
-      res.setHeader('X-Skytunes-Artwork-Height', String(record.height));
+      res.setHeader('X-Skytunes-Artwork-Width', String(payload.width));
+      res.setHeader('X-Skytunes-Artwork-Height', String(payload.height));
+      res.setHeader('X-Skytunes-Artwork-Size', String(requestedSize));
       res.setHeader('X-Skytunes-Artwork-Color', record.dominantColor);
       res.setHeader('X-Skytunes-Artwork-Key', record.hashHex);
       if (req.method === 'HEAD') {
         res.end();
         return;
       }
-      res.send(Buffer.from(bytes));
+      res.send(Buffer.from(payload.bytes));
     } catch {
       res.status(500).json({ error: 'Failed to resolve artwork image' });
     }

@@ -32,11 +32,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -118,6 +120,7 @@ public final class SkytunesArtworkEngine {
         return sharedInstance;
     }
 
+    private static final long MAX_DISK_CACHE_BYTES = 40L * 1024L * 1024L; // 40 MB disk cap
     private final Context appContext;
     private final File cacheDir;
     private final LruCache<String, Bitmap> bitmapCache = new LruCache<String, Bitmap>(8 * 1024 * 1024) {
@@ -126,7 +129,21 @@ public final class SkytunesArtworkEngine {
             return value == null ? 0 : value.getByteCount();
         }
     };
+    private final LruCache<String, byte[]> encodedThumbCache = new LruCache<String, byte[]>(6 * 1024 * 1024) {
+        @Override
+        protected int sizeOf(String key, byte[] value) {
+            return value == null ? 0 : value.length;
+        }
+    };
+    private final LruCache<String, JSONObject> metaMemCache = new LruCache<String, JSONObject>(400);
     private final ConcurrentHashMap<String, Object> keyLocks = new ConcurrentHashMap<String, Object>();
+    private final AtomicLong statRequests = new AtomicLong(0);
+    private final AtomicLong statRamHits = new AtomicLong(0);
+    private final AtomicLong statDiskHits = new AtomicLong(0);
+    private final AtomicLong statMisses = new AtomicLong(0);
+    private final AtomicLong statThumbsServed = new AtomicLong(0);
+    private final AtomicLong statSkippedRemoteProbes = new AtomicLong(0);
+    private volatile long lastDiskPruneMs = 0L;
 
     public SkytunesArtworkEngine(Context ctx) {
         this.appContext = ctx != null ? ctx.getApplicationContext() : null;
@@ -136,6 +153,35 @@ public final class SkytunesArtworkEngine {
             //noinspection ResultOfMethodCallIgnored
             this.cacheDir.mkdirs();
         }
+    }
+
+    public JSONObject getCacheStatsJson() {
+        JSONObject o = new JSONObject();
+        try {
+            long ram = statRamHits.get();
+            long disk = statDiskHits.get();
+            long miss = statMisses.get();
+            long total = ram + disk + miss;
+            double hitPct = total > 0 ? Math.round(((ram + disk) * 1000.0) / total) / 10.0 : 0.0;
+            o.put("requests", statRequests.get());
+            o.put("ramHits", ram);
+            o.put("diskHits", disk);
+            o.put("misses", miss);
+            o.put("thumbsServed", statThumbsServed.get());
+            o.put("skippedRemoteProbes", statSkippedRemoteProbes.get());
+            o.put("hitRatePct", hitPct);
+            o.put("thumbRamBytes", encodedThumbCache.size());
+            o.put("bitmapRamBytes", bitmapCache.size());
+        } catch (Throwable ignored) {
+        }
+        return o;
+    }
+
+    public static int normalizeTargetSize(int requestedPx) {
+        if (requestedPx <= 0) return MIN_COVER_SIZE_PX;
+        if (requestedPx <= 144) return 128;
+        if (requestedPx <= 300) return 256;
+        return MIN_COVER_SIZE_PX;
     }
 
     public File getCacheDir() {
@@ -906,9 +952,10 @@ public final class SkytunesArtworkEngine {
     }
 
     /**
-     * Instant non-blocking artwork resolver for PlaybackService track transitions:
-     * returns cached real/gradient cover immediately if present on RAM or disk,
-     * otherwise returns deterministic 600x600 gradient Bitmap immediately so artwork is NEVER empty.
+     * Strictly non-blocking, RAM-only instant artwork resolver for PlaybackService track transitions.
+     * NEVER performs synchronous disk I/O or full-size JPEG decoding on the main thread.
+     * Returns RAM-cached cover if available, otherwise a lightweight cached 256x256 placeholder gradient
+     * so previous song artwork is replaced immediately and atomically.
      */
     public ResolvedArtwork resolveInstantCachedOrGradient(String title, String artist, String album, String fileName) {
         String cacheKey = normalizeCacheKey(artist, title, fallbackName(fileName, title));
@@ -917,15 +964,35 @@ public final class SkytunesArtworkEngine {
         String cleanT = split[0].isEmpty() ? "Untitled Track" : split[0];
         String cleanA = split[1].isEmpty() ? "Unknown Artist" : split[1];
 
-        ResolvedArtwork hit = tryReadCachedEntry(hashHex, cacheKey);
-        if (hit != null) {
+        Bitmap cachedBmp = bitmapCache.get(hashHex);
+        if (cachedBmp != null && !cachedBmp.isRecycled()) {
+            JSONObject meta = metaMemCache.get(hashHex);
+            ResolvedArtwork hit = new ResolvedArtwork();
+            hit.cacheKey = cacheKey;
+            hit.hashHex = hashHex;
+            hit.title = meta != null ? meta.optString("title", cleanT) : cleanT;
+            hit.artist = meta != null ? meta.optString("artist", cleanA) : cleanA;
+            hit.album = meta != null ? meta.optString("album", album == null ? "" : album) : (album == null ? "" : album);
+            hit.tagSource = meta != null ? meta.optString("tagSource", "metadata") : "metadata";
+            hit.source = meta != null ? meta.optString("source", "cache") : "cache";
+            hit.width = cachedBmp.getWidth();
+            hit.height = cachedBmp.getHeight();
+            hit.mimeType = "image/jpeg";
+            hit.dominantColorHex = meta != null ? meta.optString("dominantColorHex", "#1E1B4B") : colorToHex(extractDominantColor(cachedBmp));
+            try {
+                hit.dominantColorInt = Color.parseColor(hit.dominantColorHex);
+            } catch (Throwable ignored) {
+                hit.dominantColorInt = extractDominantColor(cachedBmp);
+            }
+            hit.fromCache = true;
+            hit.bitmap = cachedBmp;
             return hit;
         }
 
-        Bitmap grad = bitmapCache.get("grad:" + hashHex);
+        Bitmap grad = bitmapCache.get("grad256:" + hashHex);
         if (grad == null || grad.isRecycled()) {
-            grad = generateGradientBitmap(cleanT, cleanA, MIN_COVER_SIZE_PX);
-            bitmapCache.put("grad:" + hashHex, grad);
+            grad = generateGradientBitmap(cleanT, cleanA, 256);
+            bitmapCache.put("grad256:" + hashHex, grad);
         }
         int dom = extractDominantColor(grad);
         ResolvedArtwork res = new ResolvedArtwork();
@@ -947,71 +1014,132 @@ public final class SkytunesArtworkEngine {
     }
 
     /**
-     * Full blocking resolution pipeline:
-     * 1. Parse MP3 ID3 tags (TIT2/TPE1/TALB/APIC + ID3v1 + SAF MediaMetadataRetriever) fallback to filename
-     * 2. Check RAM + disk cache by normalized artist+title
-     * 3. Check embedded APIC >= 600x600
-     * 4. Fetch iTunes Search API first (upscaled >= 600x600), then MusicBrainz + Cover Art Archive (>= 600x600)
-     * 5. Fallback to deterministic 600x600 Canvas gradient with title + artist text (never empty)
-     * 6. Persist to disk cache by artist+title hash so it never re-downloads
+     * Full blocking resolution pipeline (default 600px full cover, backwards-compatible).
      */
     public ResolvedArtwork resolveBlocking(String rawTitle, String rawArtist, String rawAlbum, String fileName, String streamUrl) {
-        ParsedTags tags = probeTagsFromSource(streamUrl, rawTitle, rawArtist, rawAlbum, fileName);
+        return resolveBlocking(rawTitle, rawArtist, rawAlbum, fileName, streamUrl, MIN_COVER_SIZE_PX, false);
+    }
+
+    /**
+     * Cache-first, thumbnail-aware blocking resolution pipeline:
+     * 1. Check RAM & disk cache FIRST using normalized artist+title BEFORE ever touching remote streams
+     * 2. On cache miss in thumbMode (list scrolling), NEVER download 256 KB from remote Google Drive streams
+     * 3. Decode bitmaps using BitmapFactory.Options.inSampleSize for requested thumbnail size (128 / 256 / 600)
+     * 4. Persist full cover + sized thumbnail variant to disk with 40 MB LRU eviction cap
+     */
+    public ResolvedArtwork resolveBlocking(
+            String rawTitle,
+            String rawArtist,
+            String rawAlbum,
+            String fileName,
+            String streamUrl,
+            int requestedSizePx,
+            boolean thumbMode
+    ) {
+        statRequests.incrementAndGet();
+        final int targetSize = normalizeTargetSize(requestedSizePx);
+        final boolean isThumb = thumbMode || targetSize <= 256;
+
+        // Fast-path: check RAM + disk cache BEFORE probing audio stream headers!
+        String[] initialSplit = splitEmbeddedArtistTitle(rawTitle, rawArtist, rawAlbum);
+        String fastTitle = initialSplit[0];
+        String fastArtist = initialSplit[1];
+        if ((fastTitle.isEmpty() || fastArtist.isEmpty()) && fileName != null && !fileName.isEmpty()) {
+            String[] fnSplit = splitEmbeddedArtistTitle(fileName, fastArtist, rawAlbum);
+            if (fastTitle.isEmpty()) fastTitle = fnSplit[0];
+            if (fastArtist.isEmpty()) fastArtist = fnSplit[1];
+        }
+        String initialCacheKey = normalizeCacheKey(fastArtist, fastTitle, fallbackName(fileName, rawTitle));
+        String initialHashHex = sha256Hex(initialCacheKey);
+
+        ResolvedArtwork fastHit = tryReadCachedEntrySized(initialHashHex, initialCacheKey, targetSize, !isThumb);
+        if (fastHit != null) {
+            return fastHit;
+        }
+
+        // Only probe audio stream tags on cache miss — and NEVER fetch 256 KB from remote Drive streams for list thumbnails!
+        ParsedTags tags;
+        boolean isRemoteDrive = streamUrl != null
+                && (streamUrl.contains("/api/drive/stream/") || streamUrl.contains("/api/drive/auth-stream/"));
+        if (isThumb && isRemoteDrive) {
+            statSkippedRemoteProbes.incrementAndGet();
+            tags = new ParsedTags();
+            tags.title = fastTitle.isEmpty() ? cleanTrackTitle(fallbackName(fileName, rawTitle)) : fastTitle;
+            tags.artist = fastArtist.isEmpty() ? "Unknown Artist" : fastArtist;
+            tags.album = rawAlbum == null ? "" : rawAlbum;
+            tags.tagSource = (rawTitle != null && !rawTitle.trim().isEmpty()) ? "metadata" : "filename";
+        } else {
+            tags = probeTagsFromSource(streamUrl, rawTitle, rawArtist, rawAlbum, fileName);
+        }
+
         String cacheKey = normalizeCacheKey(tags.artist, tags.title, fileName);
         String hashHex = sha256Hex(cacheKey);
 
-        ResolvedArtwork quickHit = tryReadCachedEntry(hashHex, cacheKey);
-        if (quickHit != null) {
-            quickHit.tagSource = tags.tagSource;
-            return quickHit;
+        if (!hashHex.equals(initialHashHex)) {
+            ResolvedArtwork quickHit = tryReadCachedEntrySized(hashHex, cacheKey, targetSize, !isThumb);
+            if (quickHit != null) {
+                quickHit.tagSource = tags.tagSource;
+                return quickHit;
+            }
         }
 
         synchronized (lockForKey(hashHex)) {
-            ResolvedArtwork doubleCheck = tryReadCachedEntry(hashHex, cacheKey);
+            ResolvedArtwork doubleCheck = tryReadCachedEntrySized(hashHex, cacheKey, targetSize, !isThumb);
             if (doubleCheck != null) {
                 doubleCheck.tagSource = tags.tagSource;
                 return doubleCheck;
             }
 
+            statMisses.incrementAndGet();
             byte[] chosenBytes = null;
             Bitmap chosenBitmap = null;
             String chosenSource = "gradient";
             String chosenMime = "image/jpeg";
+            int fullW = MIN_COVER_SIZE_PX;
+            int fullH = MIN_COVER_SIZE_PX;
 
             // 1. Embedded cover art >= 600x600
             if (tags.embeddedCoverBytes != null
                     && tags.embeddedWidth >= MIN_COVER_SIZE_PX
                     && tags.embeddedHeight >= MIN_COVER_SIZE_PX) {
-                Bitmap decoded = BitmapFactory.decodeByteArray(tags.embeddedCoverBytes, 0, tags.embeddedCoverBytes.length);
-                if (decoded != null && decoded.getWidth() >= MIN_COVER_SIZE_PX && decoded.getHeight() >= MIN_COVER_SIZE_PX) {
+                Bitmap decoded = decodeSampledBitmap(tags.embeddedCoverBytes, MIN_COVER_SIZE_PX);
+                if (decoded != null) {
                     chosenBytes = tags.embeddedCoverBytes;
                     chosenBitmap = decoded;
                     chosenSource = "embedded";
                     chosenMime = tags.embeddedMime;
+                    fullW = tags.embeddedWidth;
+                    fullH = tags.embeddedHeight;
                 }
             }
 
-            // 2. Real cover lookup: iTunes first, then MusicBrainz / Cover Art Archive (>= 600x600)
+            // 2. Real cover lookup: iTunes first, then MusicBrainz (skip slow MusicBrainz hops in list thumbMode)
             if (chosenBitmap == null && !isGenericUntaggedQuery(tags.artist, tags.title)) {
                 byte[] itunesBytes = searchItunesCoverArt(tags.title, tags.artist);
                 if (itunesBytes != null) {
-                    Bitmap bmp = BitmapFactory.decodeByteArray(itunesBytes, 0, itunesBytes.length);
-                    if (bmp != null && bmp.getWidth() >= MIN_COVER_SIZE_PX && bmp.getHeight() >= MIN_COVER_SIZE_PX) {
+                    int[] dims = inspectImageBounds(itunesBytes);
+                    Bitmap bmp = decodeSampledBitmap(itunesBytes, isThumb ? targetSize : MIN_COVER_SIZE_PX);
+                    if (bmp != null && dims != null && dims[0] >= MIN_COVER_SIZE_PX && dims[1] >= MIN_COVER_SIZE_PX) {
                         chosenBytes = itunesBytes;
                         chosenBitmap = bmp;
                         chosenSource = "itunes";
                         chosenMime = detectMime(itunesBytes);
+                        fullW = dims[0];
+                        fullH = dims[1];
                     }
                 }
-                if (chosenBitmap == null) {
+                if (chosenBitmap == null && !isThumb) {
                     byte[] mbBytes = searchMusicBrainzCoverArt(tags.title, tags.artist);
                     if (mbBytes != null) {
-                        Bitmap bmp = BitmapFactory.decodeByteArray(mbBytes, 0, mbBytes.length);
-                        if (bmp != null && bmp.getWidth() >= MIN_COVER_SIZE_PX && bmp.getHeight() >= MIN_COVER_SIZE_PX) {
+                        int[] dims = inspectImageBounds(mbBytes);
+                        Bitmap bmp = decodeSampledBitmap(mbBytes, MIN_COVER_SIZE_PX);
+                        if (bmp != null && dims != null && dims[0] >= MIN_COVER_SIZE_PX && dims[1] >= MIN_COVER_SIZE_PX) {
                             chosenBytes = mbBytes;
                             chosenBitmap = bmp;
                             chosenSource = "musicbrainz";
                             chosenMime = detectMime(mbBytes);
+                            fullW = dims[0];
+                            fullH = dims[1];
                         }
                     }
                 }
@@ -1019,17 +1147,21 @@ public final class SkytunesArtworkEngine {
 
             // 3. Gradient artwork fallback with title + artist text (never empty)
             if (chosenBitmap == null) {
-                chosenBitmap = generateGradientBitmap(tags.title, tags.artist, MIN_COVER_SIZE_PX);
-                ByteArrayOutputStream baos = new ByteArrayOutputStream(48 * 1024);
-                chosenBitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos);
+                chosenBitmap = generateGradientBitmap(tags.title, tags.artist, isThumb ? Math.max(256, targetSize) : MIN_COVER_SIZE_PX);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(24 * 1024);
+                chosenBitmap.compress(Bitmap.CompressFormat.JPEG, 88, baos);
                 chosenBytes = baos.toByteArray();
                 chosenSource = "gradient";
                 chosenMime = "image/jpeg";
+                fullW = chosenBitmap.getWidth();
+                fullH = chosenBitmap.getHeight();
             }
 
             int dom = extractDominantColor(chosenBitmap);
             String domHex = colorToHex(dom);
-            bitmapCache.put(hashHex, chosenBitmap);
+            if (!isThumb) {
+                bitmapCache.put(hashHex, chosenBitmap);
+            }
 
             ResolvedArtwork rec = new ResolvedArtwork();
             rec.cacheKey = cacheKey;
@@ -1039,8 +1171,8 @@ public final class SkytunesArtworkEngine {
             rec.album = tags.album;
             rec.tagSource = tags.tagSource;
             rec.source = chosenSource;
-            rec.width = chosenBitmap.getWidth();
-            rec.height = chosenBitmap.getHeight();
+            rec.width = fullW;
+            rec.height = fullH;
             rec.mimeType = chosenMime;
             rec.dominantColorInt = dom;
             rec.dominantColorHex = domHex;
@@ -1049,17 +1181,79 @@ public final class SkytunesArtworkEngine {
             rec.imageBytes = chosenBytes;
 
             writeDiskCache(rec);
+
+            // If caller requested a smaller thumbnail (128 or 256), return/cache the compact thumbnail bytes
+            if (targetSize < MIN_COVER_SIZE_PX) {
+                byte[] thumbBytes = buildAndCacheThumbBytes(hashHex, chosenBytes, targetSize);
+                if (thumbBytes != null && thumbBytes.length >= 64) {
+                    statThumbsServed.incrementAndGet();
+                    rec.imageBytes = thumbBytes;
+                    rec.mimeType = "image/jpeg";
+                    rec.width = targetSize;
+                    rec.height = targetSize;
+                }
+            }
             return rec;
         }
     }
 
     private ResolvedArtwork tryReadCachedEntry(String hashHex, String cacheKey) {
+        return tryReadCachedEntrySized(hashHex, cacheKey, MIN_COVER_SIZE_PX, true);
+    }
+
+    private ResolvedArtwork tryReadCachedEntrySized(
+            String hashHex,
+            String cacheKey,
+            int targetSize,
+            boolean needBitmap
+    ) {
         try {
-            File metaFile = new File(cacheDir, hashHex + ".json");
-            if (!metaFile.exists()) return null;
-            byte[] metaRaw = readAllFile(metaFile);
-            if (metaRaw == null || metaRaw.length == 0) return null;
-            JSONObject meta = new JSONObject(new String(metaRaw, StandardCharsets.UTF_8));
+            JSONObject meta = metaMemCache.get(hashHex);
+            boolean metaFromRam = (meta != null);
+            if (meta == null) {
+                File metaFile = new File(cacheDir, hashHex + ".json");
+                if (!metaFile.exists()) return null;
+                byte[] metaRaw = readAllFile(metaFile);
+                if (metaRaw == null || metaRaw.length == 0) return null;
+                meta = new JSONObject(new String(metaRaw, StandardCharsets.UTF_8));
+                metaMemCache.put(hashHex, meta);
+            }
+
+            // Fast thumbnail path (128px / 256px) — zero full-size 600px decode!
+            if (targetSize < MIN_COVER_SIZE_PX && !needBitmap) {
+                String thumbKey = hashHex + "_" + targetSize;
+                byte[] ramThumb = encodedThumbCache.get(thumbKey);
+                if (ramThumb != null && ramThumb.length >= 64) {
+                    statRamHits.incrementAndGet();
+                    statThumbsServed.incrementAndGet();
+                    return buildResolvedFromMeta(meta, hashHex, cacheKey, null, ramThumb, "image/jpeg", targetSize, targetSize);
+                }
+                File thumbFile = new File(cacheDir, thumbKey + ".jpg");
+                if (thumbFile.exists() && thumbFile.length() >= 64) {
+                    byte[] diskThumb = readAllFile(thumbFile);
+                    if (diskThumb != null && diskThumb.length >= 64) {
+                        encodedThumbCache.put(thumbKey, diskThumb);
+                        statDiskHits.incrementAndGet();
+                        statThumbsServed.incrementAndGet();
+                        return buildResolvedFromMeta(meta, hashHex, cacheKey, null, diskThumb, "image/jpeg", targetSize, targetSize);
+                    }
+                }
+                // Full image exists on disk -> downsample with inSampleSize once and cache thumb
+                String imgName = meta.optString("imageFile", "");
+                if (imgName.isEmpty()) return null;
+                File imgFile = new File(cacheDir, imgName);
+                if (!imgFile.exists() || imgFile.length() < 64) return null;
+                byte[] fullBytes = readAllFile(imgFile);
+                if (fullBytes == null || fullBytes.length < 64) return null;
+                byte[] generatedThumb = buildAndCacheThumbBytes(hashHex, fullBytes, targetSize);
+                if (generatedThumb != null && generatedThumb.length >= 64) {
+                    statDiskHits.incrementAndGet();
+                    statThumbsServed.incrementAndGet();
+                    return buildResolvedFromMeta(meta, hashHex, cacheKey, null, generatedThumb, "image/jpeg", targetSize, targetSize);
+                }
+            }
+
+            // Full cover path (600px or notification bitmap needed)
             String imgName = meta.optString("imageFile", "");
             if (imgName.isEmpty()) return null;
             File imgFile = new File(cacheDir, imgName);
@@ -1067,36 +1261,179 @@ public final class SkytunesArtworkEngine {
             byte[] imgBytes = readAllFile(imgFile);
             if (imgBytes == null || imgBytes.length < 64) return null;
 
-            Bitmap bmp = bitmapCache.get(hashHex);
-            if (bmp == null || bmp.isRecycled()) {
-                bmp = BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.length);
-                if (bmp == null) return null;
-                bitmapCache.put(hashHex, bmp);
+            Bitmap bmp = null;
+            if (needBitmap) {
+                bmp = bitmapCache.get(hashHex);
+                if (bmp == null || bmp.isRecycled()) {
+                    bmp = decodeSampledBitmap(imgBytes, targetSize);
+                    if (bmp == null) return null;
+                    bitmapCache.put(hashHex, bmp);
+                    statDiskHits.incrementAndGet();
+                } else if (metaFromRam) {
+                    statRamHits.incrementAndGet();
+                } else {
+                    statDiskHits.incrementAndGet();
+                }
+            } else {
+                statDiskHits.incrementAndGet();
             }
 
-            ResolvedArtwork rec = new ResolvedArtwork();
-            rec.cacheKey = cacheKey;
-            rec.hashHex = hashHex;
-            rec.title = meta.optString("title", "Untitled Track");
-            rec.artist = meta.optString("artist", "Unknown Artist");
-            rec.album = meta.optString("album", "");
-            rec.tagSource = meta.optString("tagSource", "filename");
-            rec.source = meta.optString("source", "gradient");
-            rec.width = bmp.getWidth();
-            rec.height = bmp.getHeight();
-            rec.mimeType = meta.optString("mimeType", "image/jpeg");
-            rec.dominantColorHex = meta.optString("dominantColorHex", "#1E1B4B");
-            try {
-                rec.dominantColorInt = Color.parseColor(rec.dominantColorHex);
-            } catch (Throwable ignored) {
-                rec.dominantColorInt = extractDominantColor(bmp);
-            }
-            rec.fromCache = true;
-            rec.bitmap = bmp;
-            rec.imageBytes = imgBytes;
-            return rec;
+            int w = bmp != null ? bmp.getWidth() : meta.optInt("width", MIN_COVER_SIZE_PX);
+            int h = bmp != null ? bmp.getHeight() : meta.optInt("height", MIN_COVER_SIZE_PX);
+            return buildResolvedFromMeta(
+                    meta,
+                    hashHex,
+                    cacheKey,
+                    bmp,
+                    imgBytes,
+                    meta.optString("mimeType", "image/jpeg"),
+                    w,
+                    h
+            );
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private ResolvedArtwork buildResolvedFromMeta(
+            JSONObject meta,
+            String hashHex,
+            String cacheKey,
+            Bitmap bmp,
+            byte[] imgBytes,
+            String mimeType,
+            int w,
+            int h
+    ) {
+        ResolvedArtwork rec = new ResolvedArtwork();
+        rec.cacheKey = cacheKey;
+        rec.hashHex = hashHex;
+        rec.title = meta.optString("title", "Untitled Track");
+        rec.artist = meta.optString("artist", "Unknown Artist");
+        rec.album = meta.optString("album", "");
+        rec.tagSource = meta.optString("tagSource", "filename");
+        rec.source = meta.optString("source", "gradient");
+        rec.width = w;
+        rec.height = h;
+        rec.mimeType = mimeType;
+        rec.dominantColorHex = meta.optString("dominantColorHex", "#1E1B4B");
+        try {
+            rec.dominantColorInt = Color.parseColor(rec.dominantColorHex);
+        } catch (Throwable ignored) {
+            rec.dominantColorInt = bmp != null ? extractDominantColor(bmp) : 0xFF1E1B4B;
+        }
+        rec.fromCache = true;
+        rec.bitmap = bmp;
+        rec.imageBytes = imgBytes;
+        return rec;
+    }
+
+    /**
+     * Decode image bytes using BitmapFactory.Options.inSampleSize so Android never allocates
+     * a full-resolution 1000x1000 ARGB_8888 bitmap just to build a 128px list thumbnail.
+     */
+    private static Bitmap decodeSampledBitmap(byte[] bytes, int targetMaxPx) {
+        if (bytes == null || bytes.length == 0) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            int srcW = bounds.outWidth;
+            int srcH = bounds.outHeight;
+            if (srcW <= 0 || srcH <= 0) return null;
+
+            int inSample = 1;
+            int req = Math.max(64, targetMaxPx);
+            while ((srcW / (inSample * 2)) >= req && (srcH / (inSample * 2)) >= req) {
+                inSample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = inSample;
+            opts.inPreferredConfig = targetMaxPx <= 256 ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private byte[] buildAndCacheThumbBytes(String hashHex, byte[] sourceBytes, int targetSize) {
+        String thumbKey = hashHex + "_" + targetSize;
+        byte[] existing = encodedThumbCache.get(thumbKey);
+        if (existing != null && existing.length >= 64) {
+            return existing;
+        }
+        Bitmap sampled = null;
+        Bitmap scaled = null;
+        try {
+            sampled = decodeSampledBitmap(sourceBytes, targetSize);
+            if (sampled == null) return null;
+            if (sampled.getWidth() == targetSize && sampled.getHeight() == targetSize) {
+                scaled = sampled;
+            } else {
+                scaled = Bitmap.createScaledBitmap(sampled, targetSize, targetSize, true);
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+            scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos);
+            byte[] out = baos.toByteArray();
+            if (out.length >= 64) {
+                encodedThumbCache.put(thumbKey, out);
+                File tmp = new File(cacheDir, thumbKey + ".jpg.tmp");
+                File dst = new File(cacheDir, thumbKey + ".jpg");
+                FileOutputStream fos = null;
+                try {
+                    fos = new FileOutputStream(tmp);
+                    fos.write(out);
+                    fos.close();
+                    fos = null;
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.renameTo(dst);
+                } catch (Throwable ignored) {
+                    if (fos != null) try { fos.close(); } catch (Throwable ignored2) {}
+                }
+                return out;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (scaled != null && scaled != sampled && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (sampled != null && !sampled.isRecycled()) {
+                sampled.recycle();
+            }
+        }
+        return null;
+    }
+
+    private void pruneDiskCacheIfNeeded() {
+        long now = System.currentTimeMillis();
+        if (now - lastDiskPruneMs < 60_000L) return;
+        lastDiskPruneMs = now;
+        try {
+            File[] files = cacheDir.listFiles();
+            if (files == null || files.length == 0) return;
+            long total = 0L;
+            for (File f : files) {
+                if (f.isFile()) total += f.length();
+            }
+            if (total <= MAX_DISK_CACHE_BYTES) return;
+            Arrays.sort(files, new Comparator<File>() {
+                @Override
+                public int compare(File a, File b) {
+                    long diff = a.lastModified() - b.lastModified();
+                    return diff < 0 ? -1 : (diff > 0 ? 1 : 0);
+                }
+            });
+            long target = (long) (MAX_DISK_CACHE_BYTES * 0.8);
+            for (File f : files) {
+                if (total <= target) break;
+                if (f.isFile()) {
+                    long len = f.length();
+                    if (f.delete()) {
+                        total -= len;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1126,6 +1463,7 @@ public final class SkytunesArtworkEngine {
             meta.put("imageFile", imgName);
             meta.put("dominantColorHex", rec.dominantColorHex);
             meta.put("updatedAtMs", System.currentTimeMillis());
+            metaMemCache.put(rec.hashHex, meta);
 
             File tmpMeta = new File(cacheDir, rec.hashHex + ".json.tmp");
             File dstMeta = new File(cacheDir, rec.hashHex + ".json");
@@ -1134,6 +1472,7 @@ public final class SkytunesArtworkEngine {
             mfos.close();
             //noinspection ResultOfMethodCallIgnored
             tmpMeta.renameTo(dstMeta);
+            pruneDiskCacheIfNeeded();
         } catch (Throwable ignored) {
         }
     }

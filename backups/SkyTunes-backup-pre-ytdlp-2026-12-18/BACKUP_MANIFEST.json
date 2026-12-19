@@ -1,0 +1,11 @@
+{
+  "label": "SkyTunes-backup-pre-ytdlp-2026-12-18",
+  "createdAt": "2026-12-18T13:56:27Z",
+  "versionName": "1.6.9",
+  "versionCode": 36,
+  "apkFile": "skytunes-v1.6.9-build36.apk",
+  "apkSizeBytes": 5766160,
+  "apkSha256": "a7f23a28a09a66da231d41b3db5793c3bee9f56a949dd064c6936683dbbc8f7d",
+  "sourceArchive": "source-v1.6.9-build36.tar.gz",
+  "sourceArchiveSha256": "565816c33c7d25a9c95d81bc58c62bb45b0058491f12e683396676a0a0824ab3"
+}

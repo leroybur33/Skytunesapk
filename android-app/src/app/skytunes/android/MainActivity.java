@@ -347,7 +347,7 @@ public class MainActivity extends Activity {
                 return "{\"versionName\":\"" + String.valueOf(info.versionName).replace("\"", "")
                         + "\",\"versionCode\":" + code + "}";
             } catch (Throwable ignored) {
-                return "{\"versionName\":\"1.6.7\",\"versionCode\":34}";
+                return "{\"versionName\":\"1.6.11\",\"versionCode\":38}";
             }
         }
 
@@ -1639,55 +1639,160 @@ public class MainActivity extends Activity {
                     File tempTarget = new File(apkDir, safeName + ".part");
 
                     String currentUrl = resolvedUrl;
+                    long totalSize = -1L;
+                    boolean supportsRange = false;
+
+                    // Probe HEAD for redirects, exact size, and Byte-Range support (bypasses 32 MiB proxy response caps)
                     for (int hop = 0; hop < 6; hop++) {
-                        conn = (HttpURLConnection) new URL(currentUrl).openConnection();
-                        conn.setInstanceFollowRedirects(false);
-                        conn.setConnectTimeout(10000);
-                        conn.setReadTimeout(30000);
-                        int code = conn.getResponseCode();
-                        if (code >= 300 && code < 400) {
-                            String loc = conn.getHeaderField("Location");
-                            conn.disconnect();
-                            conn = null;
+                        HttpURLConnection headConn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                        headConn.setRequestMethod("HEAD");
+                        headConn.setInstanceFollowRedirects(false);
+                        headConn.setConnectTimeout(10000);
+                        headConn.setReadTimeout(15000);
+                        int hCode = headConn.getResponseCode();
+                        if (hCode >= 300 && hCode < 400) {
+                            String loc = headConn.getHeaderField("Location");
+                            headConn.disconnect();
                             if (loc == null || loc.trim().isEmpty()) {
                                 throw new RuntimeException("Broken redirect during APK download");
                             }
                             currentUrl = new URL(new URL(currentUrl), loc.trim()).toString();
                             continue;
                         }
-                        if (code < 200 || code >= 300) {
-                            throw new RuntimeException("HTTP " + code);
+                        if (hCode >= 200 && hCode < 300) {
+                            String szHeader = headConn.getHeaderField("X-Skytunes-Apk-Size");
+                            if (szHeader == null || szHeader.trim().isEmpty()) {
+                                szHeader = headConn.getHeaderField("Content-Length");
+                            }
+                            if (szHeader != null && !szHeader.trim().isEmpty()) {
+                                try {
+                                    totalSize = Long.parseLong(szHeader.trim());
+                                } catch (NumberFormatException ignored) {
+                                }
+                            }
+                            String ar = headConn.getHeaderField("Accept-Ranges");
+                            supportsRange = ar != null && ar.toLowerCase(Locale.US).contains("bytes");
                         }
+                        headConn.disconnect();
                         break;
-                    }
-                    if (conn == null) {
-                        throw new RuntimeException("Too many redirects fetching APK");
-                    }
-
-                    String ct = conn.getContentType();
-                    if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
-                        throw new RuntimeException("Update server returned HTML instead of APK package");
-                    }
-
-                    InputStream in = conn.getInputStream();
-                    byte[] header = new byte[4];
-                    int headerRead = 0;
-                    while (headerRead < 4) {
-                        int r = in.read(header, headerRead, 4 - headerRead);
-                        if (r < 0) break;
-                        headerRead += r;
-                    }
-                    if (headerRead < 2 || header[0] != 'P' || header[1] != 'K') {
-                        throw new RuntimeException("Downloaded file is not a valid Android APK package");
                     }
 
                     fos = new FileOutputStream(tempTarget, false);
-                    fos.write(header, 0, headerRead);
-                    byte[] buf = new byte[32768];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        fos.write(buf, 0, n);
+                    final long chunkBytes = 8L * 1024L * 1024L;
+
+                    if (supportsRange && totalSize > 16L * 1024L * 1024L) {
+                        long received = 0L;
+                        byte[] buf = new byte[65536];
+                        for (long start = 0L; start < totalSize; start += chunkBytes) {
+                            long end = Math.min(totalSize - 1L, start + chunkBytes - 1L);
+                            long expected = end - start + 1L;
+                            boolean chunkOk = false;
+                            Throwable lastChunkErr = null;
+                            for (int attempt = 1; attempt <= 3 && !chunkOk; attempt++) {
+                                HttpURLConnection c = null;
+                                try {
+                                    c = (HttpURLConnection) new URL(currentUrl).openConnection();
+                                    c.setInstanceFollowRedirects(true);
+                                    c.setConnectTimeout(10000);
+                                    c.setReadTimeout(30000);
+                                    c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                                    int code = c.getResponseCode();
+                                    if (code != 206 && code != 200) {
+                                        throw new RuntimeException("HTTP " + code);
+                                    }
+                                    String ct = c.getContentType();
+                                    if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                                        throw new RuntimeException("Update server returned HTML instead of APK package");
+                                    }
+                                    InputStream in = c.getInputStream();
+                                    long chunkRead = 0L;
+                                    int n;
+                                    while ((n = in.read(buf)) != -1) {
+                                        if (start == 0L && chunkRead == 0L) {
+                                            if (n < 2 || buf[0] != 'P' || buf[1] != 'K') {
+                                                throw new RuntimeException("Downloaded file is not a valid Android APK package");
+                                            }
+                                        }
+                                        fos.write(buf, 0, n);
+                                        chunkRead += n;
+                                    }
+                                    if (code == 206 && chunkRead != expected) {
+                                        throw new RuntimeException("Truncated APK chunk (" + chunkRead + "/" + expected + ")");
+                                    }
+                                    received += chunkRead;
+                                    chunkOk = true;
+                                    int pct = (int) Math.min(99L, (received * 100L) / totalSize);
+                                    dispatchApkInstallStatus("downloading", "Downloading " + safeName + " (" + pct + "%)...");
+                                    if (code == 200) {
+                                        // Full file delivered in one shot
+                                        start = totalSize;
+                                    }
+                                } catch (Throwable ce) {
+                                    lastChunkErr = ce;
+                                    if (attempt >= 3) break;
+                                    try { Thread.sleep(400L * attempt); } catch (InterruptedException ignored) {}
+                                } finally {
+                                    if (c != null) c.disconnect();
+                                }
+                            }
+                            if (!chunkOk) {
+                                throw new RuntimeException(lastChunkErr != null ? lastChunkErr.getMessage() : "Chunked APK download failed");
+                            }
+                        }
+                        if (received != totalSize) {
+                            throw new RuntimeException("APK size mismatch (" + received + " of " + totalSize + " bytes)");
+                        }
+                    } else {
+                        for (int hop = 0; hop < 6; hop++) {
+                            conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                            conn.setInstanceFollowRedirects(false);
+                            conn.setConnectTimeout(10000);
+                            conn.setReadTimeout(30000);
+                            int code = conn.getResponseCode();
+                            if (code >= 300 && code < 400) {
+                                String loc = conn.getHeaderField("Location");
+                                conn.disconnect();
+                                conn = null;
+                                if (loc == null || loc.trim().isEmpty()) {
+                                    throw new RuntimeException("Broken redirect during APK download");
+                                }
+                                currentUrl = new URL(new URL(currentUrl), loc.trim()).toString();
+                                continue;
+                            }
+                            if (code < 200 || code >= 300) {
+                                throw new RuntimeException("HTTP " + code);
+                            }
+                            break;
+                        }
+                        if (conn == null) {
+                            throw new RuntimeException("Too many redirects fetching APK");
+                        }
+
+                        String ct = conn.getContentType();
+                        if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                            throw new RuntimeException("Update server returned HTML instead of APK package");
+                        }
+
+                        InputStream in = conn.getInputStream();
+                        byte[] header = new byte[4];
+                        int headerRead = 0;
+                        while (headerRead < 4) {
+                            int r = in.read(header, headerRead, 4 - headerRead);
+                            if (r < 0) break;
+                            headerRead += r;
+                        }
+                        if (headerRead < 2 || header[0] != 'P' || header[1] != 'K') {
+                            throw new RuntimeException("Downloaded file is not a valid Android APK package");
+                        }
+
+                        fos.write(header, 0, headerRead);
+                        byte[] buf = new byte[32768];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            fos.write(buf, 0, n);
+                        }
                     }
+
                     fos.flush();
                     fos.close();
                     fos = null;

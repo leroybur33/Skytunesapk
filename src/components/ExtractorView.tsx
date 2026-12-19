@@ -154,7 +154,7 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
       if (data.relayUrl !== undefined) {
         setRelayInput(data.relayUrl || '');
       }
-      if (data.mode === 'android-native') {
+      if (data.mode === 'android-native' && !data.ffmpegAvailable) {
         setFormat((prev) => (prev === 'mp3' ? 'm4a' : prev));
       }
     } catch {
@@ -172,7 +172,12 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
   };
 
   useEffect(() => {
-    void loadEngineVersion();
+    // Lazy-init yt-dlp + background 24h auto-update check ONLY when user opens Convert/Downloads
+    void fetch('/api/converter/init', { method: 'POST', cache: 'no-store' })
+      .catch(() => {})
+      .finally(() => {
+        void loadEngineVersion();
+      });
     void refreshAutoSave();
 
     const onFolderCallback = () => {
@@ -747,14 +752,18 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               </h2>
               {engineInfo && (
                 <span className="font-mono text-xs font-medium text-slate-500 tabular-nums dark:text-slate-400">
-                  v{engineInfo.version}
+                  {engineInfo.mode === 'yt-dlp' ? `yt-dlp ${engineInfo.version}` : `v${engineInfo.version}`}
                   {engineInfo.serverConfigured
-                    ? ' · Server-First + Phone Fallback'
-                    : engineInfo.mode === 'android-native'
-                      ? ' · On-Phone Engine'
-                      : engineInfo.ffmpegAvailable
-                        ? ' · YTMate Engine · FFmpeg'
-                        : ' · YTMate Engine'}
+                    ? ' · Server-First + yt-dlp Fallback'
+                    : engineInfo.mode === 'yt-dlp'
+                      ? engineInfo.ffmpegAvailable
+                        ? ' · FFmpeg · YTMate Fallback'
+                        : ' · YTMate Fallback'
+                      : engineInfo.mode === 'android-native'
+                        ? ' · On-Phone Engine'
+                        : engineInfo.ffmpegAvailable
+                          ? ' · YTMate Engine · FFmpeg'
+                          : ' · YTMate Engine'}
                 </span>
               )}
             </div>
@@ -983,12 +992,12 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
               >
                 <option value="m4a">M4A / AAC (Fast Native Android & Universal)</option>
                 <option value="mp3">
-                  MP3 {engineInfo?.mode === 'android-native' ? '(YTMate Native MP3)' : '(Universal High Compatibility)'}
+                  MP3 {engineInfo?.mode === 'android-native' && !engineInfo?.ffmpegAvailable ? '(YTMate Native MP3)' : '(Universal High Compatibility)'}
                 </option>
                 <option value="wav">WAV (Uncompressed PCM)</option>
                 <option value="opus">OPUS (Efficient Web Stream)</option>
                 <option value="flac">
-                  FLAC {engineInfo?.mode === 'android-native' ? '(Auto M4A on Device)' : '(Lossless Archive)'}
+                  FLAC {engineInfo?.mode === 'android-native' && !engineInfo?.ffmpegAvailable ? '(Auto M4A on Device)' : '(Lossless Archive)'}
                 </option>
               </select>
             </div>
@@ -1373,11 +1382,15 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
                   >
                     {processedItems.map((doneItem) => {
                       const pathTag =
-                        doneItem.pathUsed === 'server'
-                          ? 'Server'
-                          : doneItem.pathUsed === 'skipped'
-                            ? 'Skipped'
-                            : 'Phone';
+                        doneItem.engineUsed === 'yt-dlp'
+                          ? `yt-dlp${doneItem.engineVersion ? ` ${doneItem.engineVersion}` : ''}`
+                          : doneItem.engineUsed === 'ytmate-fallback'
+                            ? 'YTMate fallback'
+                            : doneItem.pathUsed === 'server'
+                              ? 'Server'
+                              : doneItem.pathUsed === 'skipped'
+                                ? 'Skipped'
+                                : 'Phone';
                       const timeText =
                         typeof doneItem.durationMs === 'number' && doneItem.durationMs > 0
                           ? `${(doneItem.durationMs / 1000).toFixed(2)}s`
@@ -1389,9 +1402,11 @@ const ExtractorViewComponent: React.FC<ExtractorViewProps> = ({
                         >
                           <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">
                             {String(doneItem.index).padStart(2, '0')}. {doneItem.title}
-                            {doneItem.serverFailureReason && doneItem.pathUsed === 'phone'
-                              ? ` (fallback: ${doneItem.serverFailureReason})`
-                              : ''}
+                            {doneItem.primaryFailureReason && doneItem.engineUsed === 'ytmate-fallback'
+                              ? ` (yt-dlp fallback: ${doneItem.primaryFailureReason})`
+                              : doneItem.serverFailureReason && doneItem.pathUsed === 'phone'
+                                ? ` (fallback: ${doneItem.serverFailureReason})`
+                                : ''}
                             {doneItem.status === 'error' && doneItem.error
                               ? ` — Error: ${doneItem.error}`
                               : ''}

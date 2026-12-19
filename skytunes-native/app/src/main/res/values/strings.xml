@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">SkyTunes</string>
+    <string name="widget_description">SkyTunes Native Playback Controls</string>
+</resources>

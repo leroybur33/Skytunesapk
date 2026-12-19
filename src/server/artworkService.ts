@@ -49,10 +49,107 @@ export interface ArtworkLookupInput {
   audioBuffer?: Uint8Array;
   localAudioResolver?: (streamUrl: string) => Promise<Uint8Array | null>;
   disableNetwork?: boolean;
+  /** Skip expensive remote audio-stream header probes (used for list-scroll thumbnails). */
+  thumbMode?: boolean;
 }
 
+export type ServerArtworkSizeBucket = 128 | 256 | 600;
+
+export function normalizeServerArtworkSize(raw?: unknown): ServerArtworkSizeBucket {
+  const n = Number(raw || 0);
+  if (!Number.isFinite(n) || n <= 0) return 600;
+  if (n <= 144) return 128;
+  if (n <= 300) return 256;
+  return 600;
+}
+
+const MAX_MEMORY_META_ENTRIES = 400;
+const MAX_MEMORY_THUMB_ENTRIES = 220;
+const MAX_DISK_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB disk cap
+
 const memoryCache = new Map<string, ResolvedArtworkRecord>();
+const thumbBytesMemoryCache = new Map<
+  string,
+  { bytes: Uint8Array; mimeType: string; width: number; height: number }
+>();
 const inFlightLookups = new Map<string, Promise<ResolvedArtworkRecord>>();
+const inFlightThumbs = new Map<
+  string,
+  Promise<{ bytes: Uint8Array; mimeType: string; width: number; height: number } | null>
+>();
+
+const artworkStats = {
+  requests: 0,
+  memoryHits: 0,
+  diskHits: 0,
+  misses: 0,
+  thumbServed: 0,
+  fullServed: 0,
+  skippedRemoteAudioProbe: 0,
+};
+
+export function getServerArtworkCacheStats() {
+  const totalHits = artworkStats.memoryHits + artworkStats.diskHits;
+  const total = totalHits + artworkStats.misses;
+  return {
+    ...artworkStats,
+    memoryMetaEntries: memoryCache.size,
+    memoryThumbEntries: thumbBytesMemoryCache.size,
+    hitRatePct: total > 0 ? Math.round((totalHits / total) * 1000) / 10 : 0,
+  };
+}
+
+function putMemoryMeta(hashHex: string, record: ResolvedArtworkRecord): void {
+  memoryCache.delete(hashHex);
+  memoryCache.set(hashHex, record);
+  while (memoryCache.size > MAX_MEMORY_META_ENTRIES) {
+    const oldest = memoryCache.keys().next().value;
+    if (!oldest) break;
+    memoryCache.delete(oldest);
+  }
+}
+
+function putThumbMemory(
+  key: string,
+  val: { bytes: Uint8Array; mimeType: string; width: number; height: number }
+): void {
+  thumbBytesMemoryCache.delete(key);
+  thumbBytesMemoryCache.set(key, val);
+  while (thumbBytesMemoryCache.size > MAX_MEMORY_THUMB_ENTRIES) {
+    const oldest = thumbBytesMemoryCache.keys().next().value;
+    if (!oldest) break;
+    thumbBytesMemoryCache.delete(oldest);
+  }
+}
+
+let lastDiskPruneMs = 0;
+async function pruneArtworkDiskCacheIfNeeded(): Promise<void> {
+  const now = Date.now();
+  if (now - lastDiskPruneMs < 60_000) return;
+  lastDiskPruneMs = now;
+  try {
+    const entries = await fsp.readdir(ARTWORK_CACHE_DIR);
+    const stats: Array<{ file: string; size: number; mtimeMs: number }> = [];
+    let totalBytes = 0;
+    for (const file of entries) {
+      const full = path.join(ARTWORK_CACHE_DIR, file);
+      const st = await fsp.stat(full).catch(() => null);
+      if (!st || !st.isFile()) continue;
+      totalBytes += st.size;
+      stats.push({ file: full, size: st.size, mtimeMs: st.mtimeMs });
+    }
+    if (totalBytes <= MAX_DISK_CACHE_BYTES) return;
+    stats.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const targetBytes = Math.floor(MAX_DISK_CACHE_BYTES * 0.8);
+    for (const item of stats) {
+      if (totalBytes <= targetBytes) break;
+      await fsp.rm(item.file, { force: true }).catch(() => {});
+      totalBytes -= item.size;
+    }
+  } catch {
+    // ignore background eviction error
+  }
+}
 
 let cacheDirReady = false;
 async function ensureArtworkCacheDir(): Promise<void> {
@@ -112,6 +209,7 @@ async function writeDiskCacheRecord(
   };
   await fsp.writeFile(tmpMeta, JSON.stringify(diskMeta), 'utf8');
   await fsp.rename(tmpMeta, metaPath);
+  void pruneArtworkDiskCacheIfNeeded();
 }
 
 async function fetchWithTimeout(
@@ -408,6 +506,7 @@ export async function resolveAndCacheArtwork(
   input: ArtworkLookupInput
 ): Promise<ResolvedArtworkRecord> {
   await ensureArtworkCacheDir();
+  artworkStats.requests += 1;
 
   let title = (input.title || '').trim();
   let artist = (input.artist || '').trim();
@@ -415,10 +514,47 @@ export async function resolveAndCacheArtwork(
   let tagSource: ResolvedArtworkRecord['tagSource'] = input.title ? 'metadata' : 'filename';
   let parsedTags: ParsedTrackTags | null = null;
 
-  // Probe MP3 ID3 tags if raw buffer or stream resolver is supplied
+  if (input.fileName && (!title || !cleanLyricsArtistName(artist))) {
+    const fileParsed = parseMp3Id3Tags(new Uint8Array(0), input.fileName);
+    tagSource = 'filename';
+    if (!title) title = fileParsed.title;
+    if (!cleanLyricsArtistName(artist)) artist = fileParsed.artist;
+  }
+
+  // Fast-path cache check FIRST (before ANY network or 256 KB Drive stream probing!)
+  if (!input.audioBuffer) {
+    const initialKey = normalizeArtworkKey(artist, title, input.fileName);
+    const fastMemHit = memoryCache.get(initialKey.hashHex);
+    if (fastMemHit) {
+      const imgPath = path.join(ARTWORK_CACHE_DIR, fastMemHit.imageFile);
+      if (fs.existsSync(imgPath)) {
+        artworkStats.memoryHits += 1;
+        putMemoryMeta(initialKey.hashHex, fastMemHit);
+        return { ...fastMemHit, cached: true };
+      }
+      memoryCache.delete(initialKey.hashHex);
+    }
+    const fastDiskHit = await readDiskCacheRecord(initialKey.hashHex);
+    if (fastDiskHit) {
+      artworkStats.diskHits += 1;
+      putMemoryMeta(initialKey.hashHex, fastDiskHit);
+      return { ...fastDiskHit, cached: true };
+    }
+  }
+
+  // Only probe MP3 ID3 tags on cache miss — and NEVER fetch 256 KB from remote Drive streams for list thumbnails!
   let audioBytes = input.audioBuffer || null;
+  const isRemoteDriveStream = Boolean(
+    input.streamUrl &&
+      (/\/api\/drive\/(auth-)?stream([/?]|$)/i.test(input.streamUrl) ||
+        /^https?:\/\//i.test(input.streamUrl))
+  );
   if (!audioBytes && input.streamUrl && input.localAudioResolver) {
-    audioBytes = await input.localAudioResolver(input.streamUrl).catch(() => null);
+    if (input.thumbMode && isRemoteDriveStream) {
+      artworkStats.skippedRemoteAudioProbe += 1;
+    } else {
+      audioBytes = await input.localAudioResolver(input.streamUrl).catch(() => null);
+    }
   }
   if (audioBytes && audioBytes.length > 10) {
     parsedTags = parseMp3Id3Tags(audioBytes, input.fileName);
@@ -434,21 +570,18 @@ export async function resolveAndCacheArtwork(
       if (!title) title = parsedTags.title;
       if (!cleanLyricsArtistName(artist)) artist = parsedTags.artist;
     }
-  } else if (input.fileName && (!title || !cleanLyricsArtistName(artist))) {
-    const fileParsed = parseMp3Id3Tags(new Uint8Array(0), input.fileName);
-    tagSource = 'filename';
-    if (!title) title = fileParsed.title;
-    if (!cleanLyricsArtistName(artist)) artist = fileParsed.artist;
   }
 
   const keyInfo = normalizeArtworkKey(artist, title, input.fileName);
   const { hashHex, cacheKey, cleanArtist, cleanTitle } = keyInfo;
 
-  // 1. Check in-memory cache
+  // 1. Check in-memory cache (in case ID3 tags resolved to an already-cached canonical artist+title)
   const memHit = memoryCache.get(hashHex);
   if (memHit) {
     const imgPath = path.join(ARTWORK_CACHE_DIR, memHit.imageFile);
     if (fs.existsSync(imgPath)) {
+      artworkStats.memoryHits += 1;
+      putMemoryMeta(hashHex, memHit);
       return { ...memHit, cached: true };
     }
     memoryCache.delete(hashHex);
@@ -457,7 +590,8 @@ export async function resolveAndCacheArtwork(
   // 2. Check disk cache
   const diskHit = await readDiskCacheRecord(hashHex);
   if (diskHit) {
-    memoryCache.set(hashHex, diskHit);
+    artworkStats.diskHits += 1;
+    putMemoryMeta(hashHex, diskHit);
     return { ...diskHit, cached: true };
   }
 
@@ -466,6 +600,8 @@ export async function resolveAndCacheArtwork(
   if (pending) {
     return pending;
   }
+
+  artworkStats.misses += 1;
 
   const job = (async (): Promise<ResolvedArtworkRecord> => {
     let chosenBytes: Uint8Array | null = null;
@@ -503,7 +639,8 @@ export async function resolveAndCacheArtwork(
         chosenWidth = itunesCover.width;
         chosenHeight = itunesCover.height;
         dominantColor = await computeDominantHexColor(chosenBytes, dominantColor);
-      } else {
+      } else if (!input.thumbMode) {
+        // MusicBrainz + CAA can take multiple sequential hops; skip during fast list scrolling
         const mbCover = await searchMusicBrainzCoverArt(cleanTitle, cleanArtist);
         if (mbCover) {
           chosenBytes = mbCover.bytes;
@@ -545,7 +682,7 @@ export async function resolveAndCacheArtwork(
     };
 
     await writeDiskCacheRecord(record, chosenBytes);
-    memoryCache.set(hashHex, record);
+    putMemoryMeta(hashHex, record);
     return record;
   })();
 
@@ -565,5 +702,113 @@ export async function readCachedArtworkBytes(
     return new Uint8Array(await fsp.readFile(imgPath));
   } catch {
     return null;
+  }
+}
+
+/**
+ * Return artwork bytes scaled to the requested thumbnail size bucket (128px / 256px / 600px).
+ * Cached in both RAM LRU and disk so list rows never transfer or decode full 600x600+ bitmaps.
+ */
+export async function readSizedArtworkBytes(
+  record: ResolvedArtworkRecord,
+  requestedSize: ServerArtworkSizeBucket = 600
+): Promise<{ bytes: Uint8Array; mimeType: string; width: number; height: number } | null> {
+  if (requestedSize >= 600 || record.mimeType.includes('svg')) {
+    artworkStats.fullServed += 1;
+    const fullBytes = await readCachedArtworkBytes(record);
+    if (!fullBytes) return null;
+    return {
+      bytes: fullBytes,
+      mimeType: record.mimeType,
+      width: record.width,
+      height: record.height,
+    };
+  }
+
+  artworkStats.thumbServed += 1;
+  const thumbKey = `${record.hashHex}_${requestedSize}`;
+  const memHit = thumbBytesMemoryCache.get(thumbKey);
+  if (memHit) {
+    putThumbMemory(thumbKey, memHit);
+    return memHit;
+  }
+
+  const thumbFile = path.join(ARTWORK_CACHE_DIR, `${thumbKey}.jpg`);
+  try {
+    const diskBytes = await fsp.readFile(thumbFile);
+    if (diskBytes.byteLength >= 64) {
+      const hit = {
+        bytes: new Uint8Array(diskBytes),
+        mimeType: 'image/jpeg',
+        width: requestedSize,
+        height: requestedSize,
+      };
+      putThumbMemory(thumbKey, hit);
+      return hit;
+    }
+  } catch {
+    // not generated yet
+  }
+
+  const pending = inFlightThumbs.get(thumbKey);
+  if (pending) return pending;
+
+  const resizeJob = (async () => {
+    const srcPath = path.join(ARTWORK_CACHE_DIR, record.imageFile);
+    const tmpOut = `${thumbFile}.${process.pid}.${Date.now()}.tmp.jpg`;
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loglevel',
+          'error',
+          '-i',
+          srcPath,
+          '-vf',
+          `scale=${requestedSize}:${requestedSize}:force_original_aspect_ratio=increase,crop=${requestedSize}:${requestedSize}`,
+          '-frames:v',
+          '1',
+          '-q:v',
+          '4',
+          tmpOut,
+        ],
+        { timeout: 5000 }
+      );
+      const resized = new Uint8Array(await fsp.readFile(tmpOut));
+      if (resized.byteLength >= 64) {
+        await fsp.rename(tmpOut, thumbFile).catch(async () => {
+          await fsp.writeFile(thumbFile, resized).catch(() => {});
+          await fsp.rm(tmpOut, { force: true }).catch(() => {});
+        });
+        const entry = {
+          bytes: resized,
+          mimeType: 'image/jpeg',
+          width: requestedSize,
+          height: requestedSize,
+        };
+        putThumbMemory(thumbKey, entry);
+        return entry;
+      }
+    } catch {
+      await fsp.rm(tmpOut, { force: true }).catch(() => {});
+    }
+
+    // Fallback to original cached bytes if ffmpeg resize fails
+    const fullBytes = await readCachedArtworkBytes(record);
+    if (!fullBytes) return null;
+    return {
+      bytes: fullBytes,
+      mimeType: record.mimeType,
+      width: record.width,
+      height: record.height,
+    };
+  })();
+
+  inFlightThumbs.set(thumbKey, resizeJob);
+  try {
+    return await resizeJob;
+  } finally {
+    inFlightThumbs.delete(thumbKey);
   }
 }

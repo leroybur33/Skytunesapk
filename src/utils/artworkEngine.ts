@@ -693,6 +693,7 @@ export function buildArtworkImageUrl(params: {
   fileName?: string;
   streamUrl?: string;
   trackId?: string;
+  size?: 128 | 256 | 600;
 }): string {
   const q = new URLSearchParams();
   if (params.title) q.set('title', params.title);
@@ -703,5 +704,11 @@ export function buildArtworkImageUrl(params: {
     q.set('streamUrl', params.streamUrl);
   }
   if (params.trackId) q.set('trackId', params.trackId);
+  if (params.size) {
+    q.set('size', String(params.size));
+    if (params.size <= 256) {
+      q.set('thumb', '1');
+    }
+  }
   return `/api/artwork/image?${q.toString()}`;
 }

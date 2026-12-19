@@ -225,6 +225,8 @@ export interface ConverterServerConfigStatus {
   note?: string;
 }
 
+export type ConversionEngineUsed = 'yt-dlp' | 'ytmate-fallback' | 'server' | 'skipped';
+
 export interface YtDlpTrackItem {
   index: number;
   title: string;
@@ -241,6 +243,9 @@ export interface YtDlpTrackItem {
   actualFormat?: string;
   autoSaved?: boolean;
   pathUsed?: ConversionPathUsed;
+  engineUsed?: ConversionEngineUsed;
+  engineVersion?: string;
+  primaryFailureReason?: string;
   durationMs?: number;
   serverFailureReason?: string;
   alreadyDownloaded?: boolean;
@@ -271,15 +276,23 @@ export interface YtDlpBatchJob {
 export interface YtDlpEngineInfo {
   ok: boolean;
   version: string;
+  ytdlpVersion?: string;
+  youtubedlAndroidVersion?: string;
+  initialized?: boolean;
+  initializing?: boolean;
   latestVersion?: string | null;
   updateAvailable?: boolean;
   mode: 'skytunes-engine' | 'android-native' | 'remote-relay' | 'yt-dlp';
+  fallbackEngine?: string;
   ffmpegAvailable: boolean;
   canAutoUpdate: boolean;
   supportedFormats: YtDlpFormat[];
   relayUrl?: string;
   serverConfigured?: boolean;
   updatedAt?: string;
+  lastUpdatedAt?: string;
+  lastUpdatedMs?: number;
+  lastUpdateStatus?: string;
   note?: string;
 }
 
@@ -288,6 +301,8 @@ export interface YtDlpUpdateResult {
   updated: boolean;
   previousVersion: string;
   currentVersion: string;
+  lastUpdatedAt?: string;
+  lastUpdatedMs?: number;
   mode: 'skytunes-engine' | 'android-native' | 'remote-relay' | 'yt-dlp';
   message: string;
   error?: string;

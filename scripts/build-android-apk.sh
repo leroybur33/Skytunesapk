@@ -68,11 +68,25 @@ fi
 AAPT_BIN="$(find_sdk_tool aapt || true)"
 ZIPALIGN_BIN="$(find_sdk_tool zipalign || true)"
 APKSIGNER_BIN="$(find_sdk_tool apksigner || true)"
-DEX_BIN="$(find_sdk_tool dalvik-exchange || find_sdk_tool dx || true)"
+R8_JAR="$ROOT_DIR/scripts/tools/r8.jar"
+YTDLP_AAR_DIR="$ANDROID_DIR/libs/youtubedl-android/aar"
+YTDLP_JARS_DIR="$ANDROID_DIR/libs/youtubedl-android/jars"
 
-for req_tool in "$AAPT_BIN" "$ZIPALIGN_BIN" "$APKSIGNER_BIN" "$DEX_BIN"; do
+for req_tool in "$AAPT_BIN" "$ZIPALIGN_BIN" "$APKSIGNER_BIN"; do
   if [[ -z "$req_tool" ]]; then
-    echo "Missing required Android build tool (aapt, zipalign, apksigner, dalvik-exchange/dx)" >&2
+    echo "Missing required Android build tool (aapt, zipalign, apksigner)" >&2
+    exit 1
+  fi
+done
+
+if [[ ! -f "$R8_JAR" ]]; then
+  echo "Missing Google R8/D8 jar at $R8_JAR" >&2
+  exit 1
+fi
+
+for aar in library-0.18.1.aar ffmpeg-0.18.1.aar common-0.18.1.aar; do
+  if [[ ! -f "$YTDLP_AAR_DIR/$aar" ]]; then
+    echo "Missing youtubedl-android AAR: $YTDLP_AAR_DIR/$aar" >&2
     exit 1
   fi
 done
@@ -84,10 +98,31 @@ npm run build
 
 echo "==> Preparing Android build workspace..."
 rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/obj" "$BUILD_DIR/apk" "$BUILD_DIR/assets/www" "$BUILD_DIR/res" "$OUT_DIR" "$KEYSTORE_DIR"
+mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/obj" "$BUILD_DIR/apk/lib/arm64-v8a" "$BUILD_DIR/apk/lib/armeabi-v7a" \
+  "$BUILD_DIR/assets/www" "$BUILD_DIR/res/raw" "$BUILD_DIR/aar-classes" "$OUT_DIR" "$KEYSTORE_DIR"
 
 cp -r "$ROOT_DIR/dist/." "$BUILD_DIR/assets/www/"
 cp -r "$ANDROID_DIR/res/." "$BUILD_DIR/res/"
+
+echo "==> Extracting youtubedl-android:0.18.1 (Python + yt-dlp + FFmpeg)..."
+for name in library ffmpeg common; do
+  mkdir -p "$BUILD_DIR/aar-unpack/$name"
+  unzip -q -o "$YTDLP_AAR_DIR/${name}-0.18.1.aar" -d "$BUILD_DIR/aar-unpack/$name"
+  cp "$BUILD_DIR/aar-unpack/$name/classes.jar" "$BUILD_DIR/aar-classes/${name}-classes.jar"
+done
+
+# Copy bundled yt-dlp zipapp into res/raw/ytdlp (used by com.yausername.youtubedl_android.R.raw.ytdlp)
+cp "$BUILD_DIR/aar-unpack/library/res/raw/ytdlp" "$BUILD_DIR/res/raw/ytdlp"
+
+# Copy ARM64 + ARMv7 native libraries (Python, QuickJS, FFmpeg, FFprobe)
+for abi in arm64-v8a armeabi-v7a; do
+  if [[ -d "$BUILD_DIR/aar-unpack/library/jni/$abi" ]]; then
+    cp -f "$BUILD_DIR/aar-unpack/library/jni/$abi/"*.so "$BUILD_DIR/apk/lib/$abi/"
+  fi
+  if [[ -d "$BUILD_DIR/aar-unpack/ffmpeg/jni/$abi" ]]; then
+    cp -f "$BUILD_DIR/aar-unpack/ffmpeg/jni/$abi/"*.so "$BUILD_DIR/apk/lib/$abi/"
+  fi
+done
 
 # Generate mipmap launcher icons from PWA 512x512 artwork using ffmpeg
 mkdir -p "$BUILD_DIR/res/mipmap-mdpi" "$BUILD_DIR/res/mipmap-hdpi" "$BUILD_DIR/res/mipmap-xhdpi" "$BUILD_DIR/res/mipmap-xxhdpi" "$BUILD_DIR/res/mipmap-xxxhdpi"
@@ -97,24 +132,40 @@ ffmpeg -y -loglevel error -i "$ROOT_DIR/public/pwa-512x512.png" -vf scale=96:96 
 ffmpeg -y -loglevel error -i "$ROOT_DIR/public/pwa-512x512.png" -vf scale=144:144 "$BUILD_DIR/res/mipmap-xxhdpi/ic_launcher.png"
 ffmpeg -y -loglevel error -i "$ROOT_DIR/public/pwa-512x512.png" -vf scale=192:192 "$BUILD_DIR/res/mipmap-xxxhdpi/ic_launcher.png"
 
-echo "==> Generating R.java..."
+echo "==> Generating R.java (including com.yausername.youtubedl_android.R)..."
 "$AAPT_BIN" package -f -m \
+  --extra-packages com.yausername.youtubedl_android \
   -J "$BUILD_DIR/gen" \
   -M "$ANDROID_DIR/AndroidManifest.xml" \
   -S "$BUILD_DIR/res" \
   -I "$ANDROID_JAR"
 
+# Build Java compile & DEX dependency classpath
+DEP_JARS=()
+for jar in "$BUILD_DIR/aar-classes/"*.jar "$YTDLP_JARS_DIR/"*.jar; do
+  DEP_JARS+=("$jar")
+done
+COMPILE_CP="$(IFS=:; echo "${DEP_JARS[*]}")"
+
 echo "==> Compiling Java sources..."
 find "$ANDROID_DIR/src" "$BUILD_DIR/gen" -name "*.java" > "$BUILD_DIR/sources.txt"
 javac -source 1.8 -target 1.8 -encoding UTF-8 \
   -bootclasspath "$ANDROID_JAR" \
+  -classpath "$COMPILE_CP" \
   -d "$BUILD_DIR/obj" \
   @"$BUILD_DIR/sources.txt"
 
-echo "==> Converting classes to Dalvik DEX..."
-"$DEX_BIN" --dex --output="$BUILD_DIR/apk/classes.dex" "$BUILD_DIR/obj"
+echo "==> Converting classes + youtubedl-android libraries to Dalvik DEX via D8..."
+(cd "$BUILD_DIR/obj" && jar cf "$BUILD_DIR/app-classes.jar" .)
+java -Xmx1536m -cp "$R8_JAR" com.android.tools.r8.D8 \
+  --release \
+  --min-api 24 \
+  --lib "$ANDROID_JAR" \
+  --output "$BUILD_DIR/apk" \
+  "$BUILD_DIR/app-classes.jar" \
+  "${DEP_JARS[@]}"
 
-echo "==> Packaging APK with bundled web assets..."
+echo "==> Packaging APK with bundled web assets & native yt-dlp/FFmpeg libs..."
 "$AAPT_BIN" package -f \
   -M "$ANDROID_DIR/AndroidManifest.xml" \
   -S "$BUILD_DIR/res" \
@@ -151,5 +202,20 @@ echo "==> Signing APK..."
 echo "==> Verifying APK signature..."
 "$APKSIGNER_BIN" verify --verbose "$OUT_DIR/skytunes.apk"
 
+PERSIST_DIR="${SKYTUNES_DATA_DIR:-$HOME/.skytunes}/apk-release"
+mkdir -p "$PERSIST_DIR"
+cp -f "$OUT_DIR/skytunes.apk" "$PERSIST_DIR/skytunes.apk"
+APK_SIZE_BYTES=$(stat -c%s "$OUT_DIR/skytunes.apk")
+VER_CODE=$("$AAPT_BIN" dump badging "$OUT_DIR/skytunes.apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n1)
+VER_NAME=$("$AAPT_BIN" dump badging "$OUT_DIR/skytunes.apk" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n1)
+cat > "$PERSIST_DIR/skytunes.apk.meta.json" <<EOF
+{
+  "versionName": "${VER_NAME:-1.6.10}",
+  "versionCode": ${VER_CODE:-37},
+  "sizeBytes": ${APK_SIZE_BYTES}
+}
+EOF
+cp -f "$PERSIST_DIR/skytunes.apk.meta.json" "$OUT_DIR/skytunes.apk.meta.json"
+
 rm -rf "$BUILD_DIR"
-ls -lh "$OUT_DIR/skytunes.apk"
+ls -lh "$OUT_DIR/skytunes.apk" "$PERSIST_DIR/skytunes.apk"

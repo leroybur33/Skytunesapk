@@ -268,10 +268,16 @@ public class PlaybackService extends MediaBrowserService {
     private boolean isMuted = false;
 
     private long lastSyncElapsedMs = 0L;
+    private long lastMediaSessionSyncElapsedMs = 0L;
+    private long lastNotificationDurationMs = 0L;
     private long lastPersistElapsedMs = 0L;
     private long lastProgressValueMs = -1L;
     private long lastProgressAdvancedAtMs = 0L;
+    private long activeStallStartElapsedMs = 0L;
+    private int sessionStallCount = 0;
+    private String prefetchedNextTrackId = "";
     private boolean notificationPosted = false;
+    private boolean isForegroundServiceActive = false;
     private volatile boolean explicitlyStopped = false;
     private boolean hasAudioFocus = false;
     private boolean pausedByTransientFocusLoss = false;
@@ -471,7 +477,13 @@ public class PlaybackService extends MediaBrowserService {
 
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wm != null) {
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "skytunes:WifiLock");
+            // API 29+ deprecates WIFI_MODE_FULL_HIGH_PERF in favor of WIFI_MODE_FULL_LOW_LATENCY (4)
+            int wifiLockMode = Build.VERSION.SDK_INT >= 29 ? 4 : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            try {
+                wifiLock = wm.createWifiLock(wifiLockMode, "skytunes:WifiLock");
+            } catch (Throwable fallback) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "skytunes:WifiLock");
+            }
             wifiLock.setReferenceCounted(false);
         }
 
@@ -768,7 +780,7 @@ public class PlaybackService extends MediaBrowserService {
                 currentIsFavorite = intent.getBooleanExtra(EXTRA_IS_FAVORITE, false);
                 updateMediaSessionPlaybackState();
             } else if (ACTION_SET_NORMALIZATION.equals(act)) {
-                normalizationEnabled = intent.getBooleanExtra(EXTRA_NORMALIZATION_ENABLED, true);
+                normalizationEnabled = intent.getBooleanExtra(EXTRA_NORMALIZATION_ENABLED, false);
                 applyLoudnessToActiveSession();
                 persistAudioStateAsync();
             } else if (ACTION_SET_AUDIO_FX_CONFIG.equals(act) || ACTION_SET_DOLBY_CONFIG.equals(act)) {
@@ -791,8 +803,9 @@ public class PlaybackService extends MediaBrowserService {
                     applyQueueReorderInPlace(qJson, qIdx);
                 }
             } else if (ACTION_STOP.equals(act)) {
-                if (Build.VERSION.SDK_INT >= 26) {
+                if (Build.VERSION.SDK_INT >= 26 && !isForegroundServiceActive) {
                     startForegroundWithMedia(buildMediaNotification());
+                    isForegroundServiceActive = true;
                 }
                 stopPlaybackAndDismissNotification();
                 return START_NOT_STICKY;
@@ -1009,7 +1022,7 @@ public class PlaybackService extends MediaBrowserService {
             try {
                 PlaybackState stopState = new PlaybackState.Builder()
                         .setActions(0L)
-                        .setState(PlaybackState.STATE_STOPPED, currentPositionMs, 0.0f)
+                        .setState(PlaybackState.STATE_STOPPED, Math.max(0L, currentPositionMs), 0.0f, SystemClock.elapsedRealtime())
                         .build();
                 mediaSession.setPlaybackState(stopState);
                 mediaSession.setActive(false);
@@ -1017,6 +1030,9 @@ public class PlaybackService extends MediaBrowserService {
             }
         }
         notificationPosted = false;
+        isForegroundServiceActive = false;
+        activeStallStartElapsedMs = 0L;
+        prefetchedNextTrackId = "";
         SkytunesWidgetProvider.updateAllWidgets(this, currentTitle, currentArtist, false);
         try {
             stopForeground(true);
@@ -1487,14 +1503,33 @@ public class PlaybackService extends MediaBrowserService {
                     currentIsBuffering = false;
                     currentIsPlaying = true;
                     playbackError = "";
+                    activeStallStartElapsedMs = 0L;
+                    prefetchedNextTrackId = "";
                     lastSyncElapsedMs = SystemClock.elapsedRealtime();
                     lastProgressAdvancedAtMs = lastSyncElapsedMs;
 
-                    scheduleGaplessNextPlayer();
+                    // Defer next-track prefetch & gapless prep until current track is safely buffered in onNativeTick()
                     refreshNotificationAndSession();
                     emitNativeSnapshot();
                     restartTicker();
                     persistAudioStateAsync();
+                }
+            });
+
+            mp.setOnSeekCompleteListener(new MediaPlayer.OnSeekCompleteListener() {
+                @Override
+                public void onSeekComplete(MediaPlayer seekPlayer) {
+                    if (seq != playSessionSeq || activeDeck != targetDeck) return;
+                    try {
+                        int exactPos = seekPlayer.getCurrentPosition();
+                        if (exactPos >= 0) {
+                            currentPositionMs = exactPos;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    lastSyncElapsedMs = SystemClock.elapsedRealtime();
+                    updateMediaSessionPlaybackState();
+                    emitNativeSnapshot();
                 }
             });
 
@@ -1512,10 +1547,31 @@ public class PlaybackService extends MediaBrowserService {
                     if (seq != playSessionSeq || activeDeck != targetDeck) return false;
                     if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
                         currentIsBuffering = true;
+                        activeStallStartElapsedMs = SystemClock.elapsedRealtime();
+                        sessionStallCount++;
+                        try {
+                            int exactPos = player.getCurrentPosition();
+                            if (exactPos >= 0) currentPositionMs = exactPos;
+                        } catch (Throwable ignored) {
+                        }
+                        Log.w(TAG, "Playback stall #" + sessionStallCount + " started on track=" + currentTrackId
+                                + " posMs=" + currentPositionMs + " net=" + getActiveNetworkTypeLabel());
+                        updateMediaSessionPlaybackState();
                         emitNativeSnapshot();
                     } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
                         currentIsBuffering = false;
-                        lastProgressAdvancedAtMs = SystemClock.elapsedRealtime();
+                        long nowMs = SystemClock.elapsedRealtime();
+                        long stallDurMs = activeStallStartElapsedMs > 0L ? (nowMs - activeStallStartElapsedMs) : 0L;
+                        activeStallStartElapsedMs = 0L;
+                        lastProgressAdvancedAtMs = nowMs;
+                        try {
+                            int exactPos = player.getCurrentPosition();
+                            if (exactPos >= 0) currentPositionMs = exactPos;
+                        } catch (Throwable ignored) {
+                        }
+                        Log.i(TAG, "Playback stall recovered in " + stallDurMs + "ms on track=" + currentTrackId
+                                + " posMs=" + currentPositionMs + " net=" + getActiveNetworkTypeLabel());
+                        updateMediaSessionPlaybackState();
                         emitNativeSnapshot();
                     }
                     return false;
@@ -1824,8 +1880,9 @@ public class PlaybackService extends MediaBrowserService {
 
                 attachAudioEffectsToPlayer(gPlayer);
                 applyDeckVolumes();
+                prefetchedNextTrackId = "";
                 probeAudioSpecsAsync(track.id, resolveLocalStreamUrl(track.streamUrl));
-                scheduleGaplessNextPlayer();
+                // Defer next-track prefetch & gapless prep until this track is safely buffered
                 refreshNotificationAndSession();
                 emitNativeSnapshot();
                 persistAudioStateAsync();
@@ -1941,6 +1998,7 @@ public class PlaybackService extends MediaBrowserService {
                 int clamped = (int) Math.max(0L, dur > 0 ? Math.min(valueMs, dur) : valueMs);
                 active.seekTo(clamped);
                 currentPositionMs = clamped;
+                lastSyncElapsedMs = SystemClock.elapsedRealtime();
                 updateMediaSessionPlaybackState();
                 emitNativeSnapshot();
                 persistAudioStateAsync();
@@ -2149,18 +2207,54 @@ public class PlaybackService extends MediaBrowserService {
             if (active.isPlaying()) {
                 int pos = active.getCurrentPosition();
                 int dur = active.getDuration();
+                long nowTick = SystemClock.elapsedRealtime();
                 if (pos >= 0) {
                     currentPositionMs = pos;
                     if (pos != lastProgressValueMs) {
                         lastProgressValueMs = pos;
-                        lastProgressAdvancedAtMs = SystemClock.elapsedRealtime();
+                        lastProgressAdvancedAtMs = nowTick;
                         if (pos > 8000) {
                             if (streamRetryCount > 0) streamRetryCount = 0;
                             if (midStreamDropRetries > 0) midStreamDropRetries = 0;
                         }
                     }
                 }
-                if (dur > 0) currentDurationMs = dur;
+                if (dur > 0) {
+                    boolean durationBecameKnown = (lastNotificationDurationMs <= 0L && dur > 0);
+                    currentDurationMs = dur;
+                    if (durationBecameKnown) {
+                        refreshNotificationAndSession();
+                    }
+                }
+
+                // Keep notification / lock-screen progress marker tightly synchronized (~1s interval)
+                if (nowTick - lastMediaSessionSyncElapsedMs >= 1000L) {
+                    updateMediaSessionPlaybackState();
+                }
+
+                // Strictly bounded single next-track prefetch + gapless prep ONLY after current track is safely buffered
+                if (!currentIsBuffering
+                        && !isCrossfading
+                        && localServer != null
+                        && localServer.isCurrentTrackSafelyBuffered()
+                        && (pos >= 15000 || (dur > 0 && (dur - pos) <= 35000))) {
+                    int nextIdx = getNextIndex(false);
+                    if (nextIdx >= 0 && nextIdx < queue.size() && nextIdx != queueIndex) {
+                        NativeTrackItem nextTrack = queue.get(nextIdx);
+                        if (nextTrack != null && nextTrack.id != null && !nextTrack.id.equals(prefetchedNextTrackId)) {
+                            if (isNetworkConnected() && nextTrack.streamUrl != null && !nextTrack.streamUrl.isEmpty()) {
+                                prefetchedNextTrackId = nextTrack.id;
+                                localServer.prefetchNextTrackStreamUrl(nextTrack.streamUrl);
+                            }
+                        }
+                        if (crossfadeSeconds == 0
+                                && !"one".equals(repeatMode)
+                                && !"end-of-song".equals(sleepMode)
+                                && (dur <= 0 || (dur - pos) <= 24000 || (nextTrack != null && localServer.getLocalCachedFileForUrl(nextTrack.streamUrl) != null))) {
+                            scheduleGaplessNextPlayer();
+                        }
+                    }
+                }
 
                 if (crossfadeSeconds > 0 && dur > (crossfadeSeconds * 1000 + 2000)
                         && pos >= dur - (crossfadeSeconds * 1000)
@@ -2815,8 +2909,30 @@ public class PlaybackService extends MediaBrowserService {
             public void run() {
                 MediaExtractor extractor = null;
                 try {
+                    String dataSourcePath = url;
+                    boolean isDriveProxy = url.contains("/api/drive/stream");
+                    if (isDriveProxy) {
+                        // Never open a competing upstream Drive HTTP connection at 0:00 just to probe specs!
+                        // Wait briefly for the progressive disk cache to finish, then probe the local file directly.
+                        File localFile = localServer != null ? localServer.getLocalCachedFileForUrl(url) : null;
+                        int attempts = 0;
+                        while (localFile == null && attempts < 12 && trackId.equals(currentTrackId)) {
+                            try {
+                                Thread.sleep(1500L);
+                            } catch (InterruptedException ie) {
+                                return;
+                            }
+                            attempts++;
+                            localFile = localServer != null ? localServer.getLocalCachedFileForUrl(url) : null;
+                        }
+                        if (localFile == null || !trackId.equals(currentTrackId)) {
+                            return;
+                        }
+                        dataSourcePath = localFile.getAbsolutePath();
+                    }
+
                     extractor = new MediaExtractor();
-                    extractor.setDataSource(url);
+                    extractor.setDataSource(dataSourcePath);
                     int numTracks = extractor.getTrackCount();
                     for (int i = 0; i < numTracks; i++) {
                         MediaFormat fmt = extractor.getTrackFormat(i);
@@ -2835,6 +2951,7 @@ public class PlaybackService extends MediaBrowserService {
                             if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                                 specs.put("channels", fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
                             }
+                            if (!trackId.equals(currentTrackId)) break;
                             currentTrackSpecsTrackId = trackId;
                             currentTrackSpecsJson = specs;
                             mainHandler.post(new Runnable() {
@@ -2857,6 +2974,20 @@ public class PlaybackService extends MediaBrowserService {
                 }
             }
         });
+    }
+
+    private String getActiveNetworkTypeLabel() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return "unknown";
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            if (ni == null || !ni.isConnected()) return "offline";
+            if (ni.getType() == ConnectivityManager.TYPE_WIFI) return "wifi";
+            if (ni.getType() == ConnectivityManager.TYPE_MOBILE) return "mobile";
+            return ni.getTypeName() != null ? ni.getTypeName().toLowerCase(Locale.US) : "other";
+        } catch (Throwable ignored) {
+            return "unknown";
+        }
     }
 
     private static String mapMimeToCodec(String mime) {
@@ -3051,7 +3182,7 @@ public class PlaybackService extends MediaBrowserService {
             }
             String rep = obj.optString("repeatMode", repeatMode);
             boolean eqOn = obj.optBoolean("eqEnabled", false);
-            normalizationEnabled = obj.optBoolean("normalizationEnabled", true);
+            normalizationEnabled = obj.optBoolean("normalizationEnabled", false);
             masterVolume = (float) Math.max(0.0, Math.min(1.0, obj.optDouble("masterVolume", 0.85)));
             isMuted = obj.optBoolean("isMuted", false);
             String savedFx = obj.optString("audioFxConfigJson", "");
@@ -3147,6 +3278,10 @@ public class PlaybackService extends MediaBrowserService {
                 : this.currentPositionMs;
         boolean positionJumped = Math.abs(nextPos - expectedPos) > 2500L;
 
+        boolean trackChanged = !normalizedArt.equals(this.currentArtworkUrl)
+                || !nextTitle.equals(this.currentTitle)
+                || !nextArtist.equals(this.currentArtist);
+
         this.currentTitle = nextTitle;
         this.currentArtist = nextArtist;
         this.currentAlbum = nextAlbum;
@@ -3155,9 +3290,7 @@ public class PlaybackService extends MediaBrowserService {
         this.currentDurationMs = nextDur;
         this.lastSyncElapsedMs = nowElapsed;
 
-        if (!normalizedArt.equals(this.currentArtworkUrl)
-                || !nextTitle.equals(this.currentTitle)
-                || !nextArtist.equals(this.currentArtist)) {
+        if (trackChanged) {
             resolveArtworkForCurrentTrack(
                     this.currentTrackId,
                     this.currentTitle,
@@ -3403,9 +3536,17 @@ public class PlaybackService extends MediaBrowserService {
                 ? PlaybackState.STATE_BUFFERING
                 : (currentIsPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
 
+        long nowElapsed = SystemClock.elapsedRealtime();
+        // Speed MUST be 0 when paused or buffering so Android/Samsung notification seek bar never drifts ahead!
+        float speed = (currentIsPlaying && !currentIsBuffering) ? 1.0f : 0.0f;
+        long clampedPos = Math.max(0L, currentPositionMs);
+        if (currentDurationMs > 0L && clampedPos > currentDurationMs) {
+            clampedPos = currentDurationMs;
+        }
+
         PlaybackState.Builder stateBuilder = new PlaybackState.Builder()
                 .setActions(actions)
-                .setState(pbState, currentPositionMs, currentIsPlaying ? 1.0f : 0.0f);
+                .setState(pbState, clampedPos, speed, nowElapsed);
 
         stateBuilder.addCustomAction(new PlaybackState.CustomAction.Builder(
                 "ACTION_FAVORITE",
@@ -3413,27 +3554,33 @@ public class PlaybackService extends MediaBrowserService {
                 currentIsFavorite ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off
         ).build());
 
+        lastMediaSessionSyncElapsedMs = nowElapsed;
         mediaSession.setPlaybackState(stateBuilder.build());
     }
 
     private void refreshNotificationAndSession() {
         if (mediaSession != null) {
+            String mediaId = (currentTrackId != null && !currentTrackId.isEmpty())
+                    ? currentTrackId
+                    : (currentTitle + "::" + currentArtist);
             MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, mediaId)
                     .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
                     .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, currentTitle)
                     .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
                     .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, currentArtist)
                     .putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum)
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs);
-            Bitmap art = currentArtwork != null ? currentArtwork : defaultArtwork;
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, Math.max(0L, currentDurationMs));
+            Bitmap art = (currentArtwork != null && !currentArtwork.isRecycled()) ? currentArtwork : defaultArtwork;
             if (art == null) {
-                art = SkytunesArtworkEngine.generateGradientBitmap(currentTitle, currentArtist, SkytunesArtworkEngine.MIN_COVER_SIZE_PX);
+                art = SkytunesArtworkEngine.generateGradientBitmap(currentTitle, currentArtist, 256);
             }
             if (art != null) {
                 meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art);
                 meta.putBitmap(MediaMetadata.METADATA_KEY_ART, art);
                 meta.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, art);
             }
+            lastNotificationDurationMs = currentDurationMs;
             mediaSession.setMetadata(meta.build());
             updateMediaSessionPlaybackState();
             mediaSession.setActive(true);
@@ -3445,12 +3592,16 @@ public class PlaybackService extends MediaBrowserService {
         boolean shouldForeground = currentIsPlaying || currentIsBuffering;
         if (shouldForeground) {
             startForegroundWithMedia(notification);
+            isForegroundServiceActive = true;
             notificationPosted = true;
         } else {
-            if (Build.VERSION.SDK_INT >= 26) {
-                startForegroundWithMedia(notification);
+            if (isForegroundServiceActive) {
+                try {
+                    stopForeground(false);
+                } catch (Throwable ignored) {
+                }
+                isForegroundServiceActive = false;
             }
-            stopForeground(false);
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
                 nm.notify(NOTIFICATION_ID, notification);
@@ -3478,7 +3629,13 @@ public class PlaybackService extends MediaBrowserService {
         if (Build.VERSION.SDK_INT >= 23) {
             flags |= PendingIntent.FLAG_IMMUTABLE;
         }
-        if (Build.VERSION.SDK_INT >= 26) {
+        // Only use getForegroundService when the action will start/resume foreground playback
+        // (avoids ForegroundServiceDidNotStartInTimeException when pausing an already-foregrounded service)
+        boolean expectsForegroundStart = ACTION_PLAY.equals(action)
+                || ACTION_NEXT.equals(action)
+                || ACTION_PREV.equals(action)
+                || (ACTION_TOGGLE_PLAY.equals(action) && !currentIsPlaying);
+        if (Build.VERSION.SDK_INT >= 26 && expectsForegroundStart) {
             try {
                 Method m = PendingIntent.class.getMethod(
                         "getForegroundService", Context.class, int.class, Intent.class, int.class);

@@ -42,6 +42,8 @@ import type {
   ThemeMode,
   TrackAudioSpecs,
   VisualizerStyle,
+  YtDlpEngineInfo,
+  YtDlpUpdateResult,
 } from '../types/skytunes';
 import {
   DEFAULT_EQ_PRESETS,
@@ -145,6 +147,10 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
     }
   });
   const [latestApkInfo, setLatestApkInfo] = useState<ApkReleaseInfo | null>(null);
+  const [nativeApkInfo, setNativeApkInfo] = useState<(ApkReleaseInfo & { abi?: string; zeroWebView?: boolean }) | null>(null);
+  const [isDownloadingNativeApk, setIsDownloadingNativeApk] = useState(false);
+  const [nativeDownloadPct, setNativeDownloadPct] = useState<number | null>(null);
+  const [nativeApkNotice, setNativeApkNotice] = useState<string | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isDownloadingApk, setIsDownloadingApk] = useState(false);
   const [apkNotice, setApkNotice] = useState<string | null>(null);
@@ -174,9 +180,17 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
     }
   }, []);
 
-  const effectiveVersionName = latestApkInfo?.versionName || installedApkInfo?.versionName || '1.6.9';
-  const effectiveVersionCode = latestApkInfo?.versionCode ?? installedApkInfo?.versionCode ?? 36;
+  const effectiveVersionName = latestApkInfo?.versionName || installedApkInfo?.versionName || '1.6.11';
+  const effectiveVersionCode = latestApkInfo?.versionCode ?? installedApkInfo?.versionCode ?? 38;
   const [clearingCache, setClearingCache] = useState(false);
+
+  // yt-dlp engine version & manual update state (read-only on Settings open; never blocks startup)
+  const [ytDlpInfo, setYtDlpInfo] = useState<YtDlpEngineInfo | null>(null);
+  const [isUpdatingYtDlp, setIsUpdatingYtDlp] = useState(false);
+  const [ytDlpNotice, setYtDlpNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   // Server-First Converter Endpoint state (encrypted on-device, never baked into APK)
   const [serverConfig, setServerConfig] = useState<ConverterServerConfigStatus>({
@@ -245,7 +259,122 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     void fetchLatestApkInfo(false);
+    void (async () => {
+      try {
+        const res = await fetch(`/api/mobile/native-apk-info?t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = (await res.json()) as ApkReleaseInfo & { abi?: string; zeroWebView?: boolean };
+          if (data.available) setNativeApkInfo(data);
+        }
+      } catch {
+        // ignore
+      }
+    })();
   }, [fetchLatestApkInfo]);
+
+  const handleDownloadNativeApk = async () => {
+    if (isDownloadingNativeApk) return;
+    setIsDownloadingNativeApk(true);
+    setNativeDownloadPct(0);
+    setNativeApkNotice('Connecting to release server for SkyTunes v2.0.0-native.apk...');
+    try {
+      const infoRes = await fetch(`/api/mobile/native-apk-info?t=${Date.now()}`, {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!infoRes.ok) throw new Error(`HTTP ${infoRes.status}`);
+      const info = (await infoRes.json()) as ApkReleaseInfo & { abi?: string; recommendedChunkBytes?: number };
+      if (!info.available || !info.sizeBytes) {
+        throw new Error('Native APK not available on server.');
+      }
+      setNativeApkInfo(info);
+      const totalSize = info.sizeBytes;
+      const chunkBytes = Math.min(Math.max(info.recommendedChunkBytes || 8 * 1024 * 1024, 1024 * 1024), 12 * 1024 * 1024);
+      const dlUrl = info.downloadUrl || `/api/mobile/skytunes-native.apk?v=${info.versionCode}`;
+      const fileName = info.fileName || `SkyTunes-v${info.versionName}.apk`;
+      const totalMb = (totalSize / (1024 * 1024)).toFixed(2);
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+
+      for (let start = 0; start < totalSize; start += chunkBytes) {
+        const end = Math.min(totalSize - 1, start + chunkBytes - 1);
+        const expectedLen = end - start + 1;
+        let part: Uint8Array | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const chunkRes = await fetch(dlUrl, {
+              credentials: 'include',
+              cache: 'no-store',
+              headers: { Range: `bytes=${start}-${end}` },
+            });
+            if (chunkRes.status !== 206 && chunkRes.status !== 200) {
+              throw new Error(`HTTP ${chunkRes.status}`);
+            }
+            const bytes = new Uint8Array(await chunkRes.arrayBuffer());
+            if (chunkRes.status === 206 && bytes.byteLength !== expectedLen) {
+              throw new Error(`Truncated chunk (${bytes.byteLength}/${expectedLen})`);
+            }
+            if (start === 0 && (bytes.byteLength < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b)) {
+              throw new Error('Invalid APK archive header');
+            }
+            part = bytes;
+            break;
+          } catch (err) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+          }
+        }
+        if (!part) throw lastErr instanceof Error ? lastErr : new Error('Chunk download failed');
+        chunks.push(part);
+        received += part.byteLength;
+        const pct = Math.min(99, Math.round((received / totalSize) * 100));
+        setNativeDownloadPct(pct);
+        setNativeApkNotice(
+          `Downloading ${fileName}: ${pct}% (${(received / (1024 * 1024)).toFixed(1)} / ${totalMb} MB)...`
+        );
+      }
+
+      setNativeDownloadPct(100);
+      const blob = new Blob(chunks as BlobPart[], { type: 'application/vnd.android.package-archive' });
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = fileName;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try {
+          document.body.removeChild(a);
+          URL.revokeObjectURL(objUrl);
+        } catch {
+          // ignore
+        }
+      }, 10000);
+      setNativeApkNotice(`Saved ${fileName} (${totalMb} MB). Open it on your Galaxy A16 to install.`);
+    } catch (err) {
+      setNativeApkNotice(
+        `Direct download failed (${err instanceof Error ? err.message : 'network error'}). Tap "Open Native Installer Tab" or copy the link below.`
+      );
+    } finally {
+      setIsDownloadingNativeApk(false);
+    }
+  };
+
+  const handleCopyNativeApkLink = async () => {
+    const url =
+      nativeApkInfo?.browserUrl ||
+      (typeof window !== 'undefined'
+        ? `${window.location.origin}/api/mobile/install-native`
+        : '/api/mobile/install-native');
+    try {
+      await navigator.clipboard.writeText(url);
+      setNativeApkNotice(`Copied native installer link (${url}). Paste into Chrome on your Galaxy A16.`);
+    } catch {
+      setNativeApkNotice(`Installer URL: ${url}`);
+    }
+  };
 
   const loadServerConfigStatus = useCallback(async () => {
     try {
@@ -262,6 +391,64 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     void loadServerConfigStatus();
   }, [loadServerConfigStatus]);
+
+  const loadYtDlpInfo = useCallback(async () => {
+    try {
+      const res = await fetch('/api/converter/version', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as YtDlpEngineInfo;
+      setYtDlpInfo(data);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadYtDlpInfo();
+  }, [loadYtDlpInfo]);
+
+  const handleUpdateYtDlpNow = async () => {
+    setIsUpdatingYtDlp(true);
+    setYtDlpNotice(null);
+    try {
+      const res = await fetch('/api/converter/update', { method: 'POST' });
+      const data = (await res.json()) as YtDlpUpdateResult;
+      if (res.ok && data.ok) {
+        setYtDlpNotice({
+          ok: true,
+          message: data.message || `yt-dlp ${data.currentVersion} is up to date.`,
+        });
+        await loadYtDlpInfo();
+      } else {
+        setYtDlpNotice({
+          ok: false,
+          message:
+            data.error ||
+            data.message ||
+            `Update failed (kept yt-dlp ${data.currentVersion || ytDlpInfo?.version || 'current'}).`,
+        });
+      }
+    } catch {
+      setYtDlpNotice({
+        ok: false,
+        message: 'Could not check for yt-dlp update (network error). Kept current version.',
+      });
+    } finally {
+      setIsUpdatingYtDlp(false);
+    }
+  };
+
+  const ytDlpLastUpdatedLabel = useMemo(() => {
+    const raw = ytDlpInfo?.lastUpdatedAt || ytDlpInfo?.updatedAt || '';
+    if (!raw) return 'Bundled (not yet updated)';
+    const dt = new Date(raw);
+    if (Number.isNaN(dt.getTime())) return raw;
+    return dt.toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  }, [ytDlpInfo?.lastUpdatedAt, ytDlpInfo?.updatedAt]);
 
   const handleSaveServerConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -467,7 +654,108 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
   };
 
   const fetchApkBlobWithProgress = async (): Promise<Blob> => {
-    const res = await fetch(`${directApkHref}${directApkHref.includes('?') ? '&' : '?'}_t=${Date.now()}`, {
+    const refreshed = await fetchLatestApkInfo(false);
+    const baseHref = refreshed?.downloadUrl || directApkHref;
+    const url = `${baseHref}${baseHref.includes('?') ? '&' : '?'}_t=${Date.now()}`;
+    const CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB stays safely below Cloud Run's 32 MiB response limit
+
+    // Probe total size & Range support via HEAD first
+    let totalSize = refreshed?.sizeBytes || latestApkInfo?.sizeBytes || 0;
+    let supportsRange = false;
+    try {
+      const headRes = await fetch(url, {
+        method: 'HEAD',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (headRes.ok) {
+        const headerSize = Number(
+          headRes.headers.get('x-skytunes-apk-size') ||
+            headRes.headers.get('content-length') ||
+            0
+        );
+        if (headerSize > 0) totalSize = headerSize;
+        const acceptRanges = (headRes.headers.get('accept-ranges') || '').toLowerCase();
+        supportsRange = acceptRanges.includes('bytes');
+      }
+    } catch {
+      // fall back to known sizeBytes or direct stream
+    }
+
+    // Use verified 8 MiB HTTP Range chunks whenever Range is supported (or file > 16 MiB)
+    if (totalSize > 0 && (supportsRange || totalSize > 16 * 1024 * 1024)) {
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      const totalMb = (totalSize / (1024 * 1024)).toFixed(1);
+
+      for (let start = 0; start < totalSize; start += CHUNK_BYTES) {
+        const end = Math.min(totalSize - 1, start + CHUNK_BYTES - 1);
+        const expectedLen = end - start + 1;
+        let part: Uint8Array | null = null;
+        let lastErr: unknown = null;
+
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const chunkRes = await fetch(url, {
+              credentials: 'include',
+              cache: 'no-store',
+              headers: { Range: `bytes=${start}-${end}` },
+            });
+            if (chunkRes.status !== 206 && chunkRes.status !== 200) {
+              throw new Error(`HTTP ${chunkRes.status} on byte range ${start}-${end}`);
+            }
+            const bytes = new Uint8Array(await chunkRes.arrayBuffer());
+            if (chunkRes.status === 206 && bytes.byteLength !== expectedLen) {
+              throw new Error(
+                `Truncated APK chunk (${bytes.byteLength}/${expectedLen} bytes)`
+              );
+            }
+            if (chunkRes.status === 200) {
+              // Server ignored Range and sent full file
+              if (bytes.byteLength < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+                throw new Error('Server did not return a valid Android APK archive');
+              }
+              setDownloadProgressPct(100);
+              return new Blob([bytes], {
+                type: 'application/vnd.android.package-archive',
+              });
+            }
+            part = bytes;
+            break;
+          } catch (err) {
+            lastErr = err;
+            await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+          }
+        }
+
+        if (!part) {
+          throw lastErr instanceof Error
+            ? lastErr
+            : new Error('APK chunk download failed');
+        }
+        if (start === 0 && (part.byteLength < 4 || part[0] !== 0x50 || part[1] !== 0x4b)) {
+          throw new Error('Downloaded file is not a valid Android APK package');
+        }
+        chunks.push(part);
+        received += part.byteLength;
+        const pct = Math.min(99, Math.round((received / totalSize) * 100));
+        setDownloadProgressPct(pct);
+        setApkNotice(
+          `Downloading ${refreshed?.fileName || effectiveFileName}: ${pct}% (${(received / (1024 * 1024)).toFixed(1)} / ${totalMb} MB)...`
+        );
+      }
+
+      if (received !== totalSize) {
+        throw new Error(`APK size mismatch (${received} of ${totalSize} bytes received)`);
+      }
+      setDownloadProgressPct(100);
+      return new Blob(chunks as BlobPart[], {
+        type: 'application/vnd.android.package-archive',
+      });
+    }
+
+    // Fallback single-stream fetch for small APKs when Range is unavailable
+    const res = await fetch(url, {
       credentials: 'include',
       cache: 'no-store',
     });
@@ -499,9 +787,11 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
   };
 
   const handleBlobDownloadApk = async () => {
+    if (isDownloadingApk) return;
+    setShowDownloadFallback(true);
     setIsDownloadingApk(true);
     setDownloadProgressPct(0);
-    setApkNotice(`Streaming ${effectiveFileName} into browser memory...`);
+    setApkNotice(`Starting verified download of ${effectiveFileName}...`);
     try {
       const blob = await fetchApkBlobWithProgress();
       const objUrl = URL.createObjectURL(blob);
@@ -520,15 +810,15 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
       }, 500);
       setTimeout(() => {
         URL.revokeObjectURL(objUrl);
-      }, 60_000);
+      }, 120_000);
       setApkNotice(
-        `APK ready (${(blob.size / (1024 * 1024)).toFixed(2)} MB). If your browser preview blocks in-frame downloads, tap "Open Installer Tab" or "Copy APK Link" below.`
+        `Verified ${effectiveFileName} (${(blob.size / (1024 * 1024)).toFixed(2)} MB) saved to Downloads. If your browser blocked the automatic save, tap "Open Installer Tab" below.`
       );
     } catch (err: unknown) {
       setApkNotice(
         err instanceof Error
-          ? `Stream download failed (${err.message}). Try "Open Installer Tab" or "Copy APK Link".`
-          : 'Stream download failed. Try "Open Installer Tab" or "Copy APK Link".'
+          ? `APK download failed (${err.message}). Try "Open Installer Tab" or "Copy APK Link" below.`
+          : 'APK download failed. Try "Open Installer Tab" or "Copy APK Link" below.'
       );
     } finally {
       setIsDownloadingApk(false);
@@ -1859,6 +2149,125 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
+            {/* yt-dlp engine version & manual self-update row */}
+            <div
+              data-testid="settings-ytdlp-engine-row"
+              className="border-t border-slate-200/80 pt-4 dark:border-slate-800/80"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    yt-dlp engine
+                  </p>
+                  <p
+                    data-testid="settings-ytdlp-version-readout"
+                    className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400"
+                  >
+                    {ytDlpInfo?.version ? `v${ytDlpInfo.version}` : 'Loading...'} · Last updated:{' '}
+                    {ytDlpLastUpdatedLabel}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-ytdlp-update-btn"
+                  disabled={isUpdatingYtDlp}
+                  onClick={() => void handleUpdateYtDlpNow()}
+                  className="flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-55 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${isUpdatingYtDlp ? 'animate-spin' : ''}`} />
+                  <span>{isUpdatingYtDlp ? 'Updating...' : 'Update now'}</span>
+                </button>
+              </div>
+              {ytDlpNotice && (
+                <p
+                  role="status"
+                  data-testid="settings-ytdlp-update-status"
+                  className={`mt-2 rounded-xl border px-3 py-2 text-xs font-medium ${
+                    ytDlpNotice.ok
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {ytDlpNotice.message}
+                </p>
+              )}
+            </div>
+
+            {/* SkyTunes v2.0.0-native True Native Kotlin/Compose/Media3 APK (Separate from v1.6.11) */}
+            {nativeApkInfo?.available && (
+              <div
+                data-testid="native-apk-section"
+                className="border-t border-cyan-500/30 bg-cyan-500/5 rounded-xl p-3.5 mt-3"
+              >
+                <div className="flex flex-col gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-2.5 gap-y-1">
+                      <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                        <Smartphone className="h-4 w-4 neon-text shrink-0" />
+                        <span>SkyTunes v{nativeApkInfo.versionName} (100% Native APK)</span>
+                      </p>
+                      <span
+                        data-testid="native-apk-version-readout"
+                        className="font-mono text-xs font-medium text-cyan-700 tabular-nums dark:text-cyan-300"
+                      >
+                        {`Build ${nativeApkInfo.versionCode ?? 40} · ${((nativeApkInfo.sizeBytes ?? 0) / (1024 * 1024)).toFixed(2)} MB · ${nativeApkInfo.abi || 'arm64-v8a'}`}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                      True native Kotlin + Jetpack Compose Material 3 + Media3 ExoPlayer + SQLite + Coil + youtubedl-android 0.18.1 (ZERO WebView). Built for Samsung Galaxy A16 alongside untouched v1.6.11.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadNativeApk()}
+                      disabled={isDownloadingNativeApk}
+                      data-testid="download-native-apk-btn"
+                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-70 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>
+                        {isDownloadingNativeApk
+                          ? `Downloading Native APK ${nativeDownloadPct ?? 0}%...`
+                          : `Download SkyTunes v${nativeApkInfo.versionName}.apk`}
+                      </span>
+                    </button>
+
+                    <a
+                      href={nativeApkInfo.browserUrl || '/api/mobile/install-native'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="open-native-installer-tab-link"
+                      className="flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap no-underline"
+                    >
+                      <Download className="h-3.5 w-3.5 neon-text" />
+                      <span>Open Native Installer Tab</span>
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyNativeApkLink()}
+                      data-testid="copy-native-apk-link-btn"
+                      className="flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <span>Copy Native Link</span>
+                    </button>
+                  </div>
+
+                  {nativeApkNotice && (
+                    <p
+                      role="status"
+                      data-testid="native-apk-download-status"
+                      className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-800 dark:text-cyan-200"
+                    >
+                      {nativeApkNotice}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Cross-Platform Android APK Auto-Updater & Play-Unlocked Installer */}
             <div data-testid="mobile-apk-section" className="border-t border-slate-200/80 pt-4 dark:border-slate-800/80">
               <div className="flex flex-col gap-3">
@@ -1907,29 +2316,21 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
                             : `Download Skytunes v${effectiveVersionName}.apk`}
                       </span>
                     </button>
-                  ) : isEmbeddedIframe ? (
-                    <a
-                      href={installPageHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={handleNativeApkLinkClick}
-                      data-testid="download-apk-btn"
-                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 no-underline"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span>Download Skytunes v{effectiveVersionName}.apk</span>
-                    </a>
                   ) : (
-                    <a
-                      href={directApkHref}
-                      download={effectiveFileName}
-                      onClick={handleNativeApkLinkClick}
+                    <button
+                      type="button"
+                      onClick={() => void handleBlobDownloadApk()}
+                      disabled={isDownloadingApk}
                       data-testid="download-apk-btn"
-                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 no-underline"
+                      className="neon-bg flex min-h-[44px] items-center gap-2 rounded-xl px-4 text-xs font-semibold transition-opacity hover:opacity-90 disabled:opacity-70 whitespace-nowrap shrink-0"
                     >
                       <Download className="h-4 w-4" />
-                      <span>Download Skytunes v{effectiveVersionName}.apk</span>
-                    </a>
+                      <span>
+                        {isDownloadingApk
+                          ? `Downloading ${downloadProgressPct ?? 0}%...`
+                          : `Download Skytunes v${effectiveVersionName}.apk`}
+                      </span>
+                    </button>
                   )}
 
                   <button
@@ -1985,29 +2386,15 @@ const SettingsViewComponent: React.FC<SettingsViewProps> = ({
 
               {!isRunningAndroidApk && (isEmbeddedIframe || showDownloadFallback) && (
                 <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-100/70 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
-                  <button
-                    type="button"
-                    onClick={() => void handleBlobDownloadApk()}
-                    disabled={isDownloadingApk}
-                    data-testid="blob-download-apk-btn"
-                    className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                  >
-                    <Download className="h-3.5 w-3.5 neon-text" />
-                    <span>
-                      {isDownloadingApk
-                        ? `Downloading ${downloadProgressPct ?? 0}%...`
-                        : 'Save via App Stream'}
-                    </span>
-                  </button>
-
                   <a
-                    href={directApkHref}
+                    href={installPageHref}
                     target="_blank"
                     rel="noopener noreferrer"
-                    data-testid="direct-tab-apk-link"
+                    data-testid="open-installer-tab-link"
                     className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap no-underline"
                   >
-                    <span>Direct .apk Tab</span>
+                    <Download className="h-3.5 w-3.5 neon-text" />
+                    <span>Open Installer Tab</span>
                   </a>
 
                   <button

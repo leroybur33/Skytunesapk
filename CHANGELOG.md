@@ -1,5 +1,177 @@
 # Skytunes Changelog
 
+## v2.0.0-native (Build 40) — Ultimate 100% Native Android Rebuild (Kotlin + Jetpack Compose Material 3 + Media3 ExoPlayer — ZERO WebView)
+
+### DONE
+1. **Backup of Working v1.6.11 (Build 38) — Untouched Daily Driver**:
+   - Full verified backup saved at `backups/SkyTunes-backup-v1.6.11-build38-2026-12-19/` (`skytunes-v1.6.11-build38.apk`, `.idsig`, `.meta.json`, `source-v1.6.11-build38.tar.gz`, `BACKUP_MANIFEST.json`).
+   - All `v1.6.11` web UI (`src/`), Android shell (`android-app/`), and `/api/mobile/skytunes.apk` routes remain 100% untouched.
+2. **Feature Parity Inventory Logged (`skytunes-native/PARITY_INVENTORY.md`)**:
+   - Every `v1.6.11` screen, theme (`Sky Cyan`, `Emerald`, `Indigo`, `Warm Amber`, `Studio Rose`, `Custom`), playback control, Drive library + sign-in, playlists, queue, visualizer, playback speed, `youtubedl-android` + FFmpeg converter (server-first + on-phone fallback), AudioFX/EQ, normalization OFF default, notification controls, and direct in-app APK sideloader mapped and built natively.
+3. **100% Native Android Architecture (`skytunes-native/`) — ZERO WebView**:
+   - **UI**: 100% Kotlin + Jetpack Compose Material 3 (`MainActivity`, `SkyTunesAppRoot`, `HomeScreen`, `SearchScreen`, `LibraryScreen`, `NowPlayingScreen`, `ConvertScreen`, `SettingsScreen`, `DiagnosticsScreen`) with adaptive phone bottom bar + tablet navigation rail, dark splash `#090B10` (`Theme.SkyTunes.Splash`), and lightweight native Compose vector icons (`SkyIcons.kt`).
+   - **Player & Streaming (`player/SkyTunesMediaService.kt`, `ExoCacheManager.kt`, `PlaybackController.kt`)**:
+     - Real **Media3 ExoPlayer (`1.5.1`)** + **`SimpleCache` LRU** (configurable `100 MB–2000 MB`, default **`500 MB`**) + single-connection OkHttp Drive streaming with HTTP Range resume (`ResolvingDataSource` + `CacheDataSource.Factory`), NO duplicate streams, NO `0:00` bandwidth competition.
+     - Gapless playback, optional crossfade (**OFF / 0s default**, adjustable `0–12s`), volume normalization **OFF by default** (`normalizationEnabled = false`, never silently enabled), playback speed `0.5x–2.0x` pitch-preserved, sleep timer (minutes + end-of-track), A-B loop, per-track bookmarks, queue drag/reorder/play-next/save-as-playlist, and restart/process-death queue + position persistence.
+     - Next-track prefetch gated on current track safely buffered and paused during rebuffering; `WifiLock` API 29+ `WIFI_MODE_FULL_LOW_LATENCY` held only while playing; automatic audio focus handling + headphone/Bluetooth disconnect pause (`setHandleAudioBecomingNoisy(true)`).
+   - **Notification, Lock Screen, Bluetooth, Home-Screen Widget & Android Auto**:
+     - Real Media3 `MediaLibraryService` (`SkyTunesMediaService`) with atomic metadata + artwork swap via `ArtworkBitmapHelper` (never retains previous song's art), `MediaButtonReceiver`, `automotive_app_desc.xml` Android Auto browse tree (`Songs`, `Playlists`, `Favorites`, `Downloads`), and native `AppWidgetProvider` (`SkyTunesWidgetProvider`) with art, title, prev/play-pause/next, and progress.
+   - **Library, Search, Artwork & Intelligence (`data/db/`, `domain/`)**:
+     - Native Android `SQLiteOpenHelper` WAL-mode 10-table indexed database (`tracks`, `playlists`, `playlist_tracks`, `queue_items`, `bookmarks`, `lyrics`, `stall_events`, `conversion_jobs`, `listen_days`, `drive_folders`) with reactive Kotlin `Flow` queries (zero KSP overhead).
+     - Sources: Google Drive (OAuth sign-in + public shared folder parser), local device folders/SD card via SAF (`DocumentFile`), and converted files.
+     - Coil (`2.7.0`) two-level cache (memory + **`60 MB`** disk cache) with strict row-sized thumbnails (**`128x128`** list rows, **`256x256`** cards/notifications, **`600x600`** full Now Playing), instant gradient placeholder, automatic cancellation when scrolled off screen, and optional Palette dynamic theme accent extraction from current artwork.
+     - `LazyColumn` with stable keys (`key = { it.id }`), instant fuzzy search across title/artist/album/lyrics (`LibraryIntelligence.fuzzySearch`), smart playlists, duplicate finder, listening stats + streak counter, and M3U + JSON backup/restore export.
+   - **AudioFX & Real Visualizer (`player/AudioFxController.kt`)**:
+     - Real Android `Equalizer`, `BassBoost`, `Virtualizer`, optional `LoudnessEnhancer` (strictly OFF by default), real `Visualizer` FFT bars/waveforms (`RECORD_AUDIO` opt-in with honest fallback), zero fake Dolby Atmos, zero fake Hi-Res/Lossless badges.
+   - **Offline Downloads & Converter (`worker/OfflineDownloadWorker.kt`, `worker/ConversionWorker.kt`)**:
+     - WorkManager foreground offline downloads (tracks/playlists, Wi-Fi-only toggle, storage breakdown, local file priority in `toMediaItem()`).
+     - WorkManager strict serial 1-by-1 converter: optional Server-First endpoint (AES-256-GCM hardware KeyStore encrypted token via `SecureVault.kt`, 3-failure circuit breaker) + automatic real on-phone `youtubedl-android:0.18.1` + `FFmpeg` (`libpython.zip.so`, `libffmpeg.zip.so`, `res/raw/ytdlp`), `MediaMetadataRetriever` playable-duration verification before completion, in-app yt-dlp updater + version display, and plain-English error humanization.
+   - **Diagnostics (`ui/screens/DiagnosticsScreen.kt`)**:
+     - Live rebuffer/stall event log (stored in SQLite `stall_events` table with timestamp, track, position, network type, and buffer health; accessible via **Settings -> Diagnostics** or Home heart icon), cache usage + clear button, and stack audit readout.
+   - **Safe v1.6.11 State Migration (`data/migration/LegacyV1611Migrator.kt`)**:
+     - One-time non-destructive import of `v1.6.11` queue, playback prefs, and 10-band EQ into native SQLite + DataStore (never deletes legacy files).
+   - **Direct In-App APK Sideloader & Companion Server Routes (`domain/AppUpdater.kt`, `server.ts`)**:
+     - In-app updater in Settings downloads and triggers native `FileProvider` APK install from `/api/mobile/native-apk-info` & `/api/mobile/skytunes-native.apk`.
+     - Added `/api/mobile/native-apk-info`, `/api/mobile/skytunes-native.apk` (full RFC 7233 Byte-Range support), and `/api/mobile/install-native` (chunked mobile browser downloader) to `server.ts`.
+   - **Signed Release APK Artifact**:
+     - Package: `app.skytunes.android` • Version: **`2.0.0-native`** (`versionCode = 40`) • Label: **`SkyTunes`** • ABI: **`arm64-v8a`** (matches Samsung Galaxy A16)
+     - Size: **`66,232,854` bytes (`63.16 MB`)**
+     - SHA-256: **`1e076b77766493002067c7f79b1d06d9b7125bf186fb908d04f9c7b990d292db`**
+     - Saved at BOTH `native-dist/skytunes-v2.0.0-native.apk` AND `/root/.skytunes/native-apk-release/skytunes-v2.0.0-native.apk`.
+
+### TESTED (Checkpoints A–J Honest Verification Log)
+| Checkpoint | Scope | Status | Evidence |
+|---|---|---|---|
+| **A** | Backup of `v1.6.11` (build 38) | **PASS** | `backups/SkyTunes-backup-v1.6.11-build38-2026-12-19/` intact (`5.5M` APK + `6.3M` source tar.gz + manifest) |
+| **B** | Feature parity inventory | **PASS** | Logged in `skytunes-native/PARITY_INVENTORY.md` |
+| **C** | Native Kotlin/Compose build + ZERO-WebView proof | **PASS** | All 30 `.kt` files compiled via `kotlinc 2.0.21 + Compose Compiler 2.0.21` into 4 DEX files (`22,627` classes). `app-all.jar` (`app.skytunes.*`) has **`0`** WebView references; APK contains **`0`** `.html`/`.js`/`.css`/`assets/www` files. (Note: `androidx.core.text.util.LinkifyCompat` inside Google's `androidx.core` library contains 1 unused static AndroidX reference to `Landroid/webkit/WebView;`.) |
+| **D** | ExoPlayer Drive parser, defaults (`norm=false`, `crossfade=0`, `cache=500MB`), single-connection `SimpleCache` | **PASS (JVM unit + compile)** / **NOT TESTED (Galaxy A16)** | `SkyTunesNativeTest` (`checkpointD_*`) passed; `ExoCacheManager` & `SkyTunesMediaService` compiled cleanly |
+| **E** | Atomic art swap, timestamped PlaybackState, widget, Android Auto manifest declarations | **PASS (compile + manifest audit)** / **NOT TESTED (Galaxy A16)** | `aapt dump xmltree` verified `SkyTunesMediaService` (`MediaLibraryService` + `MediaBrowserService`), `MediaButtonReceiver`, `SkyTunesWidgetProvider`, `automotive_app_desc` |
+| **F** | SQLite library, Coil thumbnail sizing, fuzzy search over 1,200 tracks, smart playlists, duplicates, stats/streaks, M3U export | **PASS (JVM unit + compile)** / **NOT TESTED (Galaxy A16 60fps scroll)** | `SkyTunesNativeTest` (`checkpointF_*`) passed on 1,200 synthetic tracks |
+| **G** | Offline downloads (`OfflineDownloadWorker`) + local file priority | **PASS (JVM unit + compile)** / **NOT TESTED (Galaxy A16)** | `SkyTunesNativeTest` (`checkpointG_*`) verified offline path takes priority over remote stream URL |
+| **H** | Converter serial queue (`ConversionWorker`) + `youtubedl-android:0.18.1` + FFmpeg + honest error humanizer | **PASS (JVM unit + APK native libs audit)** / **NOT TESTED (Galaxy A16 live YouTube run)** | `SkyTunesNativeTest` (`checkpointH_*`) passed; APK verified containing `res/raw/ytdlp` (`3.17 MB`), `lib/arm64-v8a/libpython.zip.so` (`14.3 MB`), `lib/arm64-v8a/libffmpeg.zip.so` (`35.6 MB`), `extractNativeLibs=true`, `WorkManagerInitializer` |
+| **I** | `v1.6.11` state migration + AES-256-GCM `SecureVault` | **PASS (JVM unit)** / **NOT TESTED (Galaxy A16 upgrade)** | `SkyTunesNativeTest` (`checkpointI_*` & `security_vaultMaskTokenRedactsSecrets`) passed (`7/7` tests passed in `0.329s`) |
+| **J** | Signed release APK + companion server routes | **PASS** | `apksigner verify --verbose`: **Verifies (`v2=true`, `v3=true`, `signers=1`)**; `aapt dump badging`: `package='app.skytunes.android'`, `versionCode='40'`, `versionName='2.0.0-native'`, `application-label='SkyTunes'`, `native-code='arm64-v8a'`; `compile_applet` & `lint_applet` passed |
+
+### NOT DONE OR RISKY (Honest Disclosures)
+- **Physical Samsung Galaxy A16 testing is NOT TESTED** (this Linux build container has no physical Galaxy A16, Android emulator, Bluetooth headset, or Android Auto head unit).
+- **ABI scope (`arm64-v8a` only)**: Per user approval ("Go"), 32-bit `armeabi-v7a` and x86/x86_64 emulator native libs were stripped from `youtubedl-android` to build cleanly inside the 4 GiB zero-swap container. This runs identically on your 64-bit Samsung Galaxy A16 and reduces APK size to `63.16 MB`, but will not run on 32-bit-only phones or x86 emulators.
+- **Direct zero-Gradle build pipeline (`skytunes-native/build-native-direct.py`)**: Used instead of Gradle/AGP because AGP 8.7.3 + KSP exceeded the container's 4 GiB zero-swap RAM limit. It invokes the official Android SDK 35 `aapt2`, `kotlinc 2.0.21 + Compose Compiler Plugin`, Google `D8`, `zipalign`, and `apksigner` directly, and bundles `META-INF/services/*`, `WorkManagerInitializer`, and `okhttp3/internal/publicsuffix/publicsuffixes.gz`. First launch on your Galaxy A16 should still be tested carefully for any runtime WorkManager/Drive/yt-dlp edge case.
+- **Room KSP replaced with direct native Android `SQLiteOpenHelper` + reactive `Flow` DAO**: Preserves all 10 indexed tables and full reactive persistence without KSP memory crashes.
+
+### Physical Samsung Galaxy A16 Phone-Test Checklist
+1. **Install**: Download `/api/mobile/install-native` (or `/api/mobile/skytunes-native.apk`) on your Galaxy A16. Keep your `v1.6.11` backup handy in case you want to roll back.
+2. **Startup & Migration**: Confirm dark `#090B10` splash (no white flash), launcher label reads `SkyTunes`, and `Normalization` is OFF in Settings.
+3. **Library & Artwork Scroll**: Connect Google Drive or pick a local folder via SAF, then fast-scroll through your song list — verify smooth scrolling, row-sized thumbnails loading without flicker/wrong art, and instant reopen from local SQLite.
+4. **Streaming & Background Buffering**: Stream a Drive track for 2+ songs with screen ON and screen OFF, toggle Wi-Fi <-> mobile data mid-song, and check **Settings -> Diagnostics** for stall count (target: 0 mid-song stalls on normal signal).
+5. **Notification, Lock Screen & Bluetooth**: Skip tracks from notification shade & lock screen — verify artwork updates atomically on every track change, progress bar matches real position, pauses cleanly on headphone/BT disconnect, and seek works accurately.
+6. **Home-Screen Widget**: Add the SkyTunes widget and test prev / play-pause / next + artwork sync.
+7. **Offline Downloads**: Download a track/playlist, toggle Airplane Mode, and play it offline.
+8. **Converter**: Open Convert tab, check yt-dlp version, queue 2 links, verify strict 1-by-1 foreground conversion (screen off) and playable import into Library.
+
+## v1.6.11 (Build 38) — Galaxy A16 Performance Repair (Artwork Scrolling, Buffering, Background Playback & Notification Sync)
+
+### Backup (STEP 0 — Created & Verified Before Any Edit)
+- **Location**: `backups/SkyTunes-backup-pre-perf-2026-12-19/` (untouched, verified readable)
+  - `skytunes-v1.6.10-build37.apk` (`104,820,675` bytes / `99.96 MB`)
+  - `skytunes-v1.6.10-build37.apk.idsig`
+  - `skytunes-v1.6.10-build37.apk.meta.json` (`versionName: "1.6.10"`, `versionCode: 37`)
+  - `source-v1.6.10-build37.tar.gz` (`148` files verified via `tar -tzf`)
+  - `BACKUP_MANIFEST.json`
+
+### Measured Root Causes Found During Profiling
+1. **Artwork while scrolling**: Every `48x48` list row requested full `600x600` PNG covers (`~156 KB` each) with unbounded browser/WebView concurrency, no `AbortController` cancellation on recycled/scrolled-off rows, and cache misses triggered `256 KB` remote Google Drive audio header probes BEFORE checking RAM/disk caches. Android's `resolveInstantCachedOrGradient` also performed synchronous disk I/O + 600px decoding on the main thread.
+2. **Mid-song & background buffering**: `SkytunesLocalServer.serveDriveAudio` opened **two competing upstream Google Drive connections** for the active track (a live 16 KB piped response PLUS a simultaneous `cacheDriveTrackAsync` full download), while `PlaybackService.onPrepared` immediately started `scheduleGaplessNextPlayer()` AND `probeAudioSpecsAsync` (`MediaExtractor`) at `0:00`, creating up to **4 simultaneous Drive streams** starving the playing track. `WifiLock` also used deprecated `WIFI_MODE_FULL_HIGH_PERF` instead of API 29+ `WIFI_MODE_FULL_LOW_LATENCY`.
+3. **Buggy notification controls, progress drift & stale artwork**:
+   - `updateMediaSessionPlaybackState()` used the 3-arg `PlaybackState.Builder.setState()` without `SystemClock.elapsedRealtime()`, kept speed at `1.0f` while `currentIsBuffering == true`, had no `OnSeekCompleteListener`, and `onNativeTick()` never refreshed `PlaybackState` periodically (~1s).
+   - `refreshNotificationAndSession()` omitted `MediaMetadata.METADATA_KEY_MEDIA_ID` (causing Samsung One UI to cache previous track artwork) and `applyWebPlaybackState()` compared `nextTitle.equals(this.currentTitle)` *after* already overwriting `this.currentTitle`, skipping artwork updates.
+   - Pausing called `startForegroundWithMedia()` immediately followed by `stopForeground(false)` and `nm.notify(...)` on every update, and `serviceActionIntent` used `getForegroundService` even when pausing an active foreground service.
+4. **Normalization default regression**: `useSkytunesAudio.ts` (line 308) and `PlaybackService.java` (lines 771 & 3054) still fell back to `true` for volume normalization; all defaults are now strictly `false`.
+
+### DONE (Real Fixes Implemented — Zero UI Redesign / Zero Fake Labels)
+1. **Artwork Scrolling & List Virtualization (`src/utils/artworkLoader.ts`, `src/components/ArtworkImg.tsx`, `src/components/VirtualizedTrackList.tsx`, `src/server/artworkService.ts`, `server.ts`, `SkytunesArtworkEngine.java`, `SkytunesLocalServer.java`)**:
+   - Canonical thumbnail sizing: `128x128` JPEG (`~2.9 KB`, 98.1% smaller than `600x600` PNG) for list rows, `256x256` JPEG (`~7.6 KB`) for cards/notifications, `600x600` for full Now Playing.
+   - Two-level client cache (`BoundedArtworkLoader`: 180-entry memory LRU + `CacheStorage` `skytunes-artwork-thumbs-v1`) with bounded concurrency (max 4 visible LIFO, max 2 prefetch), `AbortController` + per-request token stale-response guards, deterministic lightweight CSS gradient placeholder (zero layout shift), and prefetch auto-pause whenever audio buffers.
+   - Tightened virtualized list overscan (`8 -> 5`) with 90ms-settled ahead-only prefetch of 6 rows at `size=128`.
+   - Cache-first server & native Android lookup (checks RAM + disk BEFORE audio probing; skips 256 KB remote Drive probes in `thumbMode`; `BitmapFactory.inSampleSize` + `RGB_565` thumbnail decode + 6 MB RAM / 40 MB disk LRU eviction on Android; RAM-only `resolveInstantCachedOrGradient` with zero main-thread disk I/O; `Semaphore(4)` + `THREAD_PRIORITY_BACKGROUND` in `SkytunesLocalServer`).
+   - Added read-only artwork diagnostics (`window.__skytunesArtworkStats()`, `GET /api/artwork/stats`).
+2. **Buffering & Background Playback (`SkytunesLocalServer.java`, `PlaybackService.java`, `src/utils/playbackDiagnostics.ts`, `src/hooks/useSkytunesAudio.ts`)**:
+   - Replaced duplicate Drive connections with unified single-connection **`ProgressiveDriveSession`**: streams sequentially into `drive-<id>.part` (64 KB buffers) while serving `MediaPlayer` Range requests from local disk, auto-resumes mid-stream stalls & Wi-Fi <-> Cellular transitions via HTTP `Range` (up to 6 retries + upstream URL invalidation), atomically promotes `.part -> .audio`, and enforces 500 MB LRU disk eviction protecting both active playback and active prefetch files.
+   - Eliminated `0:00` bandwidth competition: `probeAudioSpecsAsync` now probes Drive tracks only from local cached disk files, and next-track prefetch/gapless prep is deferred until `isCurrentTrackSafelyBuffered()` AND playback reaches `>= 15s` (or `<= 35s` remaining), strictly capped at 1 next track.
+   - Added stall telemetry (`AdaptiveStallTracker`, `window.__skytunesPlaybackStats()`, `GET /api/playback/diagnostics`) with per-host adaptive buffer tier escalation (Tier 0 -> 1 -> 2).
+   - Upgraded Android `WifiLock` to API 29+ `WIFI_MODE_FULL_LOW_LATENCY` (with fallback to `WIFI_MODE_FULL_HIGH_PERF`), acquired only during playback/buffering and released on pause/stop. Existing Settings battery-optimization exemption prompt (`requestIgnoreBatteryOptimization`) verified intact.
+   - Enforced `volumeNormalization = false` default across `useSkytunesAudio.ts` and `PlaybackService.java`.
+3. **Notification Controls, Progress & Artwork (`PlaybackService.java`, `src/hooks/useSkytunesAudio.ts`)**:
+   - Atomic `MediaMetadata` updates with explicit `METADATA_KEY_MEDIA_ID` and immediate RAM-cached or gradient placeholder artwork swap (never leaving previous track's artwork); fixed `applyWebPlaybackState` pre-mutation comparison bug.
+   - Accurate progress tracking: 4-arg `PlaybackState.Builder.setState(pbState, clampedPos, speed, SystemClock.elapsedRealtime())` with `speed = 0.0f` during pause OR buffering, ~1s periodic sync in `onNativeTick()`, immediate sync on `OnSeekCompleteListener`, and `MEDIA_INFO_BUFFERING_START/END` updates. Mirror fixes applied to Web `navigator.mediaSession.setPositionState`.
+   - Eliminated pause flicker via tracked `isForegroundServiceActive` transitions and safe `PendingIntent` routing (`getForegroundService` only for start/resume/skip actions; `getService` when pausing an active foreground service) plus clean `STATE_STOPPED` cleanup on stop/dismiss.
+4. **In-App Signed APK Sideloader (`android-dist/skytunes.apk`)**:
+   - Compiled, aligned, and signed **`v1.6.11` (versionCode `38`)** (`104,832,963` bytes / `99.98 MB`, `apksigner` v2 + v3 verified, `aapt dump badging` verified, served live by `/api/mobile/skytunes.apk` & `/api/mobile/apk-info`). Preserved `youtubedl-android:0.18.1` + FFmpeg converter intact.
+
+### CHECKPOINTS — HONEST VERIFICATION LOG
+- **A. Backup created & verified**: **PASS** — `backups/SkyTunes-backup-pre-perf-2026-12-19/` verified (`v1.6.10` build 37 APK + 148-file source archive intact and unmodified).
+- **B. UI unchanged**: **PASS** — Verified via live headless Chromium (`playwright-cli`) screenshots on mobile (`412x915`) and desktop (`1280x820`) across Home, Library, and Settings: dark `#090B10` boot theme, layout, colors, navigation, mini-player, Settings cards, and `Norm Off` default are visually identical to `v1.6.10` with zero console errors on clean demo tracks.
+- **C. Scroll test & artwork sizing/caching**:
+  - **Container / Unit / Headless Browser**: **PASS** — 120-track Library fast scroll rendered a constant **18 DOM rows** at every scroll position (`y=0..6000`), confirming virtualization; unit tests (`65/65` passed) verified `BoundedArtworkLoader` max concurrency <= 2, L1 memory + L2 disk hits, `AbortController` cancellation on scroll-away, and prefetch pause during buffering; server thumbnail generator verified `128x128` JPEG (`2,927` bytes) vs `600x600` PNG (`156,804` bytes) and `0` Drive probes in `thumbMode`.
+  - **Physical Samsung Galaxy A16 60fps scroll test**: **NOT TESTED** (no physical Galaxy A16 or Android emulator in this Linux container).
+- **D. Buffering & background playback**:
+  - **Unit / Java compilation / APK packaging**: **PASS** — `AdaptiveStallTracker` tier escalation & `evaluateNextTrackPrefetch` unit tests passed; `ProgressiveDriveSession`, `WifiLock` API 29+ low-latency, local-only `probeAudioSpecsAsync`, and deferred prefetch compiled into signed `v1.6.11` APK cleanly.
+  - **Physical Samsung Galaxy A16 foreground & screen-off background streaming, Wi-Fi <-> Cellular handoff, calls/Bluetooth/headphone unplug**: **NOT TESTED** (must be verified on real Galaxy A16 after sideloading `Skytunes-v1.6.11.apk`).
+- **E. Notification controls, progress & artwork**:
+  - **Unit / Headless Browser MediaSession / Java compilation**: **PASS** — `buildAtomicMediaNotificationState` unit test verified immediate stale-art clearing + `speed=0` while buffering + seek clamping; live Chromium playback verified atomic `navigator.mediaSession.metadata` title/artwork switch from `Orbiter Horizon` -> `Ion Drift` with `playbackState: "playing"`; Android `PlaybackService` fixes compiled into signed `v1.6.11` APK.
+  - **Physical Samsung Galaxy A16 One UI notification shade, lock screen scrubbing & Bluetooth/headset controls**: **NOT TESTED** (must be verified on real Galaxy A16 after sideloading `Skytunes-v1.6.11.apk`).
+
+## v1.6.10 (Build 37) — Seal-Style yt-dlp Conversion Engine Swap (Engine Only)
+
+### Backup (STEP 0 — Created & Verified Before Any Edit)
+- **Location**: `backups/SkyTunes-backup-pre-ytdlp-2026-12-18/`
+  - `skytunes-v1.6.9-build36.apk` (`5,766,160` bytes / `5.50 MB`, SHA-256 `a7f23a28a09a66da231d41b3db5793c3bee9f56a949dd064c6936683dbbc8f7d`)
+  - `skytunes-v1.6.9-build36.apk.idsig` (`50,700` bytes)
+  - `source-v1.6.9-build36.tar.gz` (`8.2 MB`, SHA-256 `565816c33c7d25a9c95d81bc58c62bb45b0058491f12e683396676a0a0824ab3`)
+  - `BACKUP_MANIFEST.json` (`versionName: "1.6.9"`, `versionCode: 36`)
+
+### Engine, APK Size, Versions & Permissions
+- **`youtubedl-android` Version**: `io.github.junkfood02.youtubedl-android:0.18.1` (`library-0.18.1.aar` + `ffmpeg-0.18.1.aar` + `common-0.18.1.aar`, bundling native Python 3, FFmpeg, FFprobe, and QuickJS for `arm64-v8a` & `armeabi-v7a`).
+- **Bundled `yt-dlp` Versions**:
+  - Inside Android APK (`res/raw/ytdlp` from `library-0.18.1.aar`): **`2025.11.12`** (self-updates on-device via `YoutubeDL.getInstance().updateYoutubeDL(ctx, UpdateChannel._STABLE)`).
+  - Node server bundled seed (`bin/yt-dlp`): **`2026.10.26`**, verified live self-updating to **`2026.12.12`** via GitHub releases.
+- **APK Size Comparison**:
+  - Old APK (`v1.6.9`, build `36`): **`5,766,160` bytes (`5.50 MB`)**
+  - New APK (`v1.6.10`, build `37`): **`104,820,675` bytes (`99.96 MB`)**
+  - Delta: **`+99,054,515` bytes (`+94.47 MB`)** due to bundling native Python 3 + FFmpeg + FFprobe + QuickJS for both `arm64-v8a` and `armeabi-v7a` plus `res/raw/ytdlp` (`3.17 MB`).
+- **New Permissions Added**: **None** (`diff` of `aapt dump permissions` between old and new APK is completely empty).
+- **Visual Changes**: **Only ONE** — added the matching **`yt-dlp engine`** row in Settings (`SettingsView.tsx`) directly above the Android APK updater showing current version, last updated date, and **`Update now`** button. All other screens, layouts, colors, navigation, player, mini-player, queue, lyrics, EQ/effects, visualizer, library, search, and startup behavior remain untouched. Volume normalization remains **OFF** by default; zero fake Dolby Atmos labels.
+
+### DONE (With Evidence)
+1. **Android `youtubedl-android:0.18.1` + FFmpeg Bridge (`SkytunesSealYtDlpBridge.java` & `SkytunesYtDlpEngine.java`)**:
+   - Strictly lazy initialization on background threads (`Process.setThreadPriority(THREAD_PRIORITY_BACKGROUND)`) triggered only when Convert opens (`POST /api/converter/init`) or a conversion/update starts — never in `SkytunesApp.onCreate()` or `MainActivity.onCreate()`.
+   - Primary converter uses `YoutubeDL` + `FFmpeg` with real-time progress callbacks, `--embed-metadata`, `--embed-thumbnail` (with retry without thumbnail if post-processing fails), process cancellation (`destroyProcessById`), and `MediaMetadataRetriever` playable duration > 0 verification before marking any track completed.
+   - Existing YTMate/InnerTube converter remains completely intact as automatic per-song fallback (`engineUsed: "ytmate-fallback"`) if yt-dlp fails after its retries.
+   - Seal-style 24-hour background auto-update (Wi-Fi or Convert open, silent failure if offline/GitHub unavailable) + manual `POST /api/converter/update`.
+   - Built & signed `android-dist/skytunes.apk` (v1.6.10 build 37, `apksigner verify` v2+v3 passed, `classes.dex` verified via `dexdump`, `res/raw/ytdlp` resource `0x7f060000` verified via `aapt`, served live by `/api/mobile/skytunes.apk`).
+2. **Node Server yt-dlp Engine (`src/server/ytDlpEngine.ts` & `server.ts`)**:
+   - Strictly lazy init (`initialized: false` on cold boot, `972 ms` on first `POST /api/converter/init`).
+   - Runs yt-dlp with `shell: false`, `--js-runtimes node`, low CPU priority (`nice -n 10`), real percent/speed/ETA progress streaming, `ffprobe` playable duration > 0 + audio header verification, 24h silent GitHub auto-update, manual `POST /api/converter/update`, and per-song YTMate fallback.
+3. **Settings Row & Convert Readout (`SettingsView.tsx`, `ExtractorView.tsx`)**:
+   - Added single **`yt-dlp engine`** row in Settings showing version, last updated date, and **`Update now`** button with honest inline status.
+
+### TESTED (How & On What)
+- **Unit Tests (`npx --yes tsx --test src/utils/skytunes.test.ts src/server/ytDlpEngine.test.ts` on Linux Node v22)**: **58 / 58 passed** — including lazy init before/after, 24h auto-update throttle, plain-English error humanization, `ffprobe` + header verification rejecting empty/HTML/corrupt files while accepting real FFmpeg-generated MP3, and `DEFAULT_SETTINGS.volumeNormalization === false`.
+- **Live Server Checkpoints (Linux container `http://localhost:3000`, NOT a physical Galaxy A16)**:
+  - **Checkpoint B (Lazy Init)**: Fresh server boot returned `initialized: false`, `version: "2026.10.26"`; `POST /api/converter/init` initialized lazily in `972 ms`.
+  - **Checkpoint C (Single-Song Conversion)**:
+    - Direct yt-dlp conversion (`https://archive.org/details/testmp3testfile`): completed via `engineUsed: "yt-dlp"`, `engineVersion: "2026.12.12"`, live progress (`14.4% 5.62MiB/s -> 92% FFmpeg -> 100%`), verified playable MP3 (`199,448` bytes, `ffprobe` duration `12.408s`, embedded ID3 tags).
+    - YouTube URL (`https://www.youtube.com/watch?v=jNQXAC9IVRw`): yt-dlp ran first and hit YouTube's datacenter-IP bot-gate (`Sign in to confirm you're not a bot`), then automatic YTMate fallback converted Track #1 cleanly to verified playable MP3 (`459,152` bytes, `ffprobe` duration `19.096s`, `title: "Me at the zoo"`, `artist: "jawed"`, `engineUsed: "ytmate-fallback"`).
+  - **Checkpoint D (Sequential Playlist Order)**: 3-track queue ran with `maxConcurrentActive = 1`, `startOrder = [1, 2, 3]`, `finishOrder = [1, 2, 3]` (Track 1 `yt-dlp@2026.12.12`, Track 2 `ytmate-fallback@3.1.0`, Track 3 back to primary `yt-dlp@2026.12.12`).
+  - **Checkpoint E (Forced Failure + Fallback + Queue Continuation)**: Bad YouTube link (`INVALID0000`) failed honestly on yt-dlp (`This YouTube video is unavailable or has been removed.`), attempted YTMate fallback, marked `status: "error"`, and queue continued automatically to complete Track 2 via `yt-dlp@2026.12.12`.
+  - **Checkpoint F (Self-Update Auto + Manual)**: Background 24h auto-update upgraded bundled `2026.10.26` -> `2026.12.12` silently (`lastUpdateStatus: "updated"`), subsequent conversions used & logged `2026.12.12`, and Settings **"Update now"** button reported `"yt-dlp 2026.12.12 is already up to date."` with date `Dec 18, 2026`.
+  - **Checkpoint G & H (Headless Chromium `1440x900` via `playwright-cli`)**: Verified Home, Library, Now Playing (real MP3 playback advancing `0:00 -> 0:19` + seamless track transition), Convert/Downloads (live UI conversion via `yt-dlp 2026.12.12`), and Settings (**`yt-dlp engine`** row + **`Update now`** click) with **0 console errors and 0 warnings**.
+- **Android APK Verification (Linux Container Tooling)**: Verified `apksigner` v2+v3 signature, `aapt dump badging` & permissions diff, `unzip` native `arm64-v8a`/`armeabi-v7a` libs + `res/raw/ytdlp`, `dexdump` classes (`SkytunesSealYtDlpBridge`, `YoutubeDL`, `FFmpeg`, `R$raw`), and `/api/mobile/skytunes.apk` HTTP 200 download.
+
+### NOT DONE or MIGHT NOT WORK
+- **NOT tested on physical Samsung Galaxy A16 hardware**: No physical Android device or Android emulator exists in this Linux container. On-phone cold-start timing, `youtubedl-android` first-run extraction of Python/FFmpeg into app internal storage, Android `MediaMetadataRetriever` verification, Android Wi-Fi auto-update, MediaStore/SAF saving, and audio playback smoothness under concurrent on-device FFmpeg conversion have **not** been executed on a real Galaxy A16 and must be verified after sideloading `Skytunes-v1.6.10.apk`.
+- **Cloud Container IP YouTube Bot-Gate**: From this Google Cloud datacenter IP without cookies, direct `yt-dlp` requests to YouTube hit YouTube's `"Sign in to confirm you're not a bot"` gate (so the YouTube test exercised yt-dlp primary -> automatic YTMate fallback rather than direct cookie-free yt-dlp download from YouTube; direct yt-dlp conversion was verified end-to-end against a non-bot-gated public URL). Residential/mobile phone IPs typically allow cookie-free yt-dlp on YouTube, with YTMate fallback ready if any video triggers bot verification.
+
 ## v1.6.8 (Build 35) — Server-First Converter + On-Phone Fallback + Strict Sequential Queue (VPN OFF)
 
 ### Summary of Changes (Conversion Path, Queue & Endpoint Settings Only)

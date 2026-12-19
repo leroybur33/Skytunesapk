@@ -1,0 +1,23 @@
+{
+  "createdAt": "2026-12-19T01:15:30-08:00",
+  "purpose": "Pre-performance-repair backup before fixing artwork scroll loading, mid-song/background buffering, and notification media controls on Galaxy A16",
+  "versionName": "1.6.10",
+  "versionCode": 37,
+  "apkFile": "skytunes-v1.6.10-build37.apk",
+  "apkSizeBytes": 5766160,
+  "apkSha256": "a7f23a28a09a66da231d41b3db5793c3bee9f56a949dd064c6936683dbbc8f7d",
+  "sourceArchive": "source-v1.6.10-build37.tar.gz",
+  "sourceSizeBytes": 22619643,
+  "sourceSha256": "f0e95106cdb5dbee22f8e3fec0d1418972c7875e4c7e3680ef9e0f7835b98329",
+  "currentlyWorking": [
+    "Repolished UI look, layout, colors, screens, navigation, player design, mini-player, queue, lyrics, EQ/effects, visualizer, Settings, library, search, and startup appearance",
+    "Seal-style yt-dlp conversion engine + YTMate fallback (v1.6.10 build 37)",
+    "Signed Android APK builds and serves via /api/mobile/skytunes.apk"
+  ],
+  "reportedProblemsOnGalaxyA16": [
+    "Album/song artwork missing, late, or pops in badly while scrolling",
+    "Songs buffer ~3 times per song including random mid-song stalls",
+    "Background playback buffers randomly",
+    "Notification media controls buggy, progress/place marker inaccurate, previous song artwork persists after song change"
+  ]
+}

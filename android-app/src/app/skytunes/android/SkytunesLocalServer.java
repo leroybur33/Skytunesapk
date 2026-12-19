@@ -52,7 +52,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -137,9 +139,18 @@ public class SkytunesLocalServer {
     private final SkytunesYtDlpEngine ytDlpEngine;
     private final SkytunesArtworkEngine artworkEngine;
     private final ExecutorService pool = Executors.newCachedThreadPool();
+    // Cap concurrent artwork fetches so fast scrolling never starves audio streaming sockets
+    private final Semaphore artworkConcurrencyGate = new Semaphore(4);
     private final ConcurrentHashMap<String, TicketEntry> streamTickets = new ConcurrentHashMap<String, TicketEntry>();
     private final ConcurrentHashMap<String, UpstreamCacheEntry> driveUpstreamCache = new ConcurrentHashMap<String, UpstreamCacheEntry>();
     private final ConcurrentHashMap<String, Boolean> cachingInFlight = new ConcurrentHashMap<String, Boolean>();
+    private final ConcurrentHashMap<String, ProgressiveDriveSession> activeProgressiveSessions = new ConcurrentHashMap<String, ProgressiveDriveSession>();
+    private volatile String activePlaybackFileId = null;
+    private volatile String activePrefetchFileId = null;
+    private final AtomicLong statStreamCacheHits = new AtomicLong(0);
+    private final AtomicLong statProgressiveServes = new AtomicLong(0);
+    private final AtomicLong statUpstreamRecoveries = new AtomicLong(0);
+    private final AtomicLong statPrefetchCompleted = new AtomicLong(0);
     private final Object diskCacheLock = new Object();
     private volatile boolean streamCacheEnabled = true;
     private volatile long streamCacheLimitBytes = 500L * 1024L * 1024L;
@@ -302,10 +313,14 @@ public class SkytunesLocalServer {
                 serveMobileApkDownload(out, isHead);
             } else if ("/api/lyrics".equals(path)) {
                 serveLyricsProxy(out, query, isHead);
+            } else if ("/api/artwork/stats".equals(path)) {
+                sendJson(out, 200, artworkEngine.getCacheStatsJson().toString(), isHead);
             } else if ("/api/artwork/image".equals(path)) {
                 serveArtworkImage(out, query, isHead);
             } else if ("/api/artwork/resolve".equals(path) && "POST".equals(method)) {
                 serveArtworkResolve(out, body);
+            } else if ("/api/playback/diagnostics".equals(path)) {
+                sendJson(out, 200, getPlaybackDiagnosticsJson(), isHead);
             } else if ("/api/cast/network-info".equals(path)) {
                 serveCastNetworkInfo(out, isHead);
             } else if ("/api/local-folder/scan".equals(path)) {
@@ -319,6 +334,8 @@ public class SkytunesLocalServer {
             } else if ("/api/native-cache/clear".equals(path) && "POST".equals(method)) {
                 clearDiskStreamCache();
                 sendJson(out, 200, "{\"ok\":true,\"totalBytes\":0,\"trackCount\":0,\"cachedTrackIds\":[]}", false);
+            } else if ("/api/native-cache/prefetch".equals(path) && "POST".equals(method)) {
+                serveNativeCachePrefetch(out, body);
             } else if ("/api/native-downloads/save".equals(path) && "POST".equals(method)) {
                 socket.setSoTimeout(120000);
                 serveNativeDownloadSave(out, body);
@@ -425,8 +442,8 @@ public class SkytunesLocalServer {
         }
 
         try {
-            String localVerName = "1.6.6";
-            int localVerCode = 33;
+            String localVerName = "1.6.11";
+            int localVerCode = 38;
             if (appContext != null) {
                 try {
                     PackageInfo pi = appContext.getPackageManager().getPackageInfo(appContext.getPackageName(), 0);
@@ -771,15 +788,34 @@ public class SkytunesLocalServer {
     }
 
     private void serveArtworkImage(OutputStream out, String query, boolean isHead) throws IOException {
+        boolean acquired = false;
         try {
             String title = extractQueryParam(query, "title");
             String artist = extractQueryParam(query, "artist");
             String album = extractQueryParam(query, "album");
             String fileName = extractQueryParam(query, "fileName");
             String streamUrl = resolveStreamUrlForLocalServer(extractQueryParam(query, "streamUrl"));
+            String sizeParam = extractQueryParam(query, "size");
+            String thumbParam = extractQueryParam(query, "thumb");
+            int reqSize = SkytunesArtworkEngine.MIN_COVER_SIZE_PX;
+            if (sizeParam != null && !sizeParam.isEmpty()) {
+                try {
+                    reqSize = Integer.parseInt(sizeParam.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            boolean thumbMode = "1".equals(thumbParam) || "true".equalsIgnoreCase(thumbParam) || reqSize <= 256;
+
+            // Bound concurrency so fast scrolling never floods CPU/network and starves audio playback
+            artworkConcurrencyGate.acquire();
+            acquired = true;
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            } catch (Throwable ignored) {
+            }
 
             SkytunesArtworkEngine.ResolvedArtwork resolved = artworkEngine.resolveBlocking(
-                    title, artist, album, fileName, streamUrl
+                    title, artist, album, fileName, streamUrl, reqSize, thumbMode
             );
             byte[] img = resolved.imageBytes;
             if (img == null || img.length == 0) {
@@ -788,16 +824,25 @@ public class SkytunesLocalServer {
             }
             Map<String, String> hdrs = new HashMap<String, String>();
             hdrs.put("Access-Control-Allow-Origin", "*");
-            hdrs.put("Cache-Control", "public, max-age=86400");
+            hdrs.put("Cache-Control", "public, max-age=604800, immutable");
             hdrs.put("X-Skytunes-Artwork-Source", resolved.source);
             hdrs.put("X-Skytunes-Artwork-Cached", resolved.fromCache ? "1" : "0");
             hdrs.put("X-Skytunes-Artwork-Width", String.valueOf(resolved.width));
             hdrs.put("X-Skytunes-Artwork-Height", String.valueOf(resolved.height));
+            hdrs.put("X-Skytunes-Artwork-Size", String.valueOf(SkytunesArtworkEngine.normalizeTargetSize(reqSize)));
             hdrs.put("X-Skytunes-Artwork-Color", resolved.dominantColorHex);
             hdrs.put("X-Skytunes-Artwork-Key", resolved.hashHex);
             writeResponse(out, 200, "OK", resolved.mimeType, img, hdrs, isHead);
         } catch (Throwable err) {
             sendJson(out, 500, "{\"error\":\"Failed to resolve artwork\"}", isHead);
+        } finally {
+            if (acquired) {
+                artworkConcurrencyGate.release();
+            }
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -1716,20 +1761,34 @@ public class SkytunesLocalServer {
         String fileName = extractQueryParam(query, "name");
         if (fileName == null || fileName.isEmpty()) fileName = fileId + ".mp3";
         String resourceKey = extractQueryParam(query, "resourcekey");
+        boolean isDownload = query != null && query.contains("download=1");
 
+        if (!isDownload && !isHead) {
+            activePlaybackFileId = fileId;
+        }
+
+        // 1. Instant local disk cache hit (zero network, zero stalls, instant seek)
         if (streamCacheEnabled && serveDiskCachedDriveAudio(out, fileId, fileName, query, rangeHeader, isHead)) {
+            statStreamCacheHits.incrementAndGet();
             return;
         }
 
+        // 2. Single-connection Progressive Read-Ahead Disk Stream (eliminates double-downloads & mid-song stalls!)
+        if (streamCacheEnabled && !isDownload && appContext != null) {
+            ProgressiveDriveSession session = getOrStartProgressiveSession(fileId, resourceKey, null, false);
+            if (session != null && serveFromProgressiveSession(session, out, fileName, rangeHeader, isHead)) {
+                statProgressiveServes.incrementAndGet();
+                return;
+            }
+        }
+
+        // 3. Direct upstream fallback (used for explicit downloads or far-ahead seeks past write cursor)
         DriveFetchResult resolved = resolvePublicDriveUpstream(fileId, resourceKey, rangeHeader, isHead ? "HEAD" : "GET");
         if (resolved != null) {
             try {
                 pipeDriveConnectionToClient(resolved.conn, out, fileId, fileName, query, isHead);
             } finally {
                 resolved.conn.disconnect();
-            }
-            if (streamCacheEnabled && !isHead && (query == null || !query.contains("download=1"))) {
-                cacheDriveTrackAsync(fileId, resourceKey, null);
             }
             return;
         }
@@ -1746,7 +1805,7 @@ public class SkytunesLocalServer {
                     ? "&resourcekey=" + URLEncoder.encode(resourceKey, "UTF-8")
                     : "";
             String remotePath = "/api/drive/stream/" + encodedId + "?name=" + encodedName + rkParam
-                    + (query != null && query.contains("download=1") ? "&download=1" : "");
+                    + (isDownload ? "&download=1" : "");
             proxyToRemoteApi(out, isHead ? "HEAD" : "GET", remotePath, fwdHeaders, new byte[0]);
             return;
         }
@@ -1765,9 +1824,24 @@ public class SkytunesLocalServer {
         String ticket = extractQueryParam(query, "ticket");
         TicketEntry entry = ticket != null ? streamTickets.get(ticket) : null;
         String token = (entry != null && entry.expiresAt > System.currentTimeMillis()) ? entry.token : null;
+        boolean isDownload = query != null && query.contains("download=1");
+
+        if (!isDownload && !isHead) {
+            activePlaybackFileId = fileId;
+        }
 
         if (streamCacheEnabled && serveDiskCachedDriveAudio(out, fileId, fileName, query, rangeHeader, isHead)) {
+            statStreamCacheHits.incrementAndGet();
             return;
+        }
+
+        // Progressive single-connection read-ahead stream for authenticated Drive files too
+        if (streamCacheEnabled && !isDownload && appContext != null) {
+            ProgressiveDriveSession session = getOrStartProgressiveSession(fileId, null, token, false);
+            if (session != null && serveFromProgressiveSession(session, out, fileName, rangeHeader, isHead)) {
+                statProgressiveServes.incrementAndGet();
+                return;
+            }
         }
 
         if (token != null) {
@@ -1783,9 +1857,6 @@ public class SkytunesLocalServer {
                     } finally {
                         res.conn.disconnect();
                     }
-                    if (streamCacheEnabled && !isHead && (query == null || !query.contains("download=1"))) {
-                        cacheDriveTrackAsync(fileId, null, token);
-                    }
                     return;
                 }
                 res.conn.disconnect();
@@ -1798,9 +1869,6 @@ public class SkytunesLocalServer {
                 pipeDriveConnectionToClient(fallback.conn, out, fileId, fileName, query, isHead);
             } finally {
                 fallback.conn.disconnect();
-            }
-            if (streamCacheEnabled && !isHead && (query == null || !query.contains("download=1"))) {
-                cacheDriveTrackAsync(fileId, null, null);
             }
             return;
         }
@@ -2668,6 +2736,12 @@ public class SkytunesLocalServer {
             if (dir == null) return;
             File[] raw = dir.listFiles();
             if (raw == null) return;
+            String protectActive = activePlaybackFileId != null
+                    ? ("drive-" + activePlaybackFileId.replaceAll("[^a-zA-Z0-9_-]", "_") + ".audio")
+                    : null;
+            String protectPrefetch = activePrefetchFileId != null
+                    ? ("drive-" + activePrefetchFileId.replaceAll("[^a-zA-Z0-9_-]", "_") + ".audio")
+                    : null;
             List<File> audioFiles = new ArrayList<File>();
             long total = 0L;
             for (File f : raw) {
@@ -2685,6 +2759,8 @@ public class SkytunesLocalServer {
             });
             for (File oldest : audioFiles) {
                 if (total <= cap) break;
+                String name = oldest.getName();
+                if (name.equals(protectActive) || name.equals(protectPrefetch)) continue;
                 long len = oldest.length();
                 if (oldest.delete()) {
                     total -= len;
@@ -2794,7 +2870,7 @@ public class SkytunesLocalServer {
             try {
                 raf = new RandomAccessFile(cached, "r");
                 raf.seek(start);
-                byte[] buf = new byte[16384];
+                byte[] buf = new byte[65536];
                 long remaining = chunkLen;
                 while (remaining > 0L) {
                     int toRead = (int) Math.min(buf.length, remaining);
@@ -2816,90 +2892,584 @@ public class SkytunesLocalServer {
         return true;
     }
 
-    private void cacheDriveTrackAsync(final String fileId, final String resourceKey, final String bearerToken) {
-        if (!streamCacheEnabled || appContext == null || fileId == null) return;
-        final File target = getCachedDriveFile(fileId);
-        if (target == null || (target.exists() && target.length() > 0L)) return;
-        if (cachingInFlight.putIfAbsent(fileId, Boolean.TRUE) != null) return;
+    /**
+     * Unified Progressive Read-Ahead Disk Streaming Session:
+     * - Opens ONE upstream Google Drive connection per track (eliminating duplicate concurrent downloads)
+     * - Buffers sequentially ahead to a local `.part` file with 64 KB buffers as fast as the network allows
+     * - Serves MediaPlayer Range requests directly from local disk at full speed, waiting cleanly at the write head
+     * - Automatically recovers mid-stream stalls & Wi-Fi <-> Cellular switches via HTTP Range resume
+     * - Atomically promotes `.part` -> `.audio` upon completion for instant zero-network replays
+     */
+    private final class ProgressiveDriveSession {
+        final String fileId;
+        final String resourceKey;
+        final String bearerToken;
+        final File partFile;
+        final File finalFile;
+        final Object lock = new Object();
+        volatile boolean isPrefetch;
+        volatile long totalLength = -1L;
+        volatile long downloadedBytes = 0L;
+        volatile boolean headersReady = false;
+        volatile boolean completed = false;
+        volatile boolean failed = false;
+        volatile boolean cancelled = false;
+        volatile String contentType = null;
+        volatile long startedAtMs = System.currentTimeMillis();
+
+        ProgressiveDriveSession(String fileId, String resourceKey, String bearerToken, File partFile, File finalFile, boolean isPrefetch) {
+            this.fileId = fileId;
+            this.resourceKey = resourceKey;
+            this.bearerToken = bearerToken;
+            this.partFile = partFile;
+            this.finalFile = finalFile;
+            this.isPrefetch = isPrefetch;
+        }
+
+        void cancel() {
+            cancelled = true;
+            synchronized (lock) {
+                lock.notifyAll();
+            }
+        }
+
+        boolean waitForHeaders(long timeoutMs) {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            synchronized (lock) {
+                while (!headersReady && !failed && !cancelled) {
+                    long rem = deadline - System.currentTimeMillis();
+                    if (rem <= 0L) break;
+                    try {
+                        lock.wait(Math.min(250L, rem));
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                }
+                return headersReady && totalLength > 0L && !failed && !cancelled;
+            }
+        }
+
+        boolean waitForBytes(long targetOffset, long timeoutMs) {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            synchronized (lock) {
+                while (downloadedBytes < targetOffset && !completed && !failed && !cancelled) {
+                    long rem = deadline - System.currentTimeMillis();
+                    if (rem <= 0L) break;
+                    try {
+                        lock.wait(Math.min(250L, rem));
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                }
+                return downloadedBytes >= targetOffset || completed;
+            }
+        }
+
+        File getReadableFile() {
+            if (completed && finalFile.exists() && finalFile.length() > 0L) {
+                return finalFile;
+            }
+            return partFile;
+        }
+    }
+
+    private ProgressiveDriveSession getOrStartProgressiveSession(
+            final String fileId,
+            final String resourceKey,
+            final String bearerToken,
+            final boolean isPrefetch
+    ) {
+        if (!streamCacheEnabled || appContext == null || fileId == null) return null;
+        final File finalFile = getCachedDriveFile(fileId);
+        if (finalFile == null) return null;
+        if (finalFile.exists() && finalFile.length() > 0L) return null;
+
+        ProgressiveDriveSession existing = activeProgressiveSessions.get(fileId);
+        if (existing != null && !existing.failed && !existing.cancelled) {
+            if (!isPrefetch && existing.isPrefetch) {
+                existing.isPrefetch = false; // Promote prefetch to active foreground playback priority!
+            }
+            return existing;
+        }
+
+        File partFile = new File(finalFile.getParentFile(), finalFile.getName() + ".part");
+        final ProgressiveDriveSession session = new ProgressiveDriveSession(
+                fileId, resourceKey, bearerToken, partFile, finalFile, isPrefetch);
+        ProgressiveDriveSession raced = activeProgressiveSessions.putIfAbsent(fileId, session);
+        if (raced != null && !raced.failed && !raced.cancelled) {
+            if (!isPrefetch && raced.isPrefetch) {
+                raced.isPrefetch = false;
+            }
+            return raced;
+        }
+        activeProgressiveSessions.put(fileId, session);
 
         pool.execute(new Runnable() {
             @Override
             public void run() {
-                File tmp = new File(target.getParentFile(), target.getName() + "." + UUID.randomUUID().toString() + ".tmp");
-                HttpURLConnection conn = null;
-                FileOutputStream fos = null;
+                runProgressiveDownloadLoop(session);
+            }
+        });
+        return session;
+    }
+
+    private void runProgressiveDownloadLoop(ProgressiveDriveSession session) {
+        RandomAccessFile raf = null;
+        try {
+            if (session.isPrefetch) {
                 try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (session.partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                session.partFile.delete();
+            }
+            raf = new RandomAccessFile(session.partFile, "rw");
+            byte[] buf = new byte[65536];
+            int retries = 0;
+            final int maxRetries = 6;
+
+            while (!session.cancelled && retries <= maxRetries) {
+                HttpURLConnection conn = null;
+                try {
+                    String rangeReq = session.downloadedBytes > 0L
+                            ? ("bytes=" + session.downloadedBytes + "-")
+                            : null;
                     DriveFetchResult fetched = null;
-                    if (bearerToken != null && !bearerToken.isEmpty()) {
+                    if (session.bearerToken != null && !session.bearerToken.isEmpty()) {
                         Map<String, String> authHeaders = new HashMap<String, String>();
-                        authHeaders.put("Authorization", "Bearer " + bearerToken);
-                        String apiUrl = "https://www.googleapis.com/drive/v3/files/" + URLEncoder.encode(fileId, "UTF-8") + "?alt=media";
-                        fetched = openFollowedUrl(apiUrl, null, authHeaders, "GET", null);
+                        authHeaders.put("Authorization", "Bearer " + session.bearerToken);
+                        String apiUrl = "https://www.googleapis.com/drive/v3/files/"
+                                + URLEncoder.encode(session.fileId, "UTF-8") + "?alt=media";
+                        fetched = openFollowedUrl(apiUrl, rangeReq, authHeaders, "GET", null);
                     }
                     if (fetched == null) {
-                        fetched = resolvePublicDriveUpstream(fileId, resourceKey, null, "GET");
+                        fetched = resolvePublicDriveUpstream(session.fileId, session.resourceKey, rangeReq, "GET");
                     }
-                    if (fetched == null) return;
+                    if (fetched == null) {
+                        retries++;
+                        if (retries <= maxRetries) {
+                            statUpstreamRecoveries.incrementAndGet();
+                            driveUpstreamCache.remove(session.fileId + ":" + (session.resourceKey != null ? session.resourceKey : ""));
+                            try { Thread.sleep(Math.min(2500L, 450L * retries)); } catch (InterruptedException ignored) {}
+                        }
+                        continue;
+                    }
 
                     conn = fetched.conn;
                     int code = conn.getResponseCode();
                     String ct = conn.getContentType();
-                    if (code < 200 || code >= 300 || (ct != null && (ct.contains("text/html") || ct.contains("application/json")))) {
-                        return;
+                    if ((code < 200 || code >= 300) && code != 206) {
+                        retries++;
+                        driveUpstreamCache.remove(session.fileId + ":" + (session.resourceKey != null ? session.resourceKey : ""));
+                        continue;
                     }
-                    long declaredLen = -1L;
-                    try {
-                        String clh = conn.getHeaderField("Content-Length");
-                        if (clh != null && !clh.trim().isEmpty()) {
-                            declaredLen = Long.parseLong(clh.trim());
+                    if (ct != null && (ct.toLowerCase(Locale.US).contains("text/html") || ct.toLowerCase(Locale.US).contains("application/json"))) {
+                        retries++;
+                        driveUpstreamCache.remove(session.fileId + ":" + (session.resourceKey != null ? session.resourceKey : ""));
+                        continue;
+                    }
+
+                    long parsedTotal = parseTotalLengthFromHeaders(conn, session.downloadedBytes, code);
+                    if (parsedTotal <= 0L || parsedTotal > streamCacheLimitBytes) {
+                        session.failed = true;
+                        synchronized (session.lock) {
+                            session.lock.notifyAll();
                         }
-                    } catch (NumberFormatException ignored) {
-                    }
-                    if (declaredLen > streamCacheLimitBytes) {
                         return;
                     }
 
-                    InputStream is = new BufferedInputStream(conn.getInputStream());
-                    fos = new FileOutputStream(tmp, false);
-                    byte[] buf = new byte[16384];
-                    long written = 0L;
+                    // If server returned 200 instead of 206 on a resume attempt, reset cursor to 0
+                    if (code == 200 && session.downloadedBytes > 0L) {
+                        raf.seek(0L);
+                        session.downloadedBytes = 0L;
+                    }
+
+                    synchronized (session.lock) {
+                        if (session.totalLength <= 0L) {
+                            session.totalLength = parsedTotal;
+                        }
+                        session.contentType = ct;
+                        session.headersReady = true;
+                        session.lock.notifyAll();
+                    }
+
+                    InputStream is = new BufferedInputStream(conn.getInputStream(), 65536);
                     int n;
-                    while ((n = is.read(buf)) != -1) {
-                        written += n;
-                        if (written > streamCacheLimitBytes) {
-                            return;
-                        }
-                        fos.write(buf, 0, n);
-                    }
-                    fos.flush();
-                    fos.close();
-                    fos = null;
-
-                    if (written > 0L) {
-                        synchronized (diskCacheLock) {
-                            if (target.exists()) target.delete();
-                            if (tmp.renameTo(target)) {
-                                target.setLastModified(System.currentTimeMillis());
+                    while (!session.cancelled && (n = is.read(buf)) != -1) {
+                        if (n > 0) {
+                            raf.write(buf, 0, n);
+                            synchronized (session.lock) {
+                                session.downloadedBytes += n;
+                                session.lock.notifyAll();
+                            }
+                            if (session.downloadedBytes > streamCacheLimitBytes) {
+                                session.failed = true;
+                                synchronized (session.lock) {
+                                    session.lock.notifyAll();
+                                }
+                                return;
                             }
                         }
-                        trimDiskStreamCache(streamCacheLimitBytes);
-                    }
-                } catch (Throwable ignored) {
-                } finally {
-                    if (fos != null) {
-                        try {
-                            fos.close();
-                        } catch (IOException ignored) {
+                        // Current song ALWAYS wins: if this is a low-priority prefetch and active track is still buffering, yield briefly
+                        if (session.isPrefetch && activePlaybackFileId != null && !session.fileId.equals(activePlaybackFileId)) {
+                            ProgressiveDriveSession active = activeProgressiveSessions.get(activePlaybackFileId);
+                            if (active != null && !active.completed && !active.failed) {
+                                try {
+                                    Thread.sleep(35L);
+                                } catch (InterruptedException ignored) {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    if (tmp.exists()) {
-                        tmp.delete();
+
+                    if (session.cancelled) {
+                        return;
                     }
-                    if (conn != null) conn.disconnect();
-                    cachingInFlight.remove(fileId);
+
+                    // Did we reach the full length?
+                    if (session.totalLength > 0L && session.downloadedBytes >= session.totalLength) {
+                        raf.getFD().sync();
+                        raf.close();
+                        raf = null;
+                        synchronized (diskCacheLock) {
+                            if (session.finalFile.exists()) {
+                                //noinspection ResultOfMethodCallIgnored
+                                session.finalFile.delete();
+                            }
+                            if (session.partFile.renameTo(session.finalFile)) {
+                                //noinspection ResultOfMethodCallIgnored
+                                session.finalFile.setLastModified(System.currentTimeMillis());
+                            }
+                        }
+                        synchronized (session.lock) {
+                            session.completed = true;
+                            session.lock.notifyAll();
+                        }
+                        if (session.isPrefetch) {
+                            statPrefetchCompleted.incrementAndGet();
+                        }
+                        trimDiskStreamCache(streamCacheLimitBytes);
+                        return;
+                    }
+
+                    // Truncated upstream read (common on mobile Drive throttling or Wi-Fi <-> 5G handover) -> Range resume!
+                    retries++;
+                    statUpstreamRecoveries.incrementAndGet();
+                    try { Thread.sleep(Math.min(2000L, 350L * retries)); } catch (InterruptedException ignored) {}
+                } catch (Throwable err) {
+                    retries++;
+                    statUpstreamRecoveries.incrementAndGet();
+                    driveUpstreamCache.remove(session.fileId + ":" + (session.resourceKey != null ? session.resourceKey : ""));
+                    if (retries <= maxRetries && !session.cancelled) {
+                        try { Thread.sleep(Math.min(2500L, 450L * retries)); } catch (InterruptedException ignored) {}
+                    }
+                } finally {
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
             }
-        });
+
+            if (!session.completed) {
+                session.failed = true;
+                synchronized (session.lock) {
+                    session.lock.notifyAll();
+                }
+            }
+        } catch (Throwable ignored) {
+            session.failed = true;
+            synchronized (session.lock) {
+                session.lock.notifyAll();
+            }
+        } finally {
+            if (raf != null) {
+                try {
+                    raf.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (!session.completed && session.partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                session.partFile.delete();
+            }
+            activeProgressiveSessions.remove(session.fileId, session);
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static long parseTotalLengthFromHeaders(HttpURLConnection conn, long resumeOffset, int statusCode) {
+        try {
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < cr.length()) {
+                    String totalStr = cr.substring(slash + 1).trim();
+                    if (!"*".equals(totalStr)) {
+                        long v = Long.parseLong(totalStr);
+                        if (v > 0L) return v;
+                    }
+                }
+            }
+            String cl = conn.getHeaderField("Content-Length");
+            if (cl != null && !cl.trim().isEmpty()) {
+                long len = Long.parseLong(cl.trim());
+                if (len > 0L) {
+                    return statusCode == 206 ? (resumeOffset + len) : len;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1L;
+    }
+
+    private boolean serveFromProgressiveSession(
+            ProgressiveDriveSession session,
+            OutputStream out,
+            String fileName,
+            String rangeHeader,
+            boolean isHead
+    ) throws IOException {
+        if (!session.waitForHeaders(10000L)) {
+            return false;
+        }
+        long totalLen = session.totalLength;
+        if (totalLen <= 0L) return false;
+
+        long start = 0L;
+        long end = totalLen - 1L;
+        boolean partial = false;
+        if (rangeHeader != null && rangeHeader.toLowerCase(Locale.US).startsWith("bytes=")) {
+            partial = true;
+            String spec = rangeHeader.substring(6).trim();
+            int comma = spec.indexOf(',');
+            if (comma > 0) spec = spec.substring(0, comma).trim();
+            int dash = spec.indexOf('-');
+            if (dash >= 0) {
+                String startPart = spec.substring(0, dash).trim();
+                String endPart = spec.substring(dash + 1).trim();
+                try {
+                    if (startPart.isEmpty() && !endPart.isEmpty()) {
+                        long suffix = Long.parseLong(endPart);
+                        start = Math.max(0L, totalLen - suffix);
+                    } else {
+                        if (!startPart.isEmpty()) start = Long.parseLong(startPart);
+                        if (!endPart.isEmpty()) end = Math.min(totalLen - 1L, Long.parseLong(endPart));
+                    }
+                } catch (NumberFormatException ignored) {
+                    start = 0L;
+                    end = totalLen - 1L;
+                }
+            }
+            if (start < 0L || start >= totalLen || end < start) {
+                StringBuilder hdr416 = new StringBuilder();
+                hdr416.append("HTTP/1.1 416 Range Not Satisfiable\r\n");
+                hdr416.append("Content-Range: bytes */").append(totalLen).append("\r\n");
+                hdr416.append("Access-Control-Allow-Origin: *\r\n");
+                hdr416.append("Connection: close\r\n\r\n");
+                out.write(hdr416.toString().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return true;
+            }
+        }
+
+        // If MediaPlayer seeks far ahead of the progressive download cursor (> 1.5 MB ahead),
+        // let the direct upstream Range pipe handle this seek immediately without blocking!
+        if (!isHead && !session.completed && start > session.downloadedBytes + (1536L * 1024L)) {
+            return false;
+        }
+
+        String mime = guessAudioMime(fileName);
+        if (session.contentType != null && session.contentType.toLowerCase(Locale.US).startsWith("audio/")
+                && !session.contentType.toLowerCase(Locale.US).contains("octet-stream")) {
+            mime = session.contentType.split(";")[0].trim();
+        }
+        long chunkLen = (end - start) + 1L;
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("HTTP/1.1 ").append(partial ? "206 Partial Content" : "200 OK").append("\r\n");
+        hdr.append("Content-Type: ").append(mime).append("\r\n");
+        hdr.append("Content-Length: ").append(chunkLen).append("\r\n");
+        if (partial) {
+            hdr.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(totalLen).append("\r\n");
+        }
+        hdr.append("Accept-Ranges: bytes\r\n");
+        hdr.append("X-Skytunes-Cache: PROGRESSIVE\r\n");
+        hdr.append("Access-Control-Allow-Origin: *\r\n");
+        hdr.append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
+        hdr.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n");
+        hdr.append("Cache-Control: no-store\r\n");
+        hdr.append("Connection: close\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        if (isHead) return true;
+
+        long cursor = start;
+        long remaining = chunkLen;
+        byte[] buf = new byte[65536];
+        RandomAccessFile raf = null;
+        File openedFile = null;
+        try {
+            while (remaining > 0L) {
+                long needAtLeast = Math.min(cursor + 1L, totalLen);
+                if (!session.waitForBytes(needAtLeast, 20000L)) {
+                    break;
+                }
+                if (session.failed && session.downloadedBytes <= cursor) {
+                    break;
+                }
+                File target = session.getReadableFile();
+                if (raf == null || !target.equals(openedFile)) {
+                    if (raf != null) {
+                        try { raf.close(); } catch (IOException ignored) {}
+                    }
+                    if (!target.exists()) break;
+                    raf = new RandomAccessFile(target, "r");
+                    openedFile = target;
+                }
+                long available = session.completed ? (totalLen - cursor) : (session.downloadedBytes - cursor);
+                if (available <= 0L) {
+                    if (session.completed || session.failed || session.cancelled) break;
+                    continue;
+                }
+                int toRead = (int) Math.min(buf.length, Math.min(remaining, available));
+                raf.seek(cursor);
+                int n = raf.read(buf, 0, toRead);
+                if (n <= 0) {
+                    if (session.completed) break;
+                    continue;
+                }
+                out.write(buf, 0, n);
+                cursor += n;
+                remaining -= n;
+            }
+            out.flush();
+        } finally {
+            if (raf != null) {
+                try { raf.close(); } catch (IOException ignored) {}
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns whether the currently playing Drive track is either completely cached on disk
+     * or has buffered >= 75% (or >= 2.5 MB) ahead so next-track prefetch will not starve it.
+     */
+    public boolean isCurrentTrackSafelyBuffered() {
+        String activeId = activePlaybackFileId;
+        if (activeId == null || activeId.isEmpty()) return true;
+        File cached = getCachedDriveFile(activeId);
+        if (cached != null && cached.exists() && cached.length() > 0L) return true;
+        ProgressiveDriveSession s = activeProgressiveSessions.get(activeId);
+        if (s == null) return true;
+        if (s.completed) return true;
+        if (s.totalLength > 0L && s.downloadedBytes >= (long) (s.totalLength * 0.75)) return true;
+        return s.downloadedBytes >= (2560L * 1024L);
+    }
+
+    /**
+     * Prefetch ONLY the single next Drive track at background priority, canceling any older stale prefetch.
+     * Never starves the currently playing song.
+     */
+    public boolean prefetchNextTrackStreamUrl(String streamUrl) {
+        if (!streamCacheEnabled || appContext == null || streamUrl == null || streamUrl.isEmpty()) return false;
+        if (!isCurrentTrackSafelyBuffered()) return false;
+        String fileId = extractDriveFileIdFromStreamUrl(streamUrl);
+        if (fileId == null || fileId.isEmpty()) return false;
+        if (fileId.equals(activePlaybackFileId)) return false;
+
+        File cached = getCachedDriveFile(fileId);
+        if (cached != null && cached.exists() && cached.length() > 0L) {
+            return true; // Already cached!
+        }
+
+        // Cancel any previous unrelated prefetch so only ONE next track is ever prefetched at once
+        String prevPrefetch = activePrefetchFileId;
+        if (prevPrefetch != null && !prevPrefetch.equals(fileId) && !prevPrefetch.equals(activePlaybackFileId)) {
+            ProgressiveDriveSession oldPrefetch = activeProgressiveSessions.get(prevPrefetch);
+            if (oldPrefetch != null && oldPrefetch.isPrefetch) {
+                oldPrefetch.cancel();
+            }
+        }
+        activePrefetchFileId = fileId;
+
+        String q = "";
+        int qIdx = streamUrl.indexOf('?');
+        if (qIdx >= 0 && qIdx + 1 < streamUrl.length()) q = streamUrl.substring(qIdx + 1);
+        String rk = extractQueryParam(q, "resourcekey");
+        String ticket = extractQueryParam(q, "ticket");
+        String token = null;
+        if (ticket != null) {
+            TicketEntry te = streamTickets.get(ticket);
+            if (te != null && te.expiresAt > System.currentTimeMillis()) token = te.token;
+        }
+        getOrStartProgressiveSession(fileId, rk, token, true);
+        return true;
+    }
+
+    /**
+     * Returns the local cached File for a Drive stream URL if fully downloaded on disk,
+     * allowing PlaybackService.probeAudioSpecsAsync to read specs locally with ZERO competing network stream!
+     */
+    public File getLocalCachedFileForUrl(String streamUrl) {
+        String fileId = extractDriveFileIdFromStreamUrl(streamUrl);
+        if (fileId == null || fileId.isEmpty()) return null;
+        File cached = getCachedDriveFile(fileId);
+        if (cached != null && cached.exists() && cached.length() > 0L) return cached;
+        return null;
+    }
+
+    private static String extractDriveFileIdFromStreamUrl(String url) {
+        if (url == null || url.isEmpty()) return null;
+        String pathPart = url;
+        int qIdx = pathPart.indexOf('?');
+        if (qIdx >= 0) pathPart = pathPart.substring(0, qIdx);
+        String marker = "/api/drive/stream/";
+        int idx = pathPart.indexOf(marker);
+        if (idx < 0) {
+            marker = "/api/drive/auth-stream/";
+            idx = pathPart.indexOf(marker);
+        }
+        if (idx < 0) return null;
+        String rawId = decodePathSegment(pathPart.substring(idx + marker.length()));
+        return DRIVE_ID_RE.matcher(rawId).matches() ? rawId : null;
+    }
+
+    private void serveNativeCachePrefetch(OutputStream out, byte[] body) throws IOException {
+        try {
+            JSONObject json = body != null && body.length > 0
+                    ? new JSONObject(new String(body, StandardCharsets.UTF_8))
+                    : new JSONObject();
+            String url = json.optString("streamUrl", "").trim();
+            boolean started = prefetchNextTrackStreamUrl(url);
+            sendJson(out, 200, "{\"ok\":" + started + "}", false);
+        } catch (Throwable ignored) {
+            sendJson(out, 400, "{\"ok\":false}", false);
+        }
+    }
+
+    private String getPlaybackDiagnosticsJson() {
+        JSONObject root = new JSONObject();
+        try {
+            root.put("streamCacheHits", statStreamCacheHits.get());
+            root.put("progressiveServes", statProgressiveServes.get());
+            root.put("upstreamRecoveries", statUpstreamRecoveries.get());
+            root.put("prefetchCompleted", statPrefetchCompleted.get());
+            root.put("activeProgressiveSessions", activeProgressiveSessions.size());
+            root.put("artwork", artworkEngine.getCacheStatsJson());
+        } catch (Throwable ignored) {
+        }
+        return root.toString();
     }
 
     private void serveNativeDownloadSave(OutputStream out, byte[] body) throws IOException {

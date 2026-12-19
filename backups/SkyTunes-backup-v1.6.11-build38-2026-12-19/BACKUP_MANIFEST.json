@@ -1,0 +1,12 @@
+{
+  "createdAt": "2026-12-19T09:52:11+00:00",
+  "versionName": "1.6.11",
+  "versionCode": 38,
+  "apkFile": "skytunes-v1.6.11-build38.apk",
+  "apkBytes": 104832963,
+  "apkSha256": "514f78a371b1c7a6c00dfc1e87269b99711af6abb4d56f30752d5349438329d1",
+  "sourceArchive": "source-v1.6.11-build38.tar.gz",
+  "sourceFileCount": 406,
+  "sourceSha256": "4496f0b422dc9947da9475df0216b20a3cc30bd29a245c5230c97d69d4f599fb",
+  "verifiedApksigner": true
+}

@@ -185,6 +185,9 @@ public class SkytunesYtDlpEngine {
         String actualFormat;
         boolean autoSaved = false;
         String pathUsed;
+        String engineUsed;
+        String engineVersion;
+        String primaryFailureReason;
         long durationMs = 0L;
         String serverFailureReason;
         boolean alreadyDownloaded = false;
@@ -207,6 +210,9 @@ public class SkytunesYtDlpEngine {
             if (actualFormat != null) o.put("actualFormat", actualFormat);
             if (autoSaved) o.put("autoSaved", true);
             if (pathUsed != null) o.put("pathUsed", pathUsed);
+            if (engineUsed != null) o.put("engineUsed", engineUsed);
+            if (engineVersion != null) o.put("engineVersion", engineVersion);
+            if (primaryFailureReason != null) o.put("primaryFailureReason", primaryFailureReason);
             if (durationMs > 0L) o.put("durationMs", durationMs);
             if (serverFailureReason != null) o.put("serverFailureReason", serverFailureReason);
             if (alreadyDownloaded) o.put("alreadyDownloaded", true);
@@ -321,12 +327,15 @@ public class SkytunesYtDlpEngine {
     }
 
     private final Context context;
+    private final SkytunesSealYtDlpBridge sealBridge;
     private final ExecutorService workerPool = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, BatchJob> activeJobs = new ConcurrentHashMap<String, BatchJob>();
     private final Object configLock = new Object();
 
     public SkytunesYtDlpEngine(Context context) {
         this.context = context != null ? context.getApplicationContext() : null;
+        // Strictly lazy: constructing SkytunesSealYtDlpBridge does NOT extract Python/FFmpeg or block startup.
+        this.sealBridge = new SkytunesSealYtDlpBridge(this.context);
     }
 
     public boolean isCustomRelayReachable() {
@@ -386,6 +395,10 @@ public class SkytunesYtDlpEngine {
         }
         if ("/relay".equals(subPath) && "POST".equals(method)) {
             handleSetRelay(out, body);
+            return true;
+        }
+        if ("/init".equals(subPath) && ("POST".equals(method) || "GET".equals(method))) {
+            handleLazyInit(out);
             return true;
         }
         if ("/version".equals(subPath) && "GET".equals(method)) {
@@ -543,116 +556,98 @@ public class SkytunesYtDlpEngine {
         }
     }
 
+    private static String formatIsoTimestamp(long epochMs) {
+        if (epochMs <= 0L) return "";
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date(epochMs));
+    }
+
+    private void handleLazyInit(OutputStream out) throws IOException {
+        try {
+            sealBridge.triggerLazyInitAndAutoUpdateAsync(true);
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("initialized", sealBridge.isInitialized());
+            resp.put("initializing", sealBridge.isInitializing());
+            resp.put("version", sealBridge.getCurrentVersionFast());
+            resp.put("youtubedlAndroidVersion", SkytunesSealYtDlpBridge.YOUTUBEDL_ANDROID_VERSION);
+            resp.put("lastUpdatedAt", formatIsoTimestamp(sealBridge.getLastUpdatedMs()));
+            sendJson(out, 200, resp.toString());
+        } catch (Throwable err) {
+            sendJson(out, 500, "{\"ok\":false,\"error\":\"Failed to trigger lazy yt-dlp initialization\"}");
+        }
+    }
+
     private void handleVersion(OutputStream out) throws IOException {
         try {
-            JSONObject cfg = readConfig();
             String[] enc = loadEncryptedServerConfigJava();
             boolean serverConfigured = enc[0] != null && !enc[0].isEmpty();
-            String currentVer = cfg.optString("version", DEFAULT_ENGINE_VERSION);
-            String latestVer = cfg.optString("latestVersion", "");
+            String currentVer = sealBridge.getCurrentVersionFast();
+            long lastUpdatedMs = sealBridge.getLastUpdatedMs();
+            String lastUpdatedIso = formatIsoTimestamp(lastUpdatedMs);
             JSONObject resp = new JSONObject();
             resp.put("ok", true);
             resp.put("version", currentVer);
-            if (!latestVer.isEmpty()) resp.put("latestVersion", latestVer);
-            resp.put("updateAvailable", !latestVer.isEmpty() && !latestVer.equals(currentVer));
-            resp.put("mode", "android-native");
-            resp.put("ffmpegAvailable", false);
+            resp.put("ytdlpVersion", currentVer);
+            resp.put("youtubedlAndroidVersion", SkytunesSealYtDlpBridge.YOUTUBEDL_ANDROID_VERSION);
+            resp.put("initialized", sealBridge.isInitialized());
+            resp.put("initializing", sealBridge.isInitializing());
+            resp.put("mode", "yt-dlp");
+            resp.put("fallbackEngine", "ytmate");
+            resp.put("ffmpegAvailable", true);
             resp.put("canAutoUpdate", true);
             resp.put("serverConfigured", serverConfigured);
             JSONArray fmts = new JSONArray();
             fmts.put("mp3");
             fmts.put("m4a");
-            fmts.put("wav");
+            fmts.put("flac");
             fmts.put("opus");
+            fmts.put("wav");
             resp.put("supportedFormats", fmts);
             resp.put("relayUrl", enc[0]);
-            resp.put("updatedAt", cfg.optString("updatedAt", ""));
+            resp.put("updatedAt", lastUpdatedIso);
+            resp.put("lastUpdatedAt", lastUpdatedIso);
+            resp.put("lastUpdatedMs", lastUpdatedMs);
+            resp.put("lastUpdateStatus", sealBridge.getLastUpdateStatus());
             resp.put("note", serverConfigured
-                    ? "Server-First Configured · Automatic On-Phone Fallback Active"
-                    : "On-Phone Conversion Engine (Configure optional Server-First URL in Settings)");
+                    ? "Server-First Configured · yt-dlp + YTMate Fallback Active"
+                    : "yt-dlp " + currentVer + " + FFmpeg (YTMate fallback active)");
             sendJson(out, 200, resp.toString());
         } catch (Throwable err) {
-            sendJson(out, 500, "{\"ok\":false,\"error\":\"Failed to read Skytunes engine version\"}");
+            sendJson(out, 500, "{\"ok\":false,\"error\":\"Failed to read yt-dlp engine version\"}");
         }
     }
 
     private void handleUpdate(OutputStream out) throws IOException {
-        String relay = getConfiguredRelayUrl();
-        JSONObject cfg = readConfig();
-        String previousVersion = cfg.optString("version", DEFAULT_ENGINE_VERSION);
-
-        String remoteMsg = "";
-        if (!relay.isEmpty()) {
-            try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(relay + "/api/converter/update").openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(30000);
-                conn.setDoOutput(true);
-                int code = conn.getResponseCode();
-                String respTxt = new String(readStreamSafe(conn), StandardCharsets.UTF_8);
-                conn.disconnect();
-                if (code == 200 && respTxt.trim().startsWith("{")) {
-                    JSONObject remoteJson = new JSONObject(respTxt);
-                    remoteMsg = remoteJson.optString("message", "");
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
         try {
-            String[] ytmateMeta = discoverYtmateMirrorConfig();
-            String[] ytWebMeta = fetchLiveYouTubeClientMeta();
-            SimpleDateFormat sdf = new SimpleDateFormat("yyyy.MM.dd", Locale.US);
-            sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
-            String stamp = sdf.format(new Date());
-            String nextVersion = DEFAULT_ENGINE_VERSION + "+" + stamp;
-            boolean changed = !nextVersion.equals(previousVersion);
-
-            cfg.put("version", nextVersion);
-            cfg.put("latestVersion", nextVersion);
-            if (ytmateMeta != null) {
-                cfg.put("ytmateOrigin", ytmateMeta[0]);
-                cfg.put("ytmateApiKey", ytmateMeta[1]);
-                cfg.put("ytmateEndpoint", ytmateMeta[2]);
-                cfg.put("ytmateAuthOrigin", ytmateMeta[3]);
-                cfg.put("ytmateWorkerUrl", ytmateMeta[4]);
-            }
-            if (ytWebMeta[0] != null && !ytWebMeta[0].isEmpty()) {
-                cfg.put("webClientVersion", ytWebMeta[0]);
-            }
-            if (ytWebMeta[1] != null && !ytWebMeta[1].isEmpty()) {
-                cfg.put("visitorData", ytWebMeta[1]);
-            }
-            cfg.put("updatedAt", String.valueOf(System.currentTimeMillis()));
-            saveConfig(cfg);
-
-            String epTag = ytmateMeta != null && !ytmateMeta[2].isEmpty() ? (" (" + ytmateMeta[2] + ")") : "";
-            String message;
-            if (!remoteMsg.isEmpty()) {
-                message = remoteMsg;
-            } else {
-                message = "YTMate Android Engine v" + nextVersion + " active" + epTag + ".";
-            }
-
+            SkytunesSealYtDlpBridge.UpdateOutcome outcome = sealBridge.runManualUpdate();
+            String lastUpdatedIso = formatIsoTimestamp(outcome.lastUpdatedMs);
             JSONObject resp = new JSONObject();
-            resp.put("ok", true);
-            resp.put("updated", changed || ytmateMeta != null);
-            resp.put("previousVersion", previousVersion);
-            resp.put("currentVersion", nextVersion);
-            resp.put("mode", !relay.isEmpty() && isCustomRelayReachable() ? "remote-relay" : "android-native");
-            resp.put("message", message);
-            sendJson(out, 200, resp.toString());
+            resp.put("ok", outcome.ok);
+            resp.put("updated", outcome.updated);
+            resp.put("previousVersion", outcome.previousVersion);
+            resp.put("currentVersion", outcome.currentVersion);
+            resp.put("lastUpdatedAt", lastUpdatedIso);
+            resp.put("lastUpdatedMs", outcome.lastUpdatedMs);
+            resp.put("mode", "yt-dlp");
+            resp.put("message", outcome.message);
+            if (outcome.error != null) {
+                resp.put("error", outcome.error);
+            }
+            sendJson(out, outcome.ok ? 200 : 502, resp.toString());
         } catch (Throwable err) {
+            String curVer = sealBridge.getCurrentVersionFast();
             JSONObject resp = new JSONObject();
             try {
                 resp.put("ok", false);
                 resp.put("updated", false);
-                resp.put("previousVersion", previousVersion);
-                resp.put("currentVersion", previousVersion);
-                resp.put("mode", "android-native");
-                resp.put("error", "Could not refresh YouTube engine signatures: " + err.getMessage());
-                resp.put("message", "Engine refresh failed. Check your internet connection.");
+                resp.put("previousVersion", curVer);
+                resp.put("currentVersion", curVer);
+                resp.put("lastUpdatedAt", formatIsoTimestamp(sealBridge.getLastUpdatedMs()));
+                resp.put("mode", "yt-dlp");
+                resp.put("error", err.getMessage() != null ? err.getMessage() : "yt-dlp update failed");
+                resp.put("message", "Could not update yt-dlp. Kept current version " + curVer + ".");
             } catch (Throwable ignored) {
             }
             sendJson(out, 502, resp.toString());
@@ -673,6 +668,14 @@ public class SkytunesYtDlpEngine {
                 return;
             }
 
+            // Primary: yt-dlp inspection (works for playlists & single videos in exact playlist order)
+            JSONObject ytInfo = sealBridge.inspectUrl(normalizedUrl, cookies, MAX_PLAYLIST_ENTRIES);
+            if (ytInfo != null && ytInfo.optJSONArray("entries") != null && ytInfo.optJSONArray("entries").length() > 0) {
+                sendJson(out, 200, ytInfo.toString());
+                return;
+            }
+
+            // Fallback: existing YTMate/InnerTube inspector
             String[] ids = extractYouTubeIds(normalizedUrl);
             String videoId = ids[0];
             String playlistId = ids[1];
@@ -715,7 +718,7 @@ public class SkytunesYtDlpEngine {
                 return;
             }
 
-            String format = validateFormat(req.optString("format", "m4a"));
+            String format = validateFormat(req.optString("format", "mp3"));
             String bitrate = validateBitrate(req.optString("bitrate", "320"));
             String destination = "google-drive".equals(req.optString("destination")) ? "google-drive" : "direct-download";
             String targetFolderId = req.optString("targetFolderId", "").trim();
@@ -974,6 +977,7 @@ public class SkytunesYtDlpEngine {
         job.paused = true;
         job.status = "paused";
         job.currentSpeed = "0 B/s";
+        sealBridge.cancelJobProcess(jobId);
         if (!job.items.isEmpty() && job.currentIndex < job.items.size()) {
             TrackEntry cur = job.items.get(job.currentIndex);
             job.stageLabel = "Paused at Song " + (job.currentIndex + 1) + " of " + job.items.size() + " (" + cur.title + ")";
@@ -1019,6 +1023,7 @@ public class SkytunesYtDlpEngine {
         job.cancelled = true;
         job.status = "cancelled";
         job.stageLabel = "Extraction cancelled";
+        sealBridge.cancelJobProcess(jobId);
         broadcastJob(job);
         deleteDirRecursive(job.workDir);
         sendJson(out, 200, "{\"ok\":true}");
@@ -1084,49 +1089,77 @@ public class SkytunesYtDlpEngine {
 
     private void runBatchJob(final BatchJob job, final boolean isResume) {
         try {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            } catch (Throwable ignored) {
+            }
             if (!isResume) {
                 job.status = "resolving";
                 job.stageLabel = "Resolving source tracks in playlist order...";
                 broadcastJob(job);
 
-                String[] ids = extractYouTubeIds(job.sourceUrl);
-                String videoId = ids[0];
-                String playlistId = ids[1];
-
                 List<TrackEntry> resolved = new ArrayList<TrackEntry>();
-                if (playlistId != null && shouldTreatAsPlaylist(job.sourceUrl, playlistId)) {
-                    JSONObject plInfo = inspectPublicPlaylist(playlistId);
-                    if (plInfo != null) {
-                        JSONArray entries = plInfo.optJSONArray("entries");
-                        if (entries != null) {
-                            for (int i = 0; i < entries.length(); i++) {
-                                JSONObject e = entries.optJSONObject(i);
-                                if (e == null) continue;
-                                TrackEntry te = new TrackEntry();
-                                te.index = i + 1;
-                                te.title = e.optString("title", "Track " + (i + 1));
-                                te.url = e.optString("url", "");
-                                te.durationSec = e.optDouble("durationSec", 0);
-                                String[] eIds = extractYouTubeIds(te.url);
-                                te.videoId = eIds[0];
-                                resolved.add(te);
-                            }
+
+                // Primary: yt-dlp track/playlist resolver (preserves exact playlist order)
+                JSONObject ytInspect = sealBridge.inspectUrl(job.sourceUrl, job.cookies, MAX_PLAYLIST_ENTRIES);
+                if (ytInspect != null) {
+                    JSONArray entries = ytInspect.optJSONArray("entries");
+                    if (entries != null) {
+                        for (int i = 0; i < entries.length(); i++) {
+                            JSONObject e = entries.optJSONObject(i);
+                            if (e == null) continue;
+                            TrackEntry te = new TrackEntry();
+                            te.index = i + 1;
+                            te.title = e.optString("title", "Track " + (i + 1));
+                            te.url = e.optString("url", "");
+                            te.durationSec = e.optDouble("durationSec", 0);
+                            String[] eIds = extractYouTubeIds(te.url);
+                            te.videoId = eIds[0];
+                            resolved.add(te);
                         }
                     }
                 }
 
-                if (resolved.isEmpty() && videoId != null) {
-                    JSONObject singleInfo = inspectSingleVideo(videoId, job.sourceUrl);
-                    JSONArray entries = singleInfo.optJSONArray("entries");
-                    if (entries != null && entries.length() > 0) {
-                        JSONObject e = entries.optJSONObject(0);
-                        TrackEntry te = new TrackEntry();
-                        te.index = 1;
-                        te.title = e.optString("title", "Extracted Track");
-                        te.url = e.optString("url", job.sourceUrl);
-                        te.videoId = videoId;
-                        te.durationSec = e.optDouble("durationSec", 0);
-                        resolved.add(te);
+                // Fallback: existing YTMate/InnerTube playlist & single video resolver
+                if (resolved.isEmpty()) {
+                    String[] ids = extractYouTubeIds(job.sourceUrl);
+                    String videoId = ids[0];
+                    String playlistId = ids[1];
+
+                    if (playlistId != null && shouldTreatAsPlaylist(job.sourceUrl, playlistId)) {
+                        JSONObject plInfo = inspectPublicPlaylist(playlistId);
+                        if (plInfo != null) {
+                            JSONArray entries = plInfo.optJSONArray("entries");
+                            if (entries != null) {
+                                for (int i = 0; i < entries.length(); i++) {
+                                    JSONObject e = entries.optJSONObject(i);
+                                    if (e == null) continue;
+                                    TrackEntry te = new TrackEntry();
+                                    te.index = i + 1;
+                                    te.title = e.optString("title", "Track " + (i + 1));
+                                    te.url = e.optString("url", "");
+                                    te.durationSec = e.optDouble("durationSec", 0);
+                                    String[] eIds = extractYouTubeIds(te.url);
+                                    te.videoId = eIds[0];
+                                    resolved.add(te);
+                                }
+                            }
+                        }
+                    }
+
+                    if (resolved.isEmpty() && videoId != null) {
+                        JSONObject singleInfo = inspectSingleVideo(videoId, job.sourceUrl);
+                        JSONArray entries = singleInfo.optJSONArray("entries");
+                        if (entries != null && entries.length() > 0) {
+                            JSONObject e = entries.optJSONObject(0);
+                            TrackEntry te = new TrackEntry();
+                            te.index = 1;
+                            te.title = e.optString("title", "Extracted Track");
+                            te.url = e.optString("url", job.sourceUrl);
+                            te.videoId = videoId;
+                            te.durationSec = e.optDouble("durationSec", 0);
+                            resolved.add(te);
+                        }
                     }
                 }
 
@@ -1151,7 +1184,9 @@ public class SkytunesYtDlpEngine {
             String[] serverCfg = loadEncryptedServerConfigJava();
             job.serverConfigured = serverCfg[0] != null && !serverCfg[0].isEmpty();
             job.stageLabel = "Sequential Queue (" + (job.currentIndex + 1) + "/" + job.items.size() + ") \u00b7 "
-                    + (job.serverConfigured && !job.phoneOnlyRemainder ? "Server-First + Phone Fallback" : "On-Phone Engine");
+                    + (job.serverConfigured && !job.phoneOnlyRemainder
+                    ? "Server-First + yt-dlp Fallback"
+                    : "yt-dlp " + sealBridge.getCurrentVersionFast() + " (YTMate fallback ready)");
             broadcastJob(job);
 
             // STRICT ONE-BY-ONE SEQUENTIAL QUEUE: zero overlap, zero prefetch, exact playlist order
@@ -1253,9 +1288,10 @@ public class SkytunesYtDlpEngine {
                 item.autoSaved = true;
                 item.alreadyDownloaded = true;
                 item.pathUsed = "skipped";
+                item.engineUsed = "skipped";
                 item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
                 job.stageLabel = formatSongStage(songNum, total, item.title, 100, "skipped");
-                logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" path=skipped (" + item.durationMs + "ms)");
+                logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" engine=skipped (" + item.durationMs + "ms)");
                 return true;
             }
 
@@ -1263,8 +1299,12 @@ public class SkytunesYtDlpEngine {
             String rawExt = null;
             String pathUsed = "phone";
             boolean resolvedFromServer = false;
+            boolean convertedByYtDlp = false;
+            File ytDlpFinalFile = null;
+            String ytDlpFinalExt = null;
+            String ytDlpFinalMime = null;
 
-            // 2. Server-First attempt (direct internet, no VPN assumed) unless 3 consecutive failures tripped circuit breaker
+            // 2. Optional Server-First attempt (only when user explicitly configured a remote converter URL)
             boolean hasServer = serverCfg != null && serverCfg[0] != null && !serverCfg[0].isEmpty();
             if (hasServer && !job.phoneOnlyRemainder) {
                 pathUsed = "server";
@@ -1292,6 +1332,7 @@ public class SkytunesYtDlpEngine {
                     }
                     rawExt = detectedFmt;
                     resolvedFromServer = true;
+                    item.engineUsed = "server";
                     job.consecutiveServerFailures = 0;
                     logEngineEvent("I", "Track #" + item.index + " server-first succeeded fmt=" + detectedFmt + " bytes=" + rawFile.length());
                 } else {
@@ -1311,30 +1352,121 @@ public class SkytunesYtDlpEngine {
                 }
             }
 
-            // 3. Automatic On-Phone Fallback (or primary when no server / phone-only remainder)
-            boolean isMp3Stream = "mp3".equals(rawExt);
-            boolean isMp4Stream = "m4a".equals(rawExt) || "mp4".equals(rawExt);
-            boolean isWebmOpusStream = "opus".equals(rawExt) || "webm".equals(rawExt);
-
+            // 3. PRIMARY ON-DEVICE ENGINE: Seal-style yt-dlp + FFmpeg (youtubedl-android 0.18.1)
+            String ytdlpFailureReason = null;
             if (!resolvedFromServer) {
                 pathUsed = "phone";
                 item.pathUsed = "phone";
                 item.status = "downloading";
                 item.percent = 0;
-                item.speed = serverFailureReason != null ? "Fallback..." : "Resolving...";
+                item.speed = "Starting yt-dlp...";
+                item.eta = "--:--";
+                job.stageLabel = formatSongStage(songNum, total, item.title, 0, "phone");
+                broadcastJob(job);
+
+                final long[] lastEmit = new long[]{0L};
+                try {
+                    String trackUrl = (item.url != null && !item.url.isEmpty())
+                            ? item.url
+                            : (item.videoId != null ? ("https://www.youtube.com/watch?v=" + item.videoId) : job.sourceUrl);
+                    SkytunesSealYtDlpBridge.ConvertResult ytRes = sealBridge.convertSingleTrack(
+                            job.jobId,
+                            item.index,
+                            trackUrl,
+                            job.workDir,
+                            job.format,
+                            job.bitrate,
+                            job.embedMetadata,
+                            job.normalizeAudio,
+                            job.cookies,
+                            new SkytunesSealYtDlpBridge.ProgressListener() {
+                                @Override
+                                public void onProgress(double percent, String speed, String eta, String stage, String rawLine) {
+                                    if (job.paused || job.cancelled) return;
+                                    long now = System.currentTimeMillis();
+                                    if ("converting".equals(stage)) {
+                                        item.status = "converting";
+                                        item.percent = Math.max(item.percent, 92.0);
+                                        item.speed = "FFmpeg";
+                                        item.eta = "00:02";
+                                    } else if (percent >= 0.0) {
+                                        item.status = "downloading";
+                                        item.percent = Math.min(90.0, Math.round(percent * 0.9 * 10.0) / 10.0);
+                                        if (speed != null && !speed.isEmpty()) {
+                                            item.speed = speed;
+                                            job.currentSpeed = speed;
+                                        }
+                                        if (eta != null && !eta.isEmpty()) {
+                                            item.eta = eta;
+                                        }
+                                    }
+                                    if (now - lastEmit[0] >= 350L || "converting".equals(stage)) {
+                                        lastEmit[0] = now;
+                                        job.stageLabel = formatSongStage(songNum, total, item.title, item.percent, "phone");
+                                        updateJobOverallPercent(job);
+                                        broadcastJob(job);
+                                    }
+                                }
+                            });
+                    if (job.paused || job.cancelled) {
+                        if (ytRes.outputFile != null && ytRes.outputFile.exists()) ytRes.outputFile.delete();
+                        return false;
+                    }
+                    ytDlpFinalFile = ytRes.outputFile;
+                    ytDlpFinalExt = ytRes.format;
+                    ytDlpFinalMime = ytRes.mimeType;
+                    convertedByYtDlp = true;
+                    item.engineUsed = "yt-dlp";
+                    item.engineVersion = ytRes.ytdlpVersion;
+                    if (item.durationSec <= 0 && ytRes.durationMs > 0L) {
+                        item.durationSec = ytRes.durationMs / 1000.0;
+                    }
+                    logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" engine=yt-dlp version="
+                            + ytRes.ytdlpVersion + " fmt=" + ytRes.format + " durationMs=" + ytRes.durationMs
+                            + " bytes=" + ytRes.outputFile.length());
+                } catch (com.yausername.youtubedl_android.YoutubeDL.CanceledException cancelledErr) {
+                    return false;
+                } catch (Throwable ytErr) {
+                    if (job.paused || job.cancelled) return false;
+                    ytdlpFailureReason = ytErr.getMessage() != null && !ytErr.getMessage().trim().isEmpty()
+                            ? ytErr.getMessage().trim()
+                            : "yt-dlp conversion failed";
+                    item.primaryFailureReason = ytdlpFailureReason;
+                    logEngineEvent("W", "Track #" + item.index + " \"" + item.title
+                            + "\" yt-dlp failed (" + ytdlpFailureReason + "); attempting YTMate fallback...");
+                }
+            }
+
+            // 4. AUTOMATIC FALLBACK ONLY: existing YTMate/InnerTube converter (never removed)
+            boolean isMp3Stream = "mp3".equals(rawExt);
+            boolean isMp4Stream = "m4a".equals(rawExt) || "mp4".equals(rawExt);
+            boolean isWebmOpusStream = "opus".equals(rawExt) || "webm".equals(rawExt);
+
+            if (!resolvedFromServer && !convertedByYtDlp) {
+                pathUsed = "phone";
+                item.pathUsed = "phone";
+                item.status = "downloading";
+                item.percent = 0;
+                item.speed = "YTMate fallback...";
                 item.eta = "--:--";
                 job.stageLabel = formatSongStage(songNum, total, item.title, 0, "phone");
                 broadcastJob(job);
 
                 final boolean wantOpus = "opus".equals(job.format);
-                AudioStreamCandidate stream = resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies, null);
+                AudioStreamCandidate stream = item.videoId != null
+                        ? resolveAudioStream(item.videoId, job.format, wantOpus, job.cookies, null)
+                        : null;
                 if (job.paused || job.cancelled) return false;
                 if (stream == null) {
                     item.status = "error";
+                    item.engineUsed = "yt-dlp";
+                    item.engineVersion = sealBridge.getCurrentVersionFast();
                     item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
-                    item.error = (serverFailureReason != null ? "Server failed (" + serverFailureReason + "); " : "")
-                            + "On-phone engine could not resolve playable audio stream.";
-                    logEngineEvent("E", "Track #" + item.index + " \"" + item.title + "\" path=phone FAILED (" + item.durationMs + "ms): " + item.error);
+                    item.error = (ytdlpFailureReason != null
+                            ? (ytdlpFailureReason + " Fallback converter also could not resolve playable audio.")
+                            : "Both yt-dlp and fallback converter could not resolve a playable audio stream.");
+                    logEngineEvent("E", "Track #" + item.index + " \"" + item.title
+                            + "\" FAILED on both engines (" + item.durationMs + "ms): " + item.error);
                     return true;
                 }
 
@@ -1349,71 +1481,88 @@ public class SkytunesYtDlpEngine {
                 isMp3Stream = stream.isMp3Audio;
                 isMp4Stream = stream.isMp4Audio;
                 isWebmOpusStream = stream.isWebmOpus;
+                item.engineUsed = "ytmate-fallback";
+                item.engineVersion = DEFAULT_ENGINE_VERSION;
             }
-
-            // Verify raw/downloaded bytes are real audio (minimum size + valid audio header)
-            String headerErr = verifyAudioFileHeaderAndSize(rawFile);
-            if (headerErr != null) {
-                if (rawFile != null && rawFile.exists()) rawFile.delete();
-                throw new IOException(headerErr);
-            }
-
-            item.status = "converting";
-            item.pathUsed = pathUsed;
-            item.percent = 95;
-            item.speed = "0 B/s";
-            item.eta = "00:01";
-            job.stageLabel = formatSongStage(songNum, total, item.title, 95, pathUsed);
-            broadcastJob(job);
 
             String targetExt;
             String mimeType;
             File finalFile;
 
-            if ("wav".equals(job.format) && !"wav".equals(rawExt)) {
-                File wavFile = new File(job.workDir, String.format(Locale.US, "%03d_out.wav", item.index));
-                if (decodeToWav(rawFile, wavFile)) {
-                    rawFile.delete();
-                    finalFile = wavFile;
+            if (convertedByYtDlp && ytDlpFinalFile != null) {
+                finalFile = ytDlpFinalFile;
+                targetExt = ytDlpFinalExt != null ? ytDlpFinalExt : job.format;
+                mimeType = ytDlpFinalMime != null ? ytDlpFinalMime : "audio/mpeg";
+            } else {
+                // Verify raw/downloaded bytes are real audio (minimum size + valid audio header)
+                String headerErr = verifyAudioFileHeaderAndSize(rawFile);
+                if (headerErr != null) {
+                    if (rawFile != null && rawFile.exists()) rawFile.delete();
+                    throw new IOException(headerErr);
+                }
+
+                item.status = "converting";
+                item.pathUsed = pathUsed;
+                item.percent = 95;
+                item.speed = "0 B/s";
+                item.eta = "00:01";
+                job.stageLabel = formatSongStage(songNum, total, item.title, 95, pathUsed);
+                broadcastJob(job);
+
+                if ("wav".equals(job.format) && !"wav".equals(rawExt)) {
+                    File wavFile = new File(job.workDir, String.format(Locale.US, "%03d_out.wav", item.index));
+                    if (decodeToWav(rawFile, wavFile)) {
+                        rawFile.delete();
+                        finalFile = wavFile;
+                        targetExt = "wav";
+                        mimeType = "audio/wav";
+                    } else {
+                        finalFile = rawFile;
+                        targetExt = rawExt;
+                        mimeType = isMp3Stream ? "audio/mpeg" : (isWebmOpusStream ? "audio/webm" : "audio/mp4");
+                    }
+                } else if ("mp3".equals(job.format) && isMp3Stream) {
+                    targetExt = "mp3";
+                    mimeType = "audio/mpeg";
+                    finalFile = rawFile;
+                } else if ("opus".equals(job.format) && isWebmOpusStream) {
+                    targetExt = "opus";
+                    mimeType = "audio/webm";
+                    finalFile = rawFile;
+                } else if ("wav".equals(rawExt)) {
                     targetExt = "wav";
                     mimeType = "audio/wav";
-                } else {
                     finalFile = rawFile;
-                    targetExt = rawExt;
-                    mimeType = isMp3Stream ? "audio/mpeg" : (isWebmOpusStream ? "audio/webm" : "audio/mp4");
-                }
-            } else if ("mp3".equals(job.format) && isMp3Stream) {
-                targetExt = "mp3";
-                mimeType = "audio/mpeg";
-                finalFile = rawFile;
-            } else if ("opus".equals(job.format) && isWebmOpusStream) {
-                targetExt = "opus";
-                mimeType = "audio/webm";
-                finalFile = rawFile;
-            } else if ("wav".equals(rawExt)) {
-                targetExt = "wav";
-                mimeType = "audio/wav";
-                finalFile = rawFile;
-            } else if ("flac".equals(rawExt)) {
-                targetExt = "flac";
-                mimeType = "audio/flac";
-                finalFile = rawFile;
-            } else {
-                File m4aFile = new File(job.workDir, String.format(Locale.US, "%03d_out.m4a", item.index));
-                if (isMp4Stream && remuxToM4a(rawFile, m4aFile)) {
-                    rawFile.delete();
-                    finalFile = m4aFile;
-                } else {
+                } else if ("flac".equals(rawExt)) {
+                    targetExt = "flac";
+                    mimeType = "audio/flac";
                     finalFile = rawFile;
+                } else {
+                    File m4aFile = new File(job.workDir, String.format(Locale.US, "%03d_out.m4a", item.index));
+                    if (isMp4Stream && remuxToM4a(rawFile, m4aFile)) {
+                        rawFile.delete();
+                        finalFile = m4aFile;
+                    } else {
+                        finalFile = rawFile;
+                    }
+                    targetExt = isMp3Stream ? "mp3" : (isMp4Stream ? "m4a" : rawExt);
+                    mimeType = isMp3Stream ? "audio/mpeg" : (isMp4Stream ? "audio/mp4" : "audio/webm");
                 }
-                targetExt = isMp3Stream ? "mp3" : (isMp4Stream ? "m4a" : rawExt);
-                mimeType = isMp3Stream ? "audio/mpeg" : (isMp4Stream ? "audio/mp4" : "audio/webm");
             }
 
+            // Mandatory playback verification: exists, non-empty, valid audio header, AND duration > 0
             String finalCheckErr = verifyAudioFileHeaderAndSize(finalFile);
             if (finalCheckErr != null) {
                 if (finalFile.exists()) finalFile.delete();
                 throw new IOException(finalCheckErr);
+            }
+            long verifiedDurMs = SkytunesSealYtDlpBridge.verifyPlayableAudioDurationMs(finalFile);
+            if (verifiedDurMs <= 0L) {
+                if (finalFile.exists()) finalFile.delete();
+                throw new IOException("Audio file failed playback verification (unreadable or 0s duration).");
+            }
+            if (item.durationSec <= 0) {
+                item.durationSec = verifiedDurMs / 1000.0;
             }
 
             String cleanName = sanitizeFilename(item.title, targetExt);
@@ -1443,8 +1592,10 @@ public class SkytunesYtDlpEngine {
                 job.stageLabel = formatSongStage(songNum, total, item.title, 100, pathUsed);
             }
             item.durationMs = Math.max(1L, System.currentTimeMillis() - trackStartMs);
-            logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" path=" + pathUsed
-                    + " status=" + item.status + " time=" + item.durationMs + "ms"
+            logEngineEvent("I", "Track #" + item.index + " \"" + item.title + "\" engine=" + item.engineUsed
+                    + " version=" + item.engineVersion + " path=" + pathUsed
+                    + " status=" + item.status + " audioDurMs=" + verifiedDurMs + " elapsedMs=" + item.durationMs
+                    + (item.primaryFailureReason != null ? " primaryFailure=\"" + item.primaryFailureReason + "\"" : "")
                     + (serverFailureReason != null ? " serverFailure=\"" + serverFailureReason + "\"" : ""));
             return true;
         } catch (PausedByUserException pausedErr) {

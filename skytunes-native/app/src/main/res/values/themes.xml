@@ -1,0 +1,13 @@
+<resources>
+    <style name="Theme.SkyTunes.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#090B10</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="postSplashScreenTheme">@style/Theme.SkyTunes</item>
+    </style>
+
+    <style name="Theme.SkyTunes" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#090B10</item>
+        <item name="android:statusBarColor">#090B10</item>
+        <item name="android:navigationBarColor">#090B10</item>
+    </style>
+</resources>

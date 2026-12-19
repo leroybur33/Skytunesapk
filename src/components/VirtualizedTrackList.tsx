@@ -13,6 +13,7 @@ import type { Playlist, Track } from '../types/skytunes';
 import { formatDuration } from '../utils/audioMath';
 import { computeVirtualWindow } from '../utils/libraryCatalog';
 import { ArtworkImg } from './ArtworkImg';
+import { artworkLoader } from '../utils/artworkLoader';
 
 export const TRACK_ROW_HEIGHT = 68;
 
@@ -350,6 +351,8 @@ const VirtualizedTrackListComponent: React.FC<VirtualizedTrackListProps> = ({
     return () => document.removeEventListener('click', onDocClick);
   }, [openMenuTrackId]);
 
+  const prefetchTimerRef = useRef<number | null>(null);
+
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
       const nextTop = e.currentTarget.scrollTop;
@@ -370,6 +373,9 @@ const VirtualizedTrackListComponent: React.FC<VirtualizedTrackListProps> = ({
       if (rafScrollRef.current !== null) {
         window.cancelAnimationFrame(rafScrollRef.current);
       }
+      if (prefetchTimerRef.current !== null) {
+        window.clearTimeout(prefetchTimerRef.current);
+      }
     };
   }, []);
 
@@ -381,7 +387,7 @@ const VirtualizedTrackListComponent: React.FC<VirtualizedTrackListProps> = ({
   );
 
   const windowSlice = useMemo(
-    () => computeVirtualWindow(tracks.length, TRACK_ROW_HEIGHT, scrollTop, viewportHeight, 8),
+    () => computeVirtualWindow(tracks.length, TRACK_ROW_HEIGHT, scrollTop, viewportHeight, 5),
     [tracks.length, scrollTop, viewportHeight]
   );
 
@@ -389,6 +395,33 @@ const VirtualizedTrackListComponent: React.FC<VirtualizedTrackListProps> = ({
     () => tracks.slice(windowSlice.startIndex, windowSlice.endIndex),
     [tracks, windowSlice.startIndex, windowSlice.endIndex]
   );
+
+  // Prefetch ONLY 6 rows ahead of the visible window after scroll settles slightly
+  // (never fires hundreds of requests during a fast fling)
+  useEffect(() => {
+    if (tracks.length === 0) return;
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+    }
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+      const aheadUrls: string[] = [];
+      const end = Math.min(tracks.length, windowSlice.endIndex + 6);
+      for (let idx = windowSlice.endIndex; idx < end; idx += 1) {
+        const art = tracks[idx]?.artworkUrl;
+        if (art) aheadUrls.push(art);
+      }
+      if (aheadUrls.length > 0) {
+        artworkLoader.prefetchWindow(aheadUrls, 128);
+      }
+    }, 90);
+    return () => {
+      if (prefetchTimerRef.current !== null) {
+        window.clearTimeout(prefetchTimerRef.current);
+        prefetchTimerRef.current = null;
+      }
+    };
+  }, [tracks, windowSlice.endIndex]);
 
   if (tracks.length === 0) {
     return (

@@ -41,6 +41,13 @@ import {
   stripSmartDiscoveryTracks,
 } from '../utils/smartShuffle';
 import { loadJsonStorage, saveJsonStorage } from '../utils/persistentStorage';
+import { artworkLoader } from '../utils/artworkLoader';
+import {
+  AdaptiveStallTracker,
+  buildAtomicMediaNotificationState,
+  extractStreamHost,
+  type MediaNotificationSnapshot,
+} from '../utils/playbackDiagnostics';
 import {
   cacheAudioTrackInBackground,
   getCachedAudioObjectUrl,
@@ -305,7 +312,7 @@ export function useSkytunesAudio({
   playbackRate = 1,
   crossfadeSeconds,
   lowPowerBackground,
-  volumeNormalization = true,
+  volumeNormalization = false,
   bassBoostStrength = 0,
   virtualizerStrength = 0,
   spatializerEnabled = false,
@@ -2315,7 +2322,35 @@ export function useSkytunesAudio({
       if (activeDeckRef.current !== deckName) return;
       webRetryCountRef.current = 0;
       consecutiveFailuresRef.current = 0;
+      const track = stateRef.current.currentTrack;
+      if (track) {
+        stallTrackerRef.current.recordStallRecovery(track.id);
+      }
       setState((prev) => (prev.isBuffering ? { ...prev, isBuffering: false } : prev));
+    };
+
+    const handleWaitingOrStalled = (deckName: 'A' | 'B') => () => {
+      if (activeDeckRef.current !== deckName) return;
+      const track = stateRef.current.currentTrack;
+      if (!track || !stateRef.current.isPlaying) return;
+      const deck = deckName === 'A' ? deckA : deckB;
+      let bufferedAhead = 0;
+      try {
+        if (deck.buffered.length > 0) {
+          bufferedAhead = Math.max(0, deck.buffered.end(deck.buffered.length - 1) - deck.currentTime);
+        }
+      } catch {
+        // ignore
+      }
+      const conn = (navigator as Navigator & { connection?: { effectiveType?: string; type?: string } }).connection;
+      const netType = conn?.type || conn?.effectiveType || (navigator.onLine ? 'online' : 'offline');
+      stallTrackerRef.current.recordStallStart({
+        trackId: track.id,
+        host: extractStreamHost(track.streamUrl || ''),
+        bufferAheadSec: bufferedAhead,
+        networkType: netType,
+      });
+      setState((prev) => (!prev.isBuffering ? { ...prev, isBuffering: true } : prev));
     };
 
     const onTimeA = handleTimeUpdate('A');
@@ -2326,6 +2361,8 @@ export function useSkytunesAudio({
     const onErrB = handleError('B');
     const onPlayA = handleCanPlay('A');
     const onPlayB = handleCanPlay('B');
+    const onWaitA = handleWaitingOrStalled('A');
+    const onWaitB = handleWaitingOrStalled('B');
 
     deckA.addEventListener('timeupdate', onTimeA);
     deckB.addEventListener('timeupdate', onTimeB);
@@ -2335,6 +2372,12 @@ export function useSkytunesAudio({
     deckB.addEventListener('error', onErrB);
     deckA.addEventListener('canplay', onPlayA);
     deckB.addEventListener('canplay', onPlayB);
+    deckA.addEventListener('playing', onPlayA);
+    deckB.addEventListener('playing', onPlayB);
+    deckA.addEventListener('waiting', onWaitA);
+    deckB.addEventListener('waiting', onWaitB);
+    deckA.addEventListener('stalled', onWaitA);
+    deckB.addEventListener('stalled', onWaitB);
 
     return () => {
       deckA.removeEventListener('timeupdate', onTimeA);
@@ -2345,6 +2388,12 @@ export function useSkytunesAudio({
       deckB.removeEventListener('error', onErrB);
       deckA.removeEventListener('canplay', onPlayA);
       deckB.removeEventListener('canplay', onPlayB);
+      deckA.removeEventListener('playing', onPlayA);
+      deckB.removeEventListener('playing', onPlayB);
+      deckA.removeEventListener('waiting', onWaitA);
+      deckB.removeEventListener('waiting', onWaitB);
+      deckA.removeEventListener('stalled', onWaitA);
+      deckB.removeEventListener('stalled', onWaitB);
     };
   }, [advanceQueueSelection, finishCrossfadeCleanup, initAudioElementsIfNeeded, lowPowerBackground, startTrackAtIndex]);
 
@@ -2623,14 +2672,50 @@ export function useSkytunesAudio({
     };
   }, [state.currentTrack?.id]);
 
-  // Wire Media Session API for iOS Lock Screen / Control Center & Chrome notifications
+  // Adaptive stall tracker & artwork-prefetch yield while buffering
+  const stallTrackerRef = useRef<AdaptiveStallTracker>(new AdaptiveStallTracker());
+  const prevMediaSnapshotRef = useRef<MediaNotificationSnapshot | null>(null);
+  const lastMediaPosSyncMsRef = useRef<number>(0);
+
+  useEffect(() => {
+    artworkLoader.setPrefetchPaused(state.isBuffering);
+    return () => {
+      artworkLoader.setPrefetchPaused(false);
+    };
+  }, [state.isBuffering]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as unknown as { __skytunesPlaybackStats?: () => { history: ReturnType<AdaptiveStallTracker['getHistory']>; hostProfile: ReturnType<AdaptiveStallTracker['getProfileForHost']> } }).__skytunesPlaybackStats =
+      () => ({
+        history: stallTrackerRef.current.getHistory(),
+        hostProfile: stallTrackerRef.current.getProfileForHost(
+          extractStreamHost(stateRef.current.currentTrack?.streamUrl || '')
+        ),
+      });
+    return () => {
+      delete (window as unknown as { __skytunesPlaybackStats?: unknown }).__skytunesPlaybackStats;
+    };
+  }, []);
+
+  // Wire Media Session API metadata atomically on track / artwork change (never leaves previous song art)
   useEffect(() => {
     if (hasNativeAndroidPlayer()) return;
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const track = state.currentTrack;
-    if (!track) return;
+    if (!track) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch {
+        // ignore
+      }
+      prevMediaSnapshotRef.current = null;
+      return;
+    }
 
     try {
+      const placeholderArt = generateGradientArtworkDataUrl(track.title, track.artist);
       const rawArtUrl =
         track.artworkUrl ||
         buildArtworkImageUrl({
@@ -2640,42 +2725,94 @@ export function useSkytunesAudio({
           album: track.album,
           fileName: track.fileName,
           streamUrl: track.streamUrl,
-        }) ||
-        generateGradientArtworkDataUrl(track.title, track.artist);
+          size: 256,
+        });
 
-      let absoluteArtUrl = rawArtUrl;
-      if (rawArtUrl.startsWith('/') && typeof window !== 'undefined') {
-        absoluteArtUrl = `${window.location.origin}${rawArtUrl}`;
-      }
-
-      navigator.mediaSession.metadata = new MediaMetadata({
+      const { snapshot } = buildAtomicMediaNotificationState(prevMediaSnapshotRef.current, {
+        trackId: track.id,
         title: track.title,
         artist: track.artist,
         album: track.album || 'Skytunes',
+        artworkUrl: rawArtUrl || '',
+        artworkReady: Boolean(rawArtUrl),
+        placeholderArtworkUrl: placeholderArt,
+        isPlaying: stateRef.current.isPlaying,
+        isBuffering: stateRef.current.isBuffering,
+        positionSec: stateRef.current.currentTime,
+        durationSec: stateRef.current.duration,
+        playbackRate,
+      });
+      prevMediaSnapshotRef.current = snapshot;
+
+      let absoluteArtUrl = snapshot.artworkUrl;
+      if (absoluteArtUrl.startsWith('/') && typeof window !== 'undefined') {
+        absoluteArtUrl = `${window.location.origin}${absoluteArtUrl}`;
+      }
+
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: snapshot.title,
+        artist: snapshot.artist,
+        album: snapshot.album,
         artwork: [
           {
             src: absoluteArtUrl,
-            sizes: '600x600',
-            type: rawArtUrl.startsWith('data:image/svg+xml') ? 'image/svg+xml' : 'image/png',
+            sizes: '256x256',
+            type: absoluteArtUrl.startsWith('data:image/svg+xml') ? 'image/svg+xml' : 'image/jpeg',
           },
         ],
       });
+    } catch {
+      // ignore unsupported MediaMetadata fields
+    }
+  }, [
+    state.currentTrack?.id,
+    state.currentTrack?.title,
+    state.currentTrack?.artist,
+    state.currentTrack?.album,
+    state.currentTrack?.artworkUrl,
+    playbackRate,
+  ]);
+
+  // Keep Media Session playbackState & positionState tightly synced (~1s ticks, seeks, play/pause, buffering)
+  useEffect(() => {
+    if (hasNativeAndroidPlayer()) return;
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const track = state.currentTrack;
+    if (!track) return;
+
+    const nowMs = Date.now();
+    const isMajorTransition = !state.isPlaying || state.isBuffering;
+    if (!isMajorTransition && nowMs - lastMediaPosSyncMsRef.current < 850) {
+      return;
+    }
+    lastMediaPosSyncMsRef.current = nowMs;
+
+    try {
       navigator.mediaSession.playbackState = state.isPlaying ? 'playing' : 'paused';
       if (
         typeof navigator.mediaSession.setPositionState === 'function' &&
         Number.isFinite(state.duration) &&
         state.duration > 0
       ) {
+        const clampedPos = Math.max(0, Math.min(state.currentTime || 0, state.duration));
+        const effectiveRate = state.isPlaying && !state.isBuffering ? Math.max(0.25, playbackRate || 1) : 0;
         navigator.mediaSession.setPositionState({
           duration: state.duration,
-          playbackRate: state.isPlaying ? 1.0 : 0.0,
-          position: Math.max(0, Math.min(state.currentTime, state.duration)),
+          playbackRate: effectiveRate,
+          position: clampedPos,
         });
       }
     } catch {
-      // ignore unsupported MediaMetadata fields
+      // ignore unsupported MediaSession setPositionState fields
     }
-  }, [state.currentTrack, state.isPlaying, state.duration]);
+  }, [
+    state.currentTrack?.id,
+    state.isPlaying,
+    state.isBuffering,
+    state.duration,
+    Math.floor(state.currentTime || 0),
+    playbackRate,
+  ]);
 
   // Legacy Web-to-Android state sync (when native player bridge isn't used)
   const lastBridgeSyncAtRef = useRef(0);

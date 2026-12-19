@@ -1,0 +1,9 @@
+{
+  "versionName": "2.0.0-native",
+  "versionCode": 40,
+  "sizeBytes": 66232854,
+  "packageName": "app.skytunes.android",
+  "abi": "arm64-v8a",
+  "stack": "Kotlin + Jetpack Compose Material 3 + Media3 ExoPlayer + SQLite + Coil + WorkManager + youtubedl-android 0.18.1",
+  "zeroWebView": true
+}
